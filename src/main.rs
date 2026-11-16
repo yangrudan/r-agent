@@ -1,6 +1,8 @@
+mod api;
 mod cli;
 mod config;
 mod sse;
+mod tui;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {

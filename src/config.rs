@@ -4,7 +4,7 @@ use reqwest::Url;
 use std::time::Duration;
 
 /// 向内部模型发送一次 Prompt，并立即打印流式回复。
-#[derive(Parser)]
+#[derive(Parser, Clone)]
 #[command(version, about)]
 pub struct Config {
     /// OpenAI 兼容 API 根地址，如 http://host:port/v1；也接受完整 completions 地址
@@ -30,12 +30,13 @@ pub struct Config {
     #[arg(long, default_value = "120", value_parser = clap::value_parser!(u64).range(1..))]
     pub idle_timeout: u64,
     /// Prompt；包含空格时请加引号
-    pub prompt: String,
+    pub prompt: Option<String>,
 }
 
 impl Config {
     pub fn endpoint(&self) -> Result<Url> {
-        if self.model.trim().is_empty() || self.prompt.trim().is_empty() {
+        if self.model.trim().is_empty() || self.prompt.as_ref().is_some_and(|p| p.trim().is_empty())
+        {
             bail!("model 和 Prompt 不能为空");
         }
         let mut url = Url::parse(&self.base_url).context("API 地址无效")?;
@@ -50,13 +51,47 @@ impl Config {
             bail!("API 地址不能包含用户信息、查询参数或 fragment；密钥请使用 MASS_API_KEY");
         }
         let path = url.path().trim_end_matches('/');
-        if !path.ends_with("/chat/completions") {
-            url.set_path(&format!("{path}/chat/completions"));
-        }
+        let path = if path.ends_with("/chat/completions") {
+            path.to_owned()
+        } else {
+            format!("{path}/chat/completions")
+        };
+        url.set_path(&path);
+        Ok(url)
+    }
+
+    pub fn models_endpoint(&self) -> Result<Url> {
+        let mut url = self.endpoint()?;
+        let path = url.path().trim_end_matches("/chat/completions");
+        url.set_path(&format!("{path}/models"));
         Ok(url)
     }
 
     pub fn idle_duration(&self) -> Duration {
         Duration::from_secs(self.idle_timeout)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn models_url_supports_base_and_full_completion_url() {
+        for base in [
+            "http://localhost/maas/v1",
+            "http://localhost/maas/v1/chat/completions/",
+        ] {
+            let config = Config::parse_from(["r-agent", "--base-url", base]);
+            assert!(config.prompt.is_none());
+            assert_eq!(
+                config.endpoint().unwrap().as_str(),
+                "http://localhost/maas/v1/chat/completions"
+            );
+            assert_eq!(
+                config.models_endpoint().unwrap().as_str(),
+                "http://localhost/maas/v1/models"
+            );
+        }
     }
 }

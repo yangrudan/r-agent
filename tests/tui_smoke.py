@@ -1,0 +1,118 @@
+"""Run after cargo build: python3 tests/tui_smoke.py (Unix PTY, no third-party packages)."""
+import fcntl
+import http.server
+import json
+import os
+import pty
+import select
+import struct
+import subprocess
+import termios
+import threading
+import time
+
+requests = []
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        assert self.path == '/v1/models'
+        assert self.headers['Authorization'] == 'Bearer test-key'
+        self.send_response(200)
+        self.send_header('Content-Type', 'application/json')
+        self.end_headers()
+        self.wfile.write(json.dumps({'data': [{'id': 'First'}, {'id': 'Second'}]}).encode())
+
+    def do_POST(self):
+        assert self.path == '/v1/chat/completions'
+        body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+        requests.append(body)
+        self.send_response(200)
+        self.send_header('Content-Type', 'text/event-stream')
+        self.end_headers()
+        for field, content in [('reasoning_content', '思考中'), ('content', '你好')]:
+            wire = ('data: ' + json.dumps({'choices': [{'delta': {field: content}}]}, ensure_ascii=False) + '\r\n\r\n').encode()
+            for byte in wire:
+                self.wfile.write(bytes([byte]))
+                self.wfile.flush()
+            time.sleep(0.15)
+        self.wfile.write(b'data: [DONE]\n\n')
+        self.wfile.flush()
+
+
+server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+threading.Thread(target=server.serve_forever, daemon=True).start()
+master, slave = pty.openpty()
+fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 30, 100, 0, 0))
+before = termios.tcgetattr(slave)
+env = dict(os.environ, MASS_API_KEY='test-key', TERM='xterm-256color')
+process = subprocess.Popen(['target/debug/r-agent', '--base-url', f'http://127.0.0.1:{server.server_port}/v1', '--model', 'First'], stdin=slave, stdout=slave, stderr=slave, env=env)
+output = bytearray()
+
+
+def pump(seconds=0.3):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        ready, _, _ = select.select([master], [], [], 0.02)
+        if ready:
+            output.extend(os.read(master, 65536))
+
+
+def send(text):
+    os.write(master, text.encode())
+    pump()
+
+
+try:
+    pump(0.5)
+    send('/model\r')
+    assert b'Second' in output, 'live /models results were not displayed'
+    send('\x1b[B')  # Down
+    send('\r')
+    send('hello\r')
+    pump(0.5)
+    assert requests[0]['model'] == 'Second', requests
+    assert requests[0]['stream'] is True
+    assert requests[0]['messages'] == [{'role': 'user', 'content': 'hello'}]
+    send('followup\r')
+    pump(0.5)
+    assert requests[1]['messages'] == [
+        {'role': 'user', 'content': 'hello'},
+        {'role': 'assistant', 'content': '你好'},
+        {'role': 'user', 'content': 'followup'},
+    ], requests
+    send('draft')
+    send('\x1b[A')  # Recall latest submitted prompt.
+    send('\r')
+    pump(0.5)
+    assert requests[2]['messages'][-1]['content'] == 'followup'
+    send('draft')
+    send('\x1b[A')
+    send('\x1b[B')  # Return to the original draft.
+    send('\r')
+    pump(0.5)
+    assert requests[3]['messages'][-1]['content'] == 'draft'
+    send('/clear\r')
+    send('fresh\r')
+    pump(0.5)
+    assert requests[4]['messages'] == [{'role': 'user', 'content': 'fresh'}]
+    send('\x03')
+    assert process.poll() is None, 'first Ctrl+C must not exit'
+    send('x')  # Any other key cancels confirmation.
+    send('\x03')
+    assert process.poll() is None, 'typing must reset exit confirmation'
+    send('\x03')
+    process.wait(timeout=5)
+    assert process.returncode == 0, output.decode(errors='replace')
+    assert termios.tcgetattr(slave) == before, 'terminal modes were not restored'
+    print('PASS: live model picker, model switch, streaming chat, history, /clear, Ctrl+C confirmation, terminal restoration')
+finally:
+    if process.poll() is None:
+        process.kill()
+        process.wait()
+    os.close(master)
+    os.close(slave)
+    server.shutdown()
