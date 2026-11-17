@@ -23,10 +23,10 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{sync::mpsc, task::JoinHandle};
-use unicode_width::UnicodeWidthStr;
 
 enum Update {
     Delta(u64, Delta),
+    Prepared(u64, String, usize),
     Finished(u64, Result<(), String>),
     Models(Result<Vec<String>, String>),
 }
@@ -34,6 +34,7 @@ enum Update {
 #[derive(Default)]
 struct Turn {
     prompt: String,
+    request_content: String,
     model: String,
     content: String,
     reasoning: String,
@@ -43,6 +44,7 @@ struct Turn {
 struct App {
     config: Config,
     input: String,
+    cursor: usize,
     input_history: Vec<String>,
     history_index: Option<usize>,
     input_draft: String,
@@ -77,6 +79,7 @@ impl App {
         Self {
             config,
             input: String::new(),
+            cursor: 0,
             input_history: Vec::new(),
             history_index: None,
             input_draft: String::new(),
@@ -98,8 +101,63 @@ impl App {
 
     fn reset_input(&mut self) {
         self.input.clear();
+        self.cursor = 0;
         self.history_index = None;
         self.input_draft.clear();
+    }
+
+    fn insert_input(&mut self, text: &str) {
+        self.input.insert_str(self.cursor, text);
+        self.cursor += text.len();
+    }
+
+    fn move_left(&mut self) {
+        if let Some((index, _)) = self.input[..self.cursor].char_indices().next_back() {
+            self.cursor = index;
+        }
+    }
+
+    fn move_right(&mut self) {
+        if let Some(ch) = self.input[self.cursor..].chars().next() {
+            self.cursor += ch.len_utf8();
+        }
+    }
+
+    fn backspace(&mut self) {
+        let end = self.cursor;
+        self.move_left();
+        self.input.drain(self.cursor..end);
+    }
+
+    fn kill_to_end(&mut self) {
+        self.input.truncate(self.cursor);
+    }
+
+    fn input_view(&self, width: usize) -> (String, u16) {
+        if width == 0 {
+            return (String::new(), 0);
+        }
+        let mut start = self.cursor;
+        let mut column = 0;
+        for (index, ch) in self.input[..self.cursor].char_indices().rev() {
+            let n = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+            if column + n >= width {
+                break;
+            }
+            start = index;
+            column += n;
+        }
+        let mut visible = String::new();
+        let mut used = 0;
+        for ch in self.input[start..].chars() {
+            let n = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+            if used + n > width {
+                break;
+            }
+            visible.push(ch);
+            used += n;
+        }
+        (visible, column as u16)
     }
 
     fn browse_input(&mut self, older: bool) {
@@ -125,6 +183,7 @@ impl App {
                 self.input = std::mem::take(&mut self.input_draft);
             }
         }
+        self.cursor = self.input.len();
     }
 
     fn input_title(&self, elapsed: Duration) -> String {
@@ -177,6 +236,17 @@ impl App {
                     Err(error) => self.status = format!("读取模型失败：{error}；/model 可重试"),
                 }
             }
+            Update::Prepared(id, content, count)
+                if self.generation.is_some() && id == self.request_id =>
+            {
+                if let Some(turn) = self.turns.last_mut() {
+                    turn.request_content = content;
+                    if count > 0 {
+                        turn.note = format!("已读取 {count} 个本地文件并发送给模型");
+                    }
+                }
+                self.status = "等待模型响应 … Esc 停止".into();
+            }
             Update::Delta(id, delta) if self.generation.is_some() && id == self.request_id => {
                 if let Some(turn) = self.turns.last_mut() {
                     match delta {
@@ -197,7 +267,7 @@ impl App {
                     match result {
                         Ok(()) => {
                             self.history
-                                .push(json!({"role":"user", "content":turn.prompt}));
+                                .push(json!({"role":"user", "content":turn.request_content}));
                             self.history
                                 .push(json!({"role":"assistant", "content":turn.content}));
                             self.status = "完成".into();
@@ -237,7 +307,7 @@ impl App {
         }
         if input == "/help" {
             self.reset_input();
-            self.status = "/model 选模型 · /clear 清空对话 · /quit 退出 · Ctrl+R 思考 · PgUp/PgDn 滚动 · Esc 停止".into();
+            self.status = "/read 路径 读取文件 · /model 选模型 · /clear 清空对话 · /quit 退出 · Ctrl+R 思考 · PgUp/PgDn 滚动 · Esc 停止".into();
             return false;
         }
         if self.generation.is_some() {
@@ -252,7 +322,10 @@ impl App {
             self.status = "已清空对话".into();
             return false;
         }
-        if input.starts_with('/') {
+        if input.starts_with('/')
+            && !input.starts_with("/read ")
+            && input.chars().skip(1).all(|c| c.is_ascii_alphabetic())
+        {
             self.status = "未知命令，输入 /help 查看帮助".into();
             return false;
         }
@@ -263,23 +336,31 @@ impl App {
         self.scroll_back = 0;
         self.turns.push(Turn {
             prompt: input.clone(),
+            request_content: input.clone(),
             model: self.config.model.clone(),
             ..Turn::default()
         });
         let mut messages = self.history.clone();
-        messages.push(json!({"role":"user", "content":input}));
+
         let config = self.config.clone();
         let tx = self.tx.clone();
         self.request_id += 1;
         let id = self.request_id;
         self.status = "等待模型响应 … Esc 停止".into();
         self.generation = Some(tokio::spawn(async move {
-            let result = api::stream(&config, &messages, |delta| {
-                tx.send(Update::Delta(id, delta))
-                    .map_err(|_| anyhow::anyhow!("界面已关闭"))
-            })
+            let result = async {
+                let (content, count) = crate::files::prepare(input).await?;
+                tx.send(Update::Prepared(id, content.clone(), count))
+                    .map_err(|_| anyhow::anyhow!("界面已关闭"))?;
+                messages.push(json!({"role":"user", "content":content}));
+                api::stream(&config, &messages, |delta| {
+                    tx.send(Update::Delta(id, delta))
+                        .map_err(|_| anyhow::anyhow!("界面已关闭"))
+                })
+                .await
+            }
             .await
-            .map_err(|e| format!("{e:#}"));
+            .map_err(|e: anyhow::Error| format!("{e:#}"));
             let _ = tx.send(Update::Finished(id, result));
         }));
         false
@@ -359,7 +440,13 @@ impl App {
             }
             lines.extend(turn.content.lines().map(|s| Line::from(s.to_owned())));
             if !turn.note.is_empty() {
-                lines.push(Line::from(turn.note.clone()).red());
+                lines.push(Line::from(turn.note.clone()).style(Style::new().fg(
+                    if turn.note.starts_with("已读取") {
+                        Color::DarkGray
+                    } else {
+                        Color::Red
+                    },
+                )));
             }
             lines.push(Line::from(""));
         }
@@ -376,16 +463,7 @@ impl App {
             chat,
         );
         let width = input.width.saturating_sub(2) as usize;
-        let mut visible = String::new();
-        let mut used = 0;
-        for ch in self.input.chars().rev() {
-            let n = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
-            if used + n >= width {
-                break;
-            }
-            visible.insert(0, ch);
-            used += n;
-        }
+        let (visible, cursor_column) = self.input_view(width);
         frame.render_widget(
             Paragraph::new(visible.as_str()).block(
                 Block::bordered()
@@ -399,7 +477,7 @@ impl App {
             input,
         );
         if self.picker.is_none() && input.width > 2 && input.height > 2 {
-            frame.set_cursor_position((input.x + 1 + visible.width() as u16, input.y + 1));
+            frame.set_cursor_position((input.x + 1 + cursor_column, input.y + 1));
         }
         frame.render_widget(
             Paragraph::new(vec![
@@ -484,7 +562,10 @@ async fn event_loop(
             }
         }
         terminal.draw(|f| app.draw(f))?;
-        if event::poll(Duration::ZERO)? {
+        for _ in 0..256 {
+            if !event::poll(Duration::ZERO)? {
+                break;
+            }
             match event::read()? {
                 Event::Key(key) if key.kind != KeyEventKind::Release => {
                     let ctrl_c = key.modifiers.contains(KeyModifiers::CONTROL)
@@ -504,6 +585,11 @@ async fn event_loop(
                                 app.config.show_reasoning = !app.config.show_reasoning
                             }
                             KeyCode::Char('u') => app.reset_input(),
+                            KeyCode::Char('a') if app.picker.is_none() => app.cursor = 0,
+                            KeyCode::Char('e') if app.picker.is_none() => {
+                                app.cursor = app.input.len()
+                            }
+                            KeyCode::Char('k') if app.picker.is_none() => app.kill_to_end(),
                             _ => {}
                         }
                     } else if app.picker.is_some() {
@@ -532,22 +618,26 @@ async fn event_loop(
                             }
                             KeyCode::Up => app.browse_input(true),
                             KeyCode::Down => app.browse_input(false),
-                            KeyCode::Backspace => {
-                                app.input.pop();
-                            }
-                            KeyCode::Char(ch) => app.input.push(ch),
+                            KeyCode::Left => app.move_left(),
+                            KeyCode::Right => app.move_right(),
+                            KeyCode::Home => app.cursor = 0,
+                            KeyCode::Backspace => app.backspace(),
+                            KeyCode::Char(ch) => app.insert_input(&ch.to_string()),
                             KeyCode::PageUp => app.scroll_back = app.scroll_back.saturating_add(10),
                             KeyCode::PageDown => {
                                 app.scroll_back = app.scroll_back.saturating_sub(10)
                             }
-                            KeyCode::End => app.scroll_back = 0,
+                            KeyCode::End => {
+                                app.cursor = app.input.len();
+                                app.scroll_back = 0;
+                            }
                             _ => {}
                         }
                     }
                 }
                 Event::Paste(text) if app.picker.is_none() => {
                     app.exit_armed_at = None;
-                    app.input.push_str(&text.replace(['\r', '\n'], " "))
+                    app.insert_input(&text.replace(['\r', '\n'], " "))
                 }
                 _ => {}
             }
@@ -566,6 +656,42 @@ mod tests {
         let config = Config::parse_from(["r-agent"]);
         let (tx, _) = mpsc::unbounded_channel();
         App::new(config, tx)
+    }
+
+    #[test]
+    fn cursor_editing_preserves_utf8_and_kills_only_suffix() {
+        let mut app = app();
+        app.insert_input("你好abc");
+        app.move_left();
+        app.move_left();
+        app.kill_to_end();
+        assert_eq!(app.input, "你好a");
+        app.cursor = 0; // Ctrl+A
+        app.insert_input("前");
+        app.move_right();
+        app.backspace();
+        assert_eq!(app.input, "前好a");
+        let (visible, column) = app.input_view(4);
+        assert_eq!(column, 2);
+        assert!(visible.starts_with("前"));
+        app.cursor = 0;
+        app.kill_to_end();
+        assert!(app.input.is_empty());
+        app.backspace();
+        assert_eq!(app.cursor, 0);
+    }
+
+    #[tokio::test]
+    async fn absolute_path_is_sent_and_attached_content_is_kept_in_history() {
+        let mut app = app();
+        app.input = "/home/yang/example.py读一下这个文件".into();
+        assert!(!app.submit());
+        assert!(app.generation.is_some());
+        let id = app.request_id;
+        app.update(Update::Prepared(id, "实际文件内容".into(), 1));
+        app.update(Update::Finished(id, Ok(())));
+        assert_eq!(app.history[0]["content"], "实际文件内容");
+        assert!(app.turns[0].note.contains("已读取 1"));
     }
 
     #[test]

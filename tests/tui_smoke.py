@@ -10,6 +10,7 @@ import subprocess
 import termios
 import threading
 import time
+import tempfile
 
 requests = []
 
@@ -29,6 +30,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         assert self.path == '/v1/chat/completions'
         body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+        assert body['messages'][0]['role'] == 'system'
+        body['messages'] = body['messages'][1:]
         requests.append(body)
         self.send_response(200)
         self.send_header('Content-Type', 'text/event-stream')
@@ -99,6 +102,30 @@ try:
     send('fresh\r')
     pump(0.5)
     assert requests[4]['messages'] == [{'role': 'user', 'content': 'fresh'}]
+    with tempfile.TemporaryDirectory(prefix='r-agent-files-') as directory:
+        path = os.path.join(directory, 'sample.py')
+        with open(path, 'w') as file:
+            file.write('print(12345)')
+        send(path + '读一下这个文件\r')
+        pump(0.5)
+        attached = requests[-1]['messages'][-1]['content']
+        assert 'print(12345)' in attached and path in attached
+        os.remove(path)
+        send('解释刚才的代码\r')
+        pump(0.5)
+        assert requests[-1]['messages'][-3]['content'] == attached, 'file content must survive in context'
+        before_failed = len(requests)
+        send('/read /not-found-r-agent.py\r')
+        pump(0.5)
+        assert len(requests) == before_failed, 'file read failure must not send a request'
+    send('old')
+    send('\x01\x0b')  # Ctrl+A, Ctrl+K clear the line.
+    send('keepDROP')
+    send('\x1b[D' * 4 + '\x0b')  # Move left, kill suffix.
+    send('\x01new-')
+    send('\x05!\r')  # Ctrl+E, append, submit.
+    pump(0.5)
+    assert requests[-1]['messages'][-1]['content'] == 'new-keep!'
     send('\x03')
     assert process.poll() is None, 'first Ctrl+C must not exit'
     send('x')  # Any other key cancels confirmation.
@@ -108,7 +135,7 @@ try:
     process.wait(timeout=5)
     assert process.returncode == 0, output.decode(errors='replace')
     assert termios.tcgetattr(slave) == before, 'terminal modes were not restored'
-    print('PASS: live model picker, model switch, streaming chat, history, /clear, Ctrl+C confirmation, terminal restoration')
+    print('PASS: live model picker, model switch, streaming chat, history, local file attachment, missing-file error, /clear, Ctrl+C confirmation, terminal restoration')
 finally:
     if process.poll() is None:
         process.kill()

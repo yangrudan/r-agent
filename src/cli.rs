@@ -13,6 +13,7 @@ pub async fn run() -> Result<()> {
     let Some(prompt) = &config.prompt else {
         return crate::tui::run(config).await;
     };
+    let (prompt, _) = crate::files::prepare(prompt.clone()).await?;
     let mut stdout = io::stdout();
     let mut stderr = io::stderr();
     api::stream(
