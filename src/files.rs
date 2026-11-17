@@ -10,6 +10,13 @@ pub async fn prepare(prompt: String) -> Result<(String, usize)> {
     tokio::task::spawn_blocking(move || prepare_sync(&prompt)).await?
 }
 
+pub fn mentioned_paths(prompt: &str) -> Vec<PathBuf> {
+    paths(prompt)
+        .into_iter()
+        .map(|p| PathBuf::from(expand_home(&p)))
+        .collect()
+}
+
 fn paths(prompt: &str) -> Vec<String> {
     let mut paths = Vec::new();
     // /read provides an unambiguous way to include paths containing spaces.
@@ -76,7 +83,7 @@ fn paths(prompt: &str) -> Vec<String> {
     paths
 }
 
-fn expand_home(path: &str) -> String {
+pub fn expand_home(path: &str) -> String {
     if let Some(rest) = path.strip_prefix("~/") {
         if let Some(home) = std::env::var_os("HOME") {
             return PathBuf::from(home)

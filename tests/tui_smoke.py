@@ -13,6 +13,12 @@ import time
 import tempfile
 
 requests = []
+try:
+    import pyte
+    screen = pyte.Screen(100, 30)
+    screen_stream = pyte.ByteStream(screen)
+except ImportError:
+    screen = None
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -36,7 +42,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header('Content-Type', 'text/event-stream')
         self.end_headers()
-        for field, content in [('reasoning_content', '思考中'), ('content', '你好')]:
+        answer = '\n'.join(f'LINE-{i:03d}' for i in range(100)) if body['messages'][-1]['content'] == 'scroll-test' else '你好'
+        for field, content in [('reasoning_content', '思考中'), ('content', answer)]:
             wire = ('data: ' + json.dumps({'choices': [{'delta': {field: content}}]}, ensure_ascii=False) + '\r\n\r\n').encode()
             for byte in wire:
                 self.wfile.write(bytes([byte]))
@@ -61,7 +68,10 @@ def pump(seconds=0.3):
     while time.monotonic() < deadline:
         ready, _, _ = select.select([master], [], [], 0.02)
         if ready:
-            output.extend(os.read(master, 65536))
+            data = os.read(master, 65536)
+            output.extend(data)
+            if screen is not None:
+                screen_stream.feed(data)
 
 
 def send(text):
@@ -106,7 +116,7 @@ try:
         path = os.path.join(directory, 'sample.py')
         with open(path, 'w') as file:
             file.write('print(12345)')
-        send(path + '读一下这个文件\r')
+        send('/read ' + path + '\r')
         pump(0.5)
         attached = requests[-1]['messages'][-1]['content']
         assert 'print(12345)' in attached and path in attached
@@ -126,6 +136,21 @@ try:
     send('\x05!\r')  # Ctrl+E, append, submit.
     pump(0.5)
     assert requests[-1]['messages'][-1]['content'] == 'new-keep!'
+    send('/clear\r')
+    send('scroll-test\r')
+    pump(0.5)
+    output.clear()
+    send('\x1b[<64;5;5M' * 40)  # SGR wheel up over chat.
+    if screen is not None:
+        assert any('LINE-000' in row for row in screen.display), screen.display
+    output.clear()
+    send('\x1b[F')  # End restores follow-to-bottom.
+    if screen is not None:
+        assert any('LINE-099' in row for row in screen.display), screen.display
+    output.clear()
+    send('\x1b[1;2A' * 40)  # Shift+Up scrolls chat, not input history.
+    if screen is not None:
+        assert any('LINE-000' in row for row in screen.display), screen.display
     send('\x03')
     assert process.poll() is None, 'first Ctrl+C must not exit'
     send('x')  # Any other key cancels confirmation.
@@ -135,7 +160,7 @@ try:
     process.wait(timeout=5)
     assert process.returncode == 0, output.decode(errors='replace')
     assert termios.tcgetattr(slave) == before, 'terminal modes were not restored'
-    print('PASS: live model picker, model switch, streaming chat, history, local file attachment, missing-file error, /clear, Ctrl+C confirmation, terminal restoration')
+    print('PASS: live model picker, model switch, streaming chat, history, local file attachment, missing-file error, /clear, mouse and keyboard scrolling, Ctrl+C confirmation, terminal restoration')
 finally:
     if process.poll() is None:
         process.kill()

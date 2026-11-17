@@ -1,41 +1,127 @@
 use crate::{
-    api::{self, Delta},
+    agent::{self, Control, Event, Outcome},
     config::Config,
 };
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::Parser;
-use serde_json::json;
-use std::io::{self, Write};
+use crossterm::{
+    event::{self, Event as TerminalEvent, KeyCode, KeyModifiers},
+    terminal::{disable_raw_mode, enable_raw_mode},
+};
+use std::{
+    io::{self, IsTerminal, Write},
+    time::Duration,
+};
+use tokio::sync::mpsc;
+
+fn terminal_text(text: &str) -> String {
+    text.chars()
+        .filter(|ch| *ch == '\n' || !ch.is_control())
+        .collect()
+}
+
+enum Update {
+    Event(Event),
+    Done(Outcome),
+}
+struct ApprovalInput {
+    token: u64,
+    input: String,
+}
+struct RawGuard(bool);
+impl Drop for RawGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            let _ = disable_raw_mode();
+        }
+    }
+}
 
 pub async fn run() -> Result<()> {
     let config = Config::parse();
     config.endpoint()?;
-    let Some(prompt) = &config.prompt else {
+    let Some(prompt) = config.prompt.clone() else {
         return crate::tui::run(config).await;
     };
-    let (prompt, _) = crate::files::prepare(prompt.clone()).await?;
+    let show_reasoning = config.show_reasoning;
+    let (control_tx, control_rx) = mpsc::unbounded_channel();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let worker = tokio::spawn(async move {
+        let outcome = agent::run(config, Vec::new(), prompt, control_rx, |event| {
+            let _ = tx.send(Update::Event(event));
+        })
+        .await;
+        let _ = tx.send(Update::Done(outcome));
+    });
     let mut stdout = io::stdout();
     let mut stderr = io::stderr();
-    api::stream(
-        &config,
-        &[json!({"role": "user", "content": prompt})],
-        |delta| {
-            match delta {
-                Delta::Content(content) => {
-                    stdout.write_all(content.as_bytes())?;
-                    stdout.flush()?;
+    let mut approval: Option<ApprovalInput> = None;
+    let mut raw = RawGuard(false);
+    let result = async {
+        loop {
+            tokio::select! {
+                biased;
+                _ = tokio::signal::ctrl_c() => { let _ = control_tx.send(Control::Cancel); }
+                update = rx.recv() => match update.context("Agent 后台任务意外退出")? {
+                    Update::Done(outcome) => {
+                        if raw.0 { disable_raw_mode()?; raw.0 = false; }
+                        writeln!(stdout)?;
+                        stdout.flush()?;
+                        if let Some(error) = outcome.error { anyhow::bail!("{error}"); }
+                        return Ok(());
+                    }
+                    Update::Event(event) => match event {
+                        Event::Content(text) => { stdout.write_all(text.as_bytes())?; stdout.flush()?; }
+                        Event::Reasoning(text) if show_reasoning => { stderr.write_all(terminal_text(&text).as_bytes())?; stderr.flush()?; }
+                        Event::Status(text) => { writeln!(stderr, "{text}")?; }
+                        Event::Approval { token, preview } => {
+                            let preview = terminal_text(&preview);
+                            writeln!(stderr, "\n{preview}\n执行上述操作？[y/N]")?; stderr.flush()?;
+                            if io::stdin().is_terminal() {
+                                enable_raw_mode()?; raw.0 = true;
+                                approval = Some(ApprovalInput { token, input: String::new() });
+                            } else {
+                                writeln!(stderr, "非交互输入：默认拒绝执行")?;
+                                let _ = control_tx.send(Control::Approve { token, allow: false });
+                            }
+                        }
+                        Event::ApprovalClosed => {
+                            approval = None;
+                            if raw.0 { disable_raw_mode()?; raw.0 = false; }
+                        }
+                        _ => {}
+                    }
+                },
+                _ = tokio::time::sleep(Duration::from_millis(16)), if approval.is_some() => {
+                    if event::poll(Duration::ZERO)? {
+                        if let TerminalEvent::Key(key) = event::read()? {
+                            let pending = approval.as_mut().unwrap();
+                            if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') || key.code == KeyCode::Esc {
+                                let _ = control_tx.send(Control::Cancel);
+                                approval = None;
+                                disable_raw_mode()?; raw.0 = false;
+                            } else {
+                                match key.code {
+                                    KeyCode::Char(ch) => { pending.input.push(ch); }
+                                    KeyCode::Backspace => { pending.input.pop(); }
+                                    KeyCode::Enter => {
+                                        let allow = pending.input.trim().eq_ignore_ascii_case("y");
+                                        let _ = control_tx.send(Control::Approve { token: pending.token, allow });
+                                        approval = None;
+                                        disable_raw_mode()?; raw.0 = false;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
                 }
-                Delta::Reasoning(text) if config.show_reasoning => {
-                    stderr.write_all(text.as_bytes())?;
-                    stderr.flush()?;
-                }
-                _ => {}
             }
-            Ok(())
-        },
-    )
-    .await?;
-    writeln!(stdout)?;
-    stdout.flush()?;
-    Ok(())
+        }
+    }.await;
+    if result.is_err() {
+        let _ = control_tx.send(Control::Cancel);
+        worker.abort();
+    }
+    result
 }

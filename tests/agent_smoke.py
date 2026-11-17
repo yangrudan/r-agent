@@ -1,0 +1,328 @@
+"""Agent protocol/control integration tests. Run cargo build, then python3 tests/agent_smoke.py."""
+import http.server
+import json
+import os
+from pathlib import Path
+import pty
+import fcntl
+import select
+import struct
+import subprocess
+import tempfile
+import termios
+import threading
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+BIN = str(ROOT / 'target/debug/r-agent')
+seen = []
+errors = []
+lock = threading.Lock()
+
+
+def tool(name, **arguments):
+    return json.dumps({'type': 'tool_call', 'name': name, 'arguments': arguments}, ensure_ascii=False)
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header('Content-Type', 'application/json')
+        self.end_headers()
+        self.wfile.write(b'{"data":[{"id":"test"}]}')
+
+    def do_POST(self):
+        try:
+            body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+            messages = body['messages']
+            first = next(m['content'] for m in messages if m['role'] == 'user')
+            with lock:
+                seen.append(body)
+            case = first.split()[0]
+            last = messages[-1]['content']
+            results = [json.loads(m['content']) for m in messages if m['role'] == 'user' and m['content'].startswith('{"tool_result"')]
+            repairs = [m for m in messages if m['role'] == 'system' and '格式或参数错误' in m['content']]
+            answer = 'DONE'
+            slow = False
+            reasoning = ''
+            finish_reason = 'stop'
+            if case in ('READ', 'REPAIR', 'CHAIN', 'CANCEL_AFTER_READ'):
+                if case == 'REPAIR' and not repairs:
+                    answer = tool('read_file', start_line=1)  # Missing required path.
+                elif case == 'CHAIN' and not results:
+                    answer = tool('list_dir', path='.')
+                elif case == 'CHAIN' and len(results) == 1:
+                    answer = tool('grep_search', path='.', pattern='needle')
+                elif not results or case == 'CHAIN' and len(results) == 2:
+                    answer = '先读文件\n```json\n' + tool('read_file', path='sample.txt', start_line=2, end_line=2) + '\n```\n继续分析'
+                else:
+                    assert results[-1]['result']['data']['content'] == '2: needle\n', results
+                    answer = 'READ_OK'
+                    slow = case == 'CANCEL_AFTER_READ'
+            elif case in ('EMPTY_READ', 'EMPTY_FOREVER'):
+                if case == 'EMPTY_READ' and not results:
+                    answer = tool('read_file', path='sample.txt', start_line=2, end_line=2)
+                else:
+                    assert not any(m['role'] == 'assistant' and not m['content'].strip() for m in messages)
+                    recovering = '上一轮没有可用的完整正文' in last
+                    if case == 'EMPTY_READ' and recovering:
+                        assert results[-1]['result']['data']['content'] == '2: needle\n'
+                        assert body['max_tokens'] == 16384
+                        assert len([m for m in messages if m['role'] == 'system']) == 1
+                        answer = 'RECOVERED_READ'
+                    else:
+                        answer = ''
+                        reasoning = '模型只有思考没有正文'
+            elif case == 'TRUNCATED_TOOL':
+                if '上一轮没有可用的完整正文' in last:
+                    answer = 'TRUNCATION_RECOVERED'
+                else:
+                    answer = tool('write_file', path='bad.txt', content='must not execute')
+                    finish_reason = 'length'
+            elif case == 'DOC_OVERVIEW':
+                answer = '以下是 src 的逐一介绍：\n## parser.rs\n它识别 \"tool_call\" 和 \"type\":\"final\" 字段，处理 `{`、`[` 等符号。\n## tools.rs\n负责工具执行。'
+            elif case == 'BATCH':
+                answer = tool('write_file', path='bad.txt', content='bad') + tool('read_file', path='sample.txt')
+            elif case == 'INCOMPLETE':
+                answer = tool('write_file', path='bad.txt', content='bad')
+            elif case == 'LOOP':
+                answer = tool('read_file', path='sample.txt')
+            elif case in ('WRITE', 'DENY', 'STALE', 'STEER_APPROVAL'):
+                if len(messages) > 2 and last == '改成只解释，不写入':
+                    answer = 'STEER_NO_WRITE'
+                elif not results:
+                    answer = tool('write_file', path='out.txt', content='approved\n')
+                else:
+                    if case == 'WRITE':
+                        assert results[-1]['result']['ok'] is True, results
+                    else:
+                        assert results[-1]['result']['ok'] is False, results
+                    answer = 'WRITE_RESULT'
+            elif case == 'STEER':
+                if last == '现在只回答新的要求':
+                    assert not any(m['role'] == 'assistant' for m in messages), messages
+                    answer = 'STEER_OK'
+                else:
+                    answer = tool('write_file', path='obsolete.txt', content='must not execute')
+                    slow = True
+            elif case == 'TIMEOUT':
+                slow = True
+            elif case == 'SHELL':
+                if not results:
+                    answer = tool('execute_shell', command='printf sandbox-test')
+                else:
+                    answer = 'SHELL_RESULT'
+            elif case == 'QUEUE':
+                if last == 'NEXT_TASK':
+                    assert any(m['content'] == 'QUEUE_DONE' for m in messages), messages
+                    answer = 'NEXT_DONE'
+                else:
+                    answer = 'QUEUE_DONE'
+                    slow = True
+            elif case == 'CHECK_HISTORY':
+                answer = 'HISTORY_OK'
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/event-stream')
+            self.end_headers()
+            if reasoning:
+                self.wfile.write(('data: ' + json.dumps({'choices': [{'delta': {'reasoning_content': reasoning}}]}, ensure_ascii=False) + '\n\n').encode())
+            wire = 'data: ' + json.dumps({'choices': [{'delta': {'content': answer}}]}, ensure_ascii=False) + '\n\n'
+            self.wfile.write(wire.encode())
+            self.wfile.flush()
+            if slow:
+                time.sleep(2)
+            if case == 'INCOMPLETE':
+                return  # Never execute a complete-looking call from an incomplete network stream.
+            self.wfile.write(('data: ' + json.dumps({'choices': [{'delta': {}, 'finish_reason': finish_reason}], 'usage': {'completion_tokens': 100, 'completion_tokens_details': {'reasoning_tokens': 100 if reasoning else 0}}}) + '\n\n').encode())
+            self.wfile.write(b'data: [DONE]\n\n')
+            self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except Exception as error:
+            errors.append(repr(error))
+            raise
+
+
+class Tui:
+    def __init__(self, args):
+        self.master, self.slave = pty.openpty()
+        fcntl.ioctl(self.slave, termios.TIOCSWINSZ, struct.pack('HHHH', 30, 110, 0, 0))
+        self.before = termios.tcgetattr(self.slave)
+        self.output = bytearray()
+        self.proc = subprocess.Popen([BIN, *args], stdin=self.slave, stdout=self.slave, stderr=self.slave, env=dict(os.environ, TERM='xterm-256color'))
+        self.pump(0.2)
+
+    def pump(self, duration=0.15):
+        end = time.monotonic() + duration
+        while time.monotonic() < end:
+            ready, _, _ = select.select([self.master], [], [], 0.01)
+            if ready:
+                self.output.extend(os.read(self.master, 65536))
+
+    def send(self, text):
+        os.write(self.master, text.encode())
+        self.pump()
+
+    def wait(self, predicate, seconds=5):
+        deadline = time.monotonic() + seconds
+        while not predicate() and time.monotonic() < deadline:
+            self.pump(0.05)
+        assert predicate(), self.output.decode(errors='replace')[-2000:]
+
+    def close(self):
+        try:
+            if self.proc.poll() is None:
+                self.send('/quit\r')
+            self.proc.wait(timeout=3)
+            assert self.proc.returncode == 0
+            assert termios.tcgetattr(self.slave) == self.before
+        finally:
+            if self.proc.poll() is None:
+                self.proc.kill()
+                self.proc.wait()
+            os.close(self.master)
+            os.close(self.slave)
+
+
+server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+server.daemon_threads = True
+threading.Thread(target=server.serve_forever, daemon=True).start()
+try:
+    with tempfile.TemporaryDirectory(prefix='r-agent-integration-') as directory:
+        root = Path(directory)
+        (root / 'sample.txt').write_text('first\nneedle\nlast\n')
+        args = ['--base-url', f'http://127.0.0.1:{server.server_port}/v1', '--model', 'test', '--workspace', directory]
+
+        def cli(case, *extra):
+            return subprocess.run([BIN, *args, *extra, case], capture_output=True, text=True, timeout=10)
+
+        for case in ('READ', 'REPAIR', 'CHAIN'):
+            result = cli(case)
+            assert result.returncode == 0 and 'READ_OK' in result.stdout, (case, result)
+        assert len([b for b in seen if b['messages'][1]['content'] == 'REPAIR']) == 3
+        for case, count in [('BATCH', 3), ('LOOP', 4)]:
+            result = cli(case)
+            assert result.returncode != 0, result
+            assert len([b for b in seen if b['messages'][1]['content'] == case]) == count
+        documentation = cli('DOC_OVERVIEW')
+        assert documentation.returncode == 0 and 'parser.rs' in documentation.stdout, documentation
+        assert len([b for b in seen if b['messages'][1]['content'] == 'DOC_OVERVIEW']) == 1
+        assert '自我修正' not in documentation.stderr
+        print('PASS: source overview mentioning protocol fields is final text, never misclassified as a tool call')
+        recovered = cli('EMPTY_READ')
+        assert recovered.returncode == 0 and 'RECOVERED_READ' in recovered.stdout, recovered
+        empty_calls = [b for b in seen if b['messages'][1]['content'] == 'EMPTY_READ']
+        assert len(empty_calls) == 3
+        assert '生成恢复 1/2' in recovered.stderr
+        failed = cli('EMPTY_FOREVER')
+        assert failed.returncode != 0 and '模型生成失败' in failed.stderr and 'reasoning_tokens=100' in failed.stderr, failed
+        assert len([b for b in seen if b['messages'][1]['content'] == 'EMPTY_FOREVER']) == 3
+        assert '工具协议连续修正' not in failed.stderr
+        truncated = cli('TRUNCATED_TOOL')
+        assert truncated.returncode == 0 and 'TRUNCATION_RECOVERED' in truncated.stdout, truncated
+        print('PASS: reasoning-only response recovery preserves read results, empty response diagnostics, bounded retries, truncated tool never executes')
+        assert not (root / 'bad.txt').exists()
+        assert cli('INCOMPLETE').returncode != 0
+        assert not (root / 'bad.txt').exists()
+        result = cli('DENY')
+        assert result.returncode == 0 and not (root / 'out.txt').exists(), result
+        assert cli('TIMEOUT', '--run-timeout', '1').returncode != 0
+        print('PASS: chained read-only tools, JSON framing, schema repair, reject batches, bounded loops, truncated SSE, noninteractive denial, timeout')
+
+        (root / 'out.txt').unlink(missing_ok=True)
+        single = Tui(args + ['WRITE'])
+        try:
+            single.wait(lambda: '[y/N]'.encode() in single.output)
+            assert not (root / 'out.txt').exists()
+            single.send('y\r')
+            single.wait(lambda: single.proc.poll() is not None)
+            assert single.proc.returncode == 0
+            assert (root / 'out.txt').read_text() == 'approved\n'
+            assert termios.tcgetattr(single.slave) == single.before
+        finally:
+            single.close()
+        print('PASS: single-shot CLI interactive approval and terminal restoration')
+
+        tui = Tui(args)
+        try:
+            tui.send('STEER\r')
+            tui.wait(lambda: any(b['messages'][1]['content'] == 'STEER' for b in seen))
+            tui.send('现在只回答新的要求\r')
+            tui.wait(lambda: b'STEER_OK' in tui.output)
+            assert not (root / 'obsolete.txt').exists()
+            # New run after steer must contain the latest user direction and final answer.
+            tui.send('CHECK_HISTORY\r')
+            tui.wait(lambda: any(b['messages'][-1]['content'] == 'CHECK_HISTORY' for b in seen))
+            latest = next(b for b in reversed(seen) if b['messages'][-1]['content'] == 'CHECK_HISTORY')
+            assert any(m['content'] == 'STEER_OK' for m in latest['messages'])
+        finally:
+            tui.close()
+        print('PASS: steer during generation cancels obsolete request and persists directed history')
+
+        for case, response in [('WRITE', 'y\r'), ('DENY', '\r'), ('STALE', 'y\r'), ('STEER_APPROVAL', '改成只解释，不写入\r')]:
+            (root / 'out.txt').unlink(missing_ok=True)
+            tui = Tui(args)
+            try:
+                tui.send(case + '\r')
+                tui.wait(lambda: '[y/N]'.encode() in tui.output)
+                assert not (root / 'out.txt').exists(), 'write happened before approval'
+                if case == 'STALE':
+                    (root / 'out.txt').write_text('changed externally')
+                tui.send(response)
+                marker = b'STEER_NO_WRITE' if case == 'STEER_APPROVAL' else b'WRITE_RESULT'
+                tui.wait(lambda: marker in tui.output)
+                if case == 'WRITE':
+                    assert (root / 'out.txt').read_text() == 'approved\n'
+                elif case == 'STALE':
+                    assert (root / 'out.txt').read_text() == 'changed externally'
+                else:
+                    assert not (root / 'out.txt').exists()
+            finally:
+                tui.close()
+        print('PASS: writes wait for approval, default N, stale snapshots rejected, steer invalidates old approval')
+
+        tui = Tui(args)
+        try:
+            tui.send('QUEUE\r')
+            tui.send('/next NEXT_TASK\r')
+            tui.wait(lambda: b'NEXT_DONE' in tui.output)
+            assert any(b['messages'][-1]['content'] == 'NEXT_TASK' for b in seen)
+        finally:
+            tui.close()
+        print('PASS: explicit follow-up queue starts after current task completes')
+
+        tui = Tui(args)
+        try:
+            tui.send('SHELL\r')
+            tui.wait(lambda: '[y/N]'.encode() in tui.output)
+            tui.send('y\r')
+            tui.wait(lambda: b'SHELL_RESULT' in tui.output)
+            observation = next(json.loads(m['content']) for b in reversed(seen) if b['messages'][1]['content'] == 'SHELL' for m in b['messages'] if m['content'].startswith('{"tool_result"'))
+            actual = observation['result']['data']
+            if actual['exit_code'] == 0:
+                assert actual['stdout'] == 'sandbox-test'
+            else:
+                assert 'bwrap:' in actual['stderr'], actual
+        finally:
+            tui.close()
+        print('PASS: approved Shell either runs inside bubblewrap or reports sandbox startup failure without host fallback')
+
+        tui = Tui(args)
+        try:
+            tui.send('CANCEL_AFTER_READ\r')
+            tui.wait(lambda: any(b['messages'][1]['content'] == 'CANCEL_AFTER_READ' and len(b['messages']) >= 4 for b in seen))
+            tui.send('\x1b')
+            tui.pump(0.3)
+            tui.send('CHECK_HISTORY\r')
+            tui.wait(lambda: any(b['messages'][-1]['content'] == 'CHECK_HISTORY' and b['messages'][1]['content'] == 'CANCEL_AFTER_READ' for b in seen))
+            latest = next(b for b in reversed(seen) if b['messages'][-1]['content'] == 'CHECK_HISTORY' and b['messages'][1]['content'] == 'CANCEL_AFTER_READ')
+            assert any(m['content'].startswith('{"tool_result"') for m in latest['messages'])
+        finally:
+            tui.close()
+        print('PASS: cancellation preserves completed tool observations and restores terminal')
+        assert not errors, errors
+finally:
+    server.shutdown()

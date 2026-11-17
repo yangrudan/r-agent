@@ -1,8 +1,11 @@
+mod agent;
 mod api;
 mod cli;
 mod config;
 mod files;
+mod parser;
 mod sse;
+mod tools;
 mod tui;
 
 #[tokio::main]

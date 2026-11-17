@@ -1,23 +1,24 @@
 use crate::{
-    api::{self, Delta},
+    agent::{self, Control, Event as AgentEvent, Outcome},
+    api,
     config::Config,
 };
 use anyhow::{bail, Result};
 use crossterm::{
     event::{
-        self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEventKind,
-        KeyModifiers,
+        self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+        Event, KeyCode, KeyEventKind, KeyModifiers, MouseEventKind,
     },
     execute,
 };
 use ratatui::{
-    layout::{Constraint, Layout, Rect},
+    layout::{Constraint, Layout, Position, Rect},
     style::{Color, Style, Stylize},
     text::Line,
     widgets::{Block, Clear, List, ListItem, ListState, Paragraph, Wrap},
     DefaultTerminal, Frame,
 };
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::{
     io::{self, IsTerminal},
     time::{Duration, Instant},
@@ -25,16 +26,14 @@ use std::{
 use tokio::{sync::mpsc, task::JoinHandle};
 
 enum Update {
-    Delta(u64, Delta),
-    Prepared(u64, String, usize),
-    Finished(u64, Result<(), String>),
+    Agent(u64, AgentEvent),
+    Finished(u64, Outcome),
     Models(Result<Vec<String>, String>),
 }
 
 #[derive(Default)]
 struct Turn {
     prompt: String,
-    request_content: String,
     model: String,
     content: String,
     reasoning: String,
@@ -56,8 +55,14 @@ struct App {
     loading_models: bool,
     status: String,
     scroll_back: u16,
+    max_scroll: u16,
+    chat_area: Rect,
     tx: mpsc::UnboundedSender<Update>,
     generation: Option<JoinHandle<()>>,
+    controls: Option<mpsc::UnboundedSender<Control>>,
+    approval: Option<(u64, String)>,
+    queued: std::collections::VecDeque<String>,
+    stopping: bool,
     request_id: u64,
     exit_armed_at: Option<Instant>,
     model_task: Option<JoinHandle<()>>,
@@ -91,11 +96,28 @@ impl App {
             loading_models: false,
             status: "输入消息开始对话，/model 选择模型，/help 查看帮助".into(),
             scroll_back: 0,
+            max_scroll: 0,
+            chat_area: Rect::default(),
             tx,
             generation: None,
+            controls: None,
+            approval: None,
+            queued: std::collections::VecDeque::new(),
+            stopping: false,
             request_id: 0,
             exit_armed_at: None,
             model_task: None,
+        }
+    }
+
+    fn scroll_chat(&mut self, lines: i16) {
+        if lines > 0 {
+            self.scroll_back = self
+                .scroll_back
+                .saturating_add(lines as u16)
+                .min(self.max_scroll);
+        } else {
+            self.scroll_back = self.scroll_back.saturating_sub(lines.unsigned_abs());
         }
     }
 
@@ -190,12 +212,18 @@ impl App {
         if self.generation.is_some() {
             let frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
             let spinner = frames[(elapsed.as_millis() / 100) as usize % frames.len()];
-            let phase = match self.turns.last() {
-                Some(turn) if !turn.content.is_empty() => "正在回复",
-                Some(turn) if !turn.reasoning.is_empty() => "正在思考",
-                _ => "等待模型响应",
+            let phase = if self.approval.is_some() {
+                "等待审批 [y/N]"
+            } else if self.stopping {
+                "正在停止"
+            } else {
+                match self.turns.last() {
+                    Some(turn) if !turn.content.is_empty() => "正在回复",
+                    Some(turn) if !turn.reasoning.is_empty() => "正在思考",
+                    _ => "Agent 执行中",
+                }
             };
-            format!(" {spinner} {phase} · Esc 停止 · ↑↓ 历史输入 ")
+            format!(" {spinner} {phase} · Enter steer · Esc 停止 ")
         } else {
             " 输入 · Enter 发送 · ↑↓ 历史输入 ".into()
         }
@@ -236,47 +264,73 @@ impl App {
                     Err(error) => self.status = format!("读取模型失败：{error}；/model 可重试"),
                 }
             }
-            Update::Prepared(id, content, count)
-                if self.generation.is_some() && id == self.request_id =>
-            {
-                if let Some(turn) = self.turns.last_mut() {
-                    turn.request_content = content;
-                    if count > 0 {
-                        turn.note = format!("已读取 {count} 个本地文件并发送给模型");
-                    }
-                }
-                self.status = "等待模型响应 … Esc 停止".into();
-            }
-            Update::Delta(id, delta) if self.generation.is_some() && id == self.request_id => {
-                if let Some(turn) = self.turns.last_mut() {
-                    match delta {
-                        Delta::Content(text) => {
+            Update::Agent(id, event) if self.generation.is_some() && id == self.request_id => {
+                match event {
+                    AgentEvent::History(history) => self.history = history,
+                    AgentEvent::Content(text) => {
+                        if let Some(turn) = self.turns.last_mut() {
                             turn.content.push_str(&text);
-                            self.status = "正在生成 … Esc 停止".into();
-                        }
-                        Delta::Reasoning(text) => {
-                            turn.reasoning.push_str(&text);
-                            self.status = "模型正在思考 … Ctrl+R 显示/隐藏思考".into();
                         }
                     }
+                    AgentEvent::Reasoning(text) => {
+                        if let Some(turn) = self.turns.last_mut() {
+                            turn.reasoning.push_str(&text);
+                        }
+                    }
+                    AgentEvent::Reset => {
+                        if let Some(turn) = self.turns.last_mut() {
+                            turn.content.clear();
+                            turn.reasoning.clear();
+                        }
+                    }
+                    AgentEvent::Status(text) => {
+                        self.status = text.clone();
+                        if text.starts_with("工具 ")
+                            && (text.ends_with("· 完成") || text.ends_with("返回错误或拒绝"))
+                            || text.contains("生成恢复")
+                        {
+                            if let Some(turn) = self.turns.last_mut() {
+                                turn.note.push_str(&format!("{text}\n"));
+                            }
+                        }
+                    }
+                    AgentEvent::SteerApplied(text) => {
+                        if let Some(turn) = self.turns.last_mut() {
+                            turn.prompt.push_str(&format!("\n↳ steer: {text}"));
+                        }
+                        self.status = "已应用 steer，重新决策".into();
+                    }
+                    AgentEvent::Approval { token, preview } => {
+                        self.approval = Some((token, preview));
+                        self.scroll_back = 0;
+                        self.status =
+                            "待审批 [y/N]：输入 y 后 Enter 执行；N/空 Enter 拒绝；其他文本为 steer"
+                                .into();
+                    }
+                    AgentEvent::ApprovalClosed => self.approval = None,
                 }
             }
-            Update::Finished(id, result) if self.generation.is_some() && id == self.request_id => {
+            Update::Finished(id, outcome) if self.generation.is_some() && id == self.request_id => {
                 self.generation = None;
-                if let Some(turn) = self.turns.last_mut() {
-                    match result {
-                        Ok(()) => {
-                            self.history
-                                .push(json!({"role":"user", "content":turn.request_content}));
-                            self.history
-                                .push(json!({"role":"assistant", "content":turn.content}));
-                            self.status = "完成".into();
-                        }
-                        Err(error) => {
-                            turn.note = format!("生成失败：{error}");
-                            self.status = "生成失败；本轮未加入上下文，可重新发送".into();
-                        }
+                self.controls = None;
+                self.approval = None;
+                self.stopping = false;
+                self.history = outcome.history;
+                for text in outcome.pending.into_iter().rev() {
+                    self.queued.push_front(text);
+                }
+                self.status = if let Some(error) = outcome.error {
+                    if let Some(turn) = self.turns.last_mut() {
+                        turn.note.push_str(&format!("错误：{error}\n"));
                     }
+                    format!("Agent 失败：{error}")
+                } else if outcome.cancelled {
+                    "已停止；实际工具执行记录已保留".into()
+                } else {
+                    "完成".into()
+                };
+                if let Some(next) = self.queued.pop_front() {
+                    self.start(next);
                 }
             }
             _ => {}
@@ -286,6 +340,20 @@ impl App {
     /// 返回 true 表示退出。命令和普通 Prompt 在此分流。
     fn submit(&mut self) -> bool {
         let input = self.input.trim().to_owned();
+        if let Some((token, _)) = &self.approval {
+            if input.is_empty() || matches!(input.to_ascii_lowercase().as_str(), "y" | "n") {
+                if let Some(tx) = &self.controls {
+                    let _ = tx.send(Control::Approve {
+                        token: *token,
+                        allow: input.eq_ignore_ascii_case("y"),
+                    });
+                }
+                self.approval = None;
+                self.reset_input();
+                self.status = "审批结果已提交".into();
+                return false;
+            }
+        }
         if input.is_empty() {
             return false;
         }
@@ -307,11 +375,33 @@ impl App {
         }
         if input == "/help" {
             self.reset_input();
-            self.status = "/read 路径 读取文件 · /model 选模型 · /clear 清空对话 · /quit 退出 · Ctrl+R 思考 · PgUp/PgDn 滚动 · Esc 停止".into();
+            self.status = "/steer 文本 调整任务 · /next 文本 排队 · /read 路径 读取文件 · /model 选模型 · /clear 清空对话 · /quit 退出 · Ctrl+R 思考 · 滚轮/Shift+↑↓ 滚动 · Esc 停止".into();
             return false;
         }
         if self.generation.is_some() {
-            self.status = "请等待当前回复完成，或按 Esc 停止".into();
+            if self.stopping {
+                self.status = "正在停止，请稍候；执行结果会先保存".into();
+                return false;
+            }
+            if input == "/clear" {
+                self.status = "请先 Esc 停止当前任务，再清空上下文".into();
+                return false;
+            }
+            if let Some(next) = input.strip_prefix("/next ") {
+                self.queued.push_back(next.to_owned());
+                self.status = format!("已排队 {} 个后续任务", self.queued.len());
+            } else if let Some(tx) = &self.controls {
+                let text = input.strip_prefix("/steer ").unwrap_or(&input).to_owned();
+                if tx.send(Control::Steer(text.clone())).is_err() {
+                    self.queued.push_front(text);
+                    self.status = "上一轮已结束，输入已排队为后续任务".into();
+                } else {
+                    self.status = "steer 已提交，将中断过时生成或审批并重新决策".into();
+                }
+                self.approval = None;
+            }
+            self.remember_input(&input);
+            self.reset_input();
             return false;
         }
         if input == "/clear" {
@@ -329,41 +419,41 @@ impl App {
             self.status = "未知命令，输入 /help 查看帮助".into();
             return false;
         }
-        if self.input_history.last() != Some(&input) {
-            self.input_history.push(input.clone());
-        }
+        self.remember_input(&input);
         self.reset_input();
+        self.start(input);
+        false
+    }
+
+    fn remember_input(&mut self, input: &str) {
+        if self.input_history.last().is_none_or(|p| p != input) {
+            self.input_history.push(input.to_owned());
+        }
+    }
+
+    fn start(&mut self, input: String) {
         self.scroll_back = 0;
+        self.stopping = false;
         self.turns.push(Turn {
             prompt: input.clone(),
-            request_content: input.clone(),
             model: self.config.model.clone(),
             ..Turn::default()
         });
-        let mut messages = self.history.clone();
-
+        let (control_tx, control_rx) = mpsc::unbounded_channel();
+        self.controls = Some(control_tx);
         let config = self.config.clone();
+        let history = self.history.clone();
         let tx = self.tx.clone();
         self.request_id += 1;
         let id = self.request_id;
-        self.status = "等待模型响应 … Esc 停止".into();
+        self.status = "Agent 启动；继续输入可 steer，/next 文本 排队".into();
         self.generation = Some(tokio::spawn(async move {
-            let result = async {
-                let (content, count) = crate::files::prepare(input).await?;
-                tx.send(Update::Prepared(id, content.clone(), count))
-                    .map_err(|_| anyhow::anyhow!("界面已关闭"))?;
-                messages.push(json!({"role":"user", "content":content}));
-                api::stream(&config, &messages, |delta| {
-                    tx.send(Update::Delta(id, delta))
-                        .map_err(|_| anyhow::anyhow!("界面已关闭"))
-                })
-                .await
-            }
-            .await
-            .map_err(|e: anyhow::Error| format!("{e:#}"));
-            let _ = tx.send(Update::Finished(id, result));
+            let outcome = agent::run(config, history, input, control_rx, |event| {
+                let _ = tx.send(Update::Agent(id, event));
+            })
+            .await;
+            let _ = tx.send(Update::Finished(id, outcome));
         }));
-        false
     }
 
     fn request_exit(&mut self, now: Instant) -> bool {
@@ -383,12 +473,14 @@ impl App {
     }
 
     fn cancel(&mut self) {
-        if let Some(job) = self.generation.take() {
-            job.abort();
-            if let Some(turn) = self.turns.last_mut() {
-                turn.note = "已停止；本轮未加入上下文".into();
+        if self.generation.is_some() {
+            if let Some(tx) = &self.controls {
+                let _ = tx.send(Control::Cancel);
             }
-            self.status = "已停止生成".into();
+            self.stopping = true;
+            self.approval = None;
+            self.queued.clear();
+            self.status = "正在停止；等待执行记录保存，不会回滚已经发生的变更".into();
         }
     }
 
@@ -421,43 +513,53 @@ impl App {
         );
         let mut lines = vec![];
         if self.turns.is_empty() {
-            lines.push(Line::from("欢迎使用内部 MaaS。输入消息后按 Enter 发送。"));
+            lines.push(Line::from(
+                "欢迎使用内部 MaaS。输入消息后按 Enter 发送；执行中继续输入可 steer。",
+            ));
             lines.push(Line::from(
                 "输入 /model 打开模型选择；Ctrl+C 连按两次退出。",
             ));
         }
         for turn in &self.turns {
             lines.push(Line::from("你".green().bold()));
-            lines.extend(turn.prompt.lines().map(|s| Line::from(s.to_owned())));
+            lines.extend(turn.prompt.lines().map(|s| Line::from(terminal_text(s))));
             lines.push(Line::from(format!("助手 · {}", turn.model)).cyan().bold());
             if self.config.show_reasoning && !turn.reasoning.is_empty() {
                 lines.push(Line::from("思考".yellow()));
                 lines.extend(
                     turn.reasoning
                         .lines()
-                        .map(|s| Line::from(s.to_owned()).dark_gray()),
+                        .map(|s| Line::from(terminal_text(s)).dark_gray()),
                 );
             }
-            lines.extend(turn.content.lines().map(|s| Line::from(s.to_owned())));
+            lines.extend(turn.content.lines().map(|s| Line::from(terminal_text(s))));
             if !turn.note.is_empty() {
-                lines.push(Line::from(turn.note.clone()).style(Style::new().fg(
-                    if turn.note.starts_with("已读取") {
-                        Color::DarkGray
-                    } else {
-                        Color::Red
-                    },
-                )));
+                lines.extend(
+                    turn.note
+                        .lines()
+                        .map(|line| Line::from(terminal_text(line)).dark_gray()),
+                );
             }
             lines.push(Line::from(""));
         }
-        let paragraph = Paragraph::new(lines)
-            .wrap(Wrap { trim: false })
-            .block(Block::bordered().title(" 对话 "));
+        let paragraph =
+            Paragraph::new(lines)
+                .wrap(Wrap { trim: false })
+                .block(Block::bordered().title(if self.scroll_back > 0 {
+                    " 对话 · 已暂停跟随 · End 回到底部 "
+                } else {
+                    " 对话 · 滚轮 / Shift+↑↓ 滚动 "
+                }));
         let height = paragraph
             .line_count(chat.width.saturating_sub(2))
             .min(u16::MAX as usize) as u16;
         let max_scroll = height.saturating_sub(chat.height.saturating_sub(2));
-        self.scroll_back = self.scroll_back.min(max_scroll);
+        if self.scroll_back > 0 {
+            let offset = self.max_scroll.saturating_sub(self.scroll_back);
+            self.scroll_back = max_scroll.saturating_sub(offset.min(max_scroll));
+        }
+        self.max_scroll = max_scroll;
+        self.chat_area = chat;
         frame.render_widget(
             paragraph.scroll((max_scroll.saturating_sub(self.scroll_back), 0)),
             chat,
@@ -485,7 +587,7 @@ impl App {
                         "再次按 Ctrl+C 退出（2 秒内）；其他按键取消，会话退出后不保存".to_owned()
                     } else { self.status.clone() }),
                 Line::from(
-                    "/model 模型 · /clear 清空 · Ctrl+R 思考 · PgUp/PgDn 滚动 · Ctrl+C 连按两次退出",
+                    "/model 模型 · /clear 清空 · Ctrl+R 思考 · 滚轮/Shift+↑↓ 滚动 · Ctrl+C 连按两次退出",
                 )
                 .dark_gray(),
             ]),
@@ -528,10 +630,14 @@ impl App {
     }
 }
 
+fn terminal_text(text: &str) -> String {
+    text.chars().filter(|ch| !ch.is_control()).collect()
+}
+
 struct Restore;
 impl Drop for Restore {
     fn drop(&mut self) {
-        let _ = execute!(io::stdout(), DisableBracketedPaste);
+        let _ = execute!(io::stdout(), DisableBracketedPaste, DisableMouseCapture);
         ratatui::restore();
     }
 }
@@ -542,7 +648,7 @@ pub async fn run(config: Config) -> Result<()> {
     }
     let mut terminal = ratatui::try_init()?;
     let _restore = Restore;
-    execute!(io::stdout(), EnableBracketedPaste)?;
+    execute!(io::stdout(), EnableBracketedPaste, EnableMouseCapture)?;
     let (tx, mut rx) = mpsc::unbounded_channel();
     let mut app = App::new(config, tx);
     app.load_models();
@@ -616,6 +722,12 @@ async fn event_loop(
                                     return Ok(());
                                 }
                             }
+                            KeyCode::Up if key.modifiers.contains(KeyModifiers::SHIFT) => {
+                                app.scroll_chat(3)
+                            }
+                            KeyCode::Down if key.modifiers.contains(KeyModifiers::SHIFT) => {
+                                app.scroll_chat(-3)
+                            }
                             KeyCode::Up => app.browse_input(true),
                             KeyCode::Down => app.browse_input(false),
                             KeyCode::Left => app.move_left(),
@@ -623,16 +735,26 @@ async fn event_loop(
                             KeyCode::Home => app.cursor = 0,
                             KeyCode::Backspace => app.backspace(),
                             KeyCode::Char(ch) => app.insert_input(&ch.to_string()),
-                            KeyCode::PageUp => app.scroll_back = app.scroll_back.saturating_add(10),
-                            KeyCode::PageDown => {
-                                app.scroll_back = app.scroll_back.saturating_sub(10)
-                            }
+                            KeyCode::PageUp => app.scroll_chat(10),
+                            KeyCode::PageDown => app.scroll_chat(-10),
                             KeyCode::End => {
                                 app.cursor = app.input.len();
                                 app.scroll_back = 0;
                             }
                             _ => {}
                         }
+                    }
+                }
+                Event::Mouse(mouse)
+                    if app.picker.is_none()
+                        && app
+                            .chat_area
+                            .contains(Position::new(mouse.column, mouse.row)) =>
+                {
+                    match mouse.kind {
+                        MouseEventKind::ScrollUp => app.scroll_chat(3),
+                        MouseEventKind::ScrollDown => app.scroll_chat(-3),
+                        _ => {}
                     }
                 }
                 Event::Paste(text) if app.picker.is_none() => {
@@ -651,11 +773,67 @@ mod tests {
     use super::*;
     use clap::Parser;
     use ratatui::{backend::TestBackend, Terminal};
+    use serde_json::json;
 
     fn app() -> App {
         let config = Config::parse_from(["r-agent"]);
         let (tx, _) = mpsc::unbounded_channel();
         App::new(config, tx)
+    }
+
+    #[tokio::test]
+    async fn steer_uses_control_mailbox_and_closed_mailbox_queues_input() {
+        let mut app = app();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        app.controls = Some(tx);
+        app.generation = Some(tokio::spawn(std::future::pending()));
+        app.request_id = 7;
+        app.input = "补充要求".into();
+        app.submit();
+        assert!(matches!(rx.try_recv().unwrap(), Control::Steer(text) if text == "补充要求"));
+        assert_eq!(app.request_id, 7);
+        drop(rx);
+        app.input = "结束瞬间的新要求".into();
+        app.submit();
+        assert_eq!(app.queued.front().unwrap(), "结束瞬间的新要求");
+        assert!(app.input.is_empty());
+    }
+
+    #[tokio::test]
+    async fn ignores_old_run_events_and_keeps_observations_from_current_run() {
+        let mut app = app();
+        app.generation = Some(tokio::spawn(std::future::pending()));
+        app.request_id = 2;
+        app.update(Update::Agent(
+            1,
+            AgentEvent::History(vec![json!({"stale":true})]),
+        ));
+        assert!(app.history.is_empty());
+        app.update(Update::Agent(
+            2,
+            AgentEvent::History(vec![json!({"tool_result":"actual"})]),
+        ));
+        assert_eq!(app.history[0]["tool_result"], "actual");
+    }
+
+    #[test]
+    fn scrolled_chat_stays_in_place_when_stream_grows() {
+        let mut app = app();
+        app.turns.push(Turn {
+            content: (0..80).map(|i| format!("line {i}\n")).collect(),
+            ..Turn::default()
+        });
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|f| app.draw(f)).unwrap();
+        app.scroll_chat(10);
+        terminal.draw(|f| app.draw(f)).unwrap();
+        let offset = app.max_scroll - app.scroll_back;
+        app.turns[0].content.push_str("new line\nnew line\n");
+        terminal.draw(|f| app.draw(f)).unwrap();
+        assert_eq!(app.max_scroll - app.scroll_back, offset);
+        assert!(app.scroll_back > 10);
+        app.scroll_chat(i16::MIN);
+        assert_eq!(app.scroll_back, 0);
     }
 
     #[test]
@@ -679,19 +857,6 @@ mod tests {
         assert!(app.input.is_empty());
         app.backspace();
         assert_eq!(app.cursor, 0);
-    }
-
-    #[tokio::test]
-    async fn absolute_path_is_sent_and_attached_content_is_kept_in_history() {
-        let mut app = app();
-        app.input = "/home/yang/example.py读一下这个文件".into();
-        assert!(!app.submit());
-        assert!(app.generation.is_some());
-        let id = app.request_id;
-        app.update(Update::Prepared(id, "实际文件内容".into(), 1));
-        app.update(Update::Finished(id, Ok(())));
-        assert_eq!(app.history[0]["content"], "实际文件内容");
-        assert!(app.turns[0].note.contains("已读取 1"));
     }
 
     #[test]
@@ -723,13 +888,14 @@ mod tests {
         app.generation = Some(tokio::spawn(std::future::pending()));
         app.turns.push(Turn::default());
         let first = app.input_title(Duration::ZERO);
-        assert!(first.contains("等待模型响应"));
+        assert!(first.contains("Agent 执行中"));
         assert_ne!(first, app.input_title(Duration::from_millis(100)));
         app.turns[0].reasoning = "思考".into();
         assert!(app.input_title(Duration::ZERO).contains("正在思考"));
         app.turns[0].content = "回复".into();
         assert!(app.input_title(Duration::ZERO).contains("正在回复"));
         app.cancel();
+        app.generation.take().unwrap().abort();
         assert!(app.input_title(Duration::ZERO).contains("Enter 发送"));
     }
 
@@ -749,8 +915,9 @@ mod tests {
         app.turns.push(Turn::default());
         let now = Instant::now();
         assert!(!app.request_exit(now));
-        assert!(app.generation.is_none());
+        assert!(app.stopping);
         assert!(app.exit_armed_at.is_none());
+        app.generation.take().unwrap().abort();
         assert!(!app.request_exit(now));
         assert!(app.request_exit(now));
     }
@@ -767,22 +934,6 @@ mod tests {
         assert_eq!(app.config.model, "second");
         assert_eq!(app.history.len(), 1);
         assert!(app.picker.is_none());
-    }
-
-    #[tokio::test]
-    async fn cancelled_updates_cannot_corrupt_next_turn() {
-        let mut app = app();
-        app.request_id = 2;
-        app.generation = Some(tokio::spawn(std::future::pending()));
-        app.turns.push(Turn::default());
-        app.update(Update::Delta(1, Delta::Content("stale".into())));
-        app.update(Update::Finished(1, Ok(())));
-        assert!(app.generation.is_some());
-        assert!(app.turns[0].content.is_empty());
-        app.update(Update::Delta(2, Delta::Content("new".into())));
-        app.update(Update::Finished(2, Ok(())));
-        assert_eq!(app.turns[0].content, "new");
-        assert_eq!(app.history.len(), 2);
     }
 
     #[test]

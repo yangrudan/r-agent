@@ -29,6 +29,21 @@ pub struct Config {
     /// 等待响应头或相邻数据块的最长间隔（秒），每次收到数据后重置
     #[arg(long, default_value = "120", value_parser = clap::value_parser!(u64).range(1..))]
     pub idle_timeout: u64,
+    /// Agent 工作目录；写操作仅限该目录
+    #[arg(long, default_value = ".")]
+    pub workspace: std::path::PathBuf,
+    /// 额外允许读取的目录（可重复指定）
+    #[arg(long)]
+    pub read_root: Vec<std::path::PathBuf>,
+    /// 单次模型生成 token 预算（包含推理模型的思考，避免服务端默认预算过小）
+    #[arg(long, default_value = "8192", value_parser = clap::value_parser!(u64).range(256..=65536))]
+    pub max_tokens: u64,
+    /// 每轮最多模型决策次数（包括格式修正）
+    #[arg(long, default_value = "32", value_parser = clap::value_parser!(u64).range(1..=128))]
+    pub max_steps: u64,
+    /// 每轮 Agent 总时间上限（含等待审批）
+    #[arg(long, default_value = "600", value_parser = clap::value_parser!(u64).range(1..))]
+    pub run_timeout: u64,
     /// Prompt；包含空格时请加引号
     pub prompt: Option<String>,
 }
