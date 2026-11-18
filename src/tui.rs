@@ -345,6 +345,11 @@ impl App {
                         }
                     }
                     AgentEvent::Status(text) => {
+                        if let Some(model) = text.strip_prefix("实际模型：") {
+                            if let Some(turn) = self.turns.last_mut() {
+                                turn.model = model.to_owned();
+                            }
+                        }
                         self.status = text.clone();
                         if text.starts_with("工具 ")
                             && (text.ends_with("· 完成") || text.ends_with("返回错误或拒绝"))
@@ -468,7 +473,7 @@ impl App {
             self.load_models();
             return false;
         }
-        if input == "/usage" || input == "/context" {
+        if input == "/usage" || input == "/context" || input == "/nodes" {
             if self.approval.is_some() {
                 self.status = "请先处理当前审批，避免用量面板遮住待确认操作".into();
                 self.reset_input();
@@ -487,7 +492,7 @@ impl App {
         }
         if input == "/help" {
             self.reset_input();
-            self.status = "/usage 上下文与用量 · /steer 文本 调整任务 · /next 文本 排队 · /read 路径 读取文件 · /model 选模型 · /clear 清空对话 · /quit 退出 · Ctrl+R 思考 · 滚轮/Shift+↑↓ 滚动 · Esc 停止".into();
+            self.status = "/nodes 模型健康健康 · /usage 上下文与用量 · /steer 文本 调整任务 · /next 文本 排队 · /read 路径 读取文件 · /model 选模型 · /clear 清空对话 · /quit 退出 · Ctrl+R 思考 · 滚轮/Shift+↑↓ 滚动 · Esc 停止".into();
             return false;
         }
         if self.generation.is_some() {
@@ -635,6 +640,11 @@ impl App {
             value.map_or("未知（服务未报告）".into(), |n| n.to_string())
         };
         let mut lines = vec![format!("模型：{}", self.config.model)];
+        match self.config.model_pool() {
+            Ok(pool) => lines.extend(pool.summary()),
+            Err(error) => lines.push(format!("模型健康配置错误：{error}")),
+        }
+        lines.push("路由按配置优先级；连续3次响应头/连接超时或5xx后冷却60s。".into());
         if let Some(context) = &self.context {
             lines.push(context.line());
             let window = context.window.map_or(
@@ -681,7 +691,7 @@ impl App {
         let base = Style::new().fg(Color::White).bg(Color::Rgb(18, 18, 18));
         let block = Block::bordered()
             .style(base)
-            .title(" 上下文与实际用量 · ↑↓/滚轮滚动 · Esc 返回 ");
+            .title(" 模型健康 · 上下文与实际用量 · ↑↓/滚轮滚动 · Esc 返回 ");
         let inner = block.inner(area);
         let paragraph = Paragraph::new(lines.join("\n"))
             .style(base)

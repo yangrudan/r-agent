@@ -42,7 +42,7 @@ pub async fn run() -> Result<()> {
     if config.replay.is_some() {
         return crate::replay::run(&config).await;
     }
-    config.endpoint()?;
+    config.model_pool()?;
     let Some(prompt) = config.prompt.clone() else {
         return crate::tui::run(config).await;
     };

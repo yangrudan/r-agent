@@ -1,0 +1,363 @@
+//! Process/session shared HTTP connections and priority-ordered circuit breakers.
+use crate::config::Config;
+use anyhow::{bail, Context, Result};
+use reqwest::{Response, Url};
+use serde_json::{json, Value};
+use std::{
+    sync::Mutex,
+    time::{Duration, Instant},
+};
+
+const THRESHOLD: u8 = 3;
+const COOLDOWN: Duration = Duration::from_secs(60);
+
+#[derive(Debug)]
+enum Health {
+    Healthy,
+    Cooldown(Instant),
+}
+
+#[derive(Debug)]
+struct ModelState {
+    model: String,
+    health: Health,
+    failures: u8,
+    epoch: u64,
+}
+impl ModelState {
+    fn available(&mut self, now: Instant) -> bool {
+        match self.health {
+            Health::Healthy => true,
+            Health::Cooldown(until) if now >= until => {
+                self.health = Health::Healthy;
+                self.failures = 0;
+                self.epoch += 1;
+                true
+            }
+            _ => false,
+        }
+    }
+    fn record(&mut self, epoch: u64, failure: bool, now: Instant) -> bool {
+        // An old in-flight success must not reopen an already tripped breaker.
+        if epoch != self.epoch {
+            return false;
+        }
+        if failure {
+            self.failures += 1;
+            if self.failures >= THRESHOLD {
+                self.health = Health::Cooldown(now + COOLDOWN);
+                self.epoch += 1;
+                return true;
+            }
+        } else {
+            self.failures = 0;
+        }
+        false
+    }
+}
+
+pub struct ModelPool {
+    client: reqwest::Client,
+    endpoint: Url,
+    nodes: Mutex<Vec<ModelState>>,
+}
+impl ModelPool {
+    pub fn new(config: &Config) -> Result<Self> {
+        Ok(Self {
+            client: reqwest::Client::builder()
+                .connect_timeout(Duration::from_secs(config.connect_timeout))
+                .pool_idle_timeout(Duration::from_secs(60))
+                .pool_max_idle_per_host(8)
+                .redirect(reqwest::redirect::Policy::none())
+                .build()?,
+            endpoint: config.endpoint()?,
+            nodes: Mutex::new(
+                config
+                    .models_in_priority()?
+                    .into_iter()
+                    .map(|model| ModelState {
+                        model,
+                        health: Health::Healthy,
+                        failures: 0,
+                        epoch: 0,
+                    })
+                    .collect(),
+            ),
+        })
+    }
+
+    pub async fn models(&self, config: &Config) -> Result<Response> {
+        let mut request = self.client.get(config.models_endpoint()?);
+        if let Some(key) = &config.api_key {
+            request = request.bearer_auth(key);
+        }
+        Ok(tokio::time::timeout(config.idle_duration(), request.send())
+            .await
+            .context("读取模型列表超时")??)
+    }
+    pub fn summary(&self) -> Vec<String> {
+        let now = Instant::now();
+        self.nodes
+            .lock()
+            .unwrap()
+            .iter()
+            .enumerate()
+            .map(|(i, n)| {
+                let state = match n.health {
+                    Health::Cooldown(until) if until > now => format!(
+                        "Cooldown · 剩余 {}s",
+                        (until - now).as_secs().saturating_add(1)
+                    ),
+                    _ => "Healthy".into(),
+                };
+                format!(
+                    "模型 {} · {} · {} · 连续失败 {}/3",
+                    i + 1,
+                    n.model,
+                    state,
+                    if matches!(n.health, Health::Cooldown(until) if until <= now) {
+                        0
+                    } else {
+                        n.failures
+                    }
+                )
+            })
+            .collect()
+    }
+
+    /// Fail over only before accepting a successful response body. Each node is
+    /// visited at most once, apart from one bounded include_usage compatibility retry.
+    pub async fn request(
+        &self,
+        config: &Config,
+        payload: Option<&Value>,
+        mut notify: impl FnMut(String) -> Result<()>,
+    ) -> Result<Response> {
+        let priority = config.models_in_priority()?;
+        let order = {
+            let mut nodes = self.nodes.lock().unwrap();
+            priority
+                .iter()
+                .map(|model| {
+                    if let Some(i) = nodes.iter().position(|n| &n.model == model) {
+                        i
+                    } else {
+                        nodes.push(ModelState {
+                            model: model.clone(),
+                            health: Health::Healthy,
+                            failures: 0,
+                            epoch: 0,
+                        });
+                        nodes.len() - 1
+                    }
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut attempts = 0;
+        let mut tried = 0;
+        let mut last_error = String::new();
+        for index in order {
+            let selected = {
+                let mut nodes = self.nodes.lock().unwrap();
+                let node = &mut nodes[index];
+                let was_cooldown = matches!(node.health, Health::Cooldown(_));
+                if !node.available(Instant::now()) {
+                    Some((node.model.clone(), node.epoch, false, true))
+                } else {
+                    Some((node.model.clone(), node.epoch, was_cooldown, false))
+                }
+            };
+            let Some((model, epoch, recovered, cooling)) = selected else {
+                unreachable!()
+            };
+            if cooling {
+                if let Some(trace) = &config.trace {
+                    trace.log("model_skipped", json!({"model":model,"state":"Cooldown"}));
+                }
+                continue;
+            }
+            tried += 1;
+            let url = if payload.is_none() {
+                let mut url = self.endpoint.clone();
+                let path = url.path().trim_end_matches("/chat/completions");
+                url.set_path(&format!("{path}/models"));
+                url
+            } else {
+                self.endpoint.clone()
+            };
+            if let Some(trace) = &config.trace {
+                if recovered {
+                    trace.log(
+                        "model_health",
+                        json!({"model":model,"state":"Healthy","reason":"cooldown_expired"}),
+                    );
+                }
+                trace.log(
+                    "model_selected",
+                    json!({"model":model,"endpoint":url.as_str()}),
+                );
+            }
+            notify(format!("MaaS 模型 {} · {}", model, url))?;
+            let mut body = payload.cloned().map(|mut body| {
+                body["model"] = json!(model);
+                body
+            });
+            let mut usage_retried = false;
+            loop {
+                attempts += 1;
+                if let Some(trace) = &config.trace {
+                    trace.log(
+                        "http_attempt",
+                        json!({"attempt":attempts,"model":model,"endpoint":url.as_str()}),
+                    );
+                }
+                let mut request = match &body {
+                    Some(body) => self
+                        .client
+                        .post(url.clone())
+                        .header("Accept", "text/event-stream")
+                        .json(body),
+                    None => self.client.get(url.clone()),
+                };
+                if let Some(key) = &config.api_key {
+                    request = request.bearer_auth(key);
+                }
+                let sent = tokio::time::timeout(config.idle_duration(), request.send()).await;
+                let (failure, retry, reason, response) = match sent {
+                    Err(_) => (true, true, "等待模型响应头超时".to_string(), None),
+                    Ok(Err(error)) => {
+                        let failure = error.is_timeout();
+                        let retry = failure || error.is_connect();
+                        (failure, retry, format!("连接模型服务失败：{error}"), None)
+                    }
+                    Ok(Ok(mut response)) => {
+                        let status = response.status();
+                        if !usage_retried
+                            && matches!(status.as_u16(), 400 | 422)
+                            && body
+                                .as_ref()
+                                .is_some_and(|b| b.get("stream_options").is_some())
+                        {
+                            self.record(config, index, epoch, false, "non_5xx");
+                            let mut bytes = Vec::new();
+                            while let Some(chunk) =
+                                tokio::time::timeout(config.idle_duration(), response.chunk())
+                                    .await
+                                    .context("读取模型错误响应超时")??
+                            {
+                                let remaining = 8192usize.saturating_sub(bytes.len());
+                                bytes.extend_from_slice(&chunk[..remaining.min(chunk.len())]);
+                                if bytes.len() >= 8192 {
+                                    break;
+                                }
+                            }
+                            let text = String::from_utf8_lossy(&bytes).to_ascii_lowercase();
+                            if (text.contains("stream_options") || text.contains("include_usage"))
+                                && [
+                                    "unsupported",
+                                    "unknown",
+                                    "not permitted",
+                                    "extra_forbidden",
+                                    "extra inputs",
+                                    "unrecognized",
+                                ]
+                                .iter()
+                                .any(|word| text.contains(word))
+                            {
+                                body.as_mut()
+                                    .unwrap()
+                                    .as_object_mut()
+                                    .unwrap()
+                                    .remove("stream_options");
+                                usage_retried = true;
+                                if let Some(trace) = &config.trace {
+                                    trace.log(
+                                        "usage_options_fallback",
+                                        json!({"status":status.as_u16(),"model":model}),
+                                    );
+                                }
+                                continue;
+                            }
+                            bail!("模型服务返回 HTTP {status}，请检查 API 地址、模型名及请求参数");
+                        }
+                        if status.is_server_error() {
+                            if let Some(trace) = &config.trace {
+                                trace.log(
+                                    "http_error",
+                                    json!({"status":status.as_u16(),"model":model}),
+                                );
+                            }
+                            (true, true, format!("HTTP {status}"), Some(response))
+                        } else {
+                            self.record(config, index, epoch, false, "non_5xx");
+                            let mut response = response;
+                            response.extensions_mut().insert(model.clone());
+                            return Ok(response);
+                        }
+                    }
+                };
+                let cooldown = self.record(config, index, epoch, failure, &reason);
+                last_error = format!("模型 {model}：{reason}");
+                notify(format!(
+                    "{last_error}{}",
+                    if cooldown { " · Cooldown 60s" } else { "" }
+                ))?;
+                if !retry {
+                    bail!("{last_error}");
+                }
+                // Drop a 5xx response; no SSE/body from it has been emitted.
+                drop(response);
+                if let Some(trace) = &config.trace {
+                    trace.log(
+                        "model_failover",
+                        json!({"model":model,"reason":reason,"cooldown":cooldown}),
+                    );
+                }
+                break;
+            }
+        }
+        if tried == 0 {
+            let wait = self
+                .nodes
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|n| match n.health {
+                    Health::Cooldown(until) => {
+                        Some(until.saturating_duration_since(Instant::now()).as_secs() + 1)
+                    }
+                    _ => None,
+                })
+                .min()
+                .unwrap_or(0);
+            bail!("所有 模型均在 Cooldown，最早约 {wait}s 后恢复；本次请求未发送");
+        }
+        bail!("所有可用 模型均失败（尝试 {tried} 个模型）：{last_error}")
+    }
+
+    fn record(
+        &self,
+        config: &Config,
+        index: usize,
+        epoch: u64,
+        failure: bool,
+        reason: &str,
+    ) -> bool {
+        let (opened, failures, cooling, applied) = {
+            let mut nodes = self.nodes.lock().unwrap();
+            let node = &mut nodes[index];
+            let applied = epoch == node.epoch;
+            let opened = node.record(epoch, failure, Instant::now());
+            (
+                opened,
+                node.failures,
+                matches!(node.health, Health::Cooldown(_)),
+                applied,
+            )
+        };
+        if let Some(trace) = &config.trace {
+            trace.log("model_health",json!({"model":self.nodes.lock().unwrap()[index].model,"counted_failure":failure,"consecutive_failures":failures,"applied":applied,"state":if cooling {"Cooldown"}else{"Healthy"},"cooldown_seconds":if cooling{60}else{0},"reason":reason}));
+        }
+        opened
+    }
+}

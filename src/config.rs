@@ -14,6 +14,11 @@ pub struct Config {
         default_value = "http://i-nhi.zhejianglab.org/maas/v1"
     )]
     pub base_url: String,
+    /// 备用模型 ID，按优先级排列；可重复传入或用逗号分隔
+    #[arg(long, env = "MASS_FALLBACK_MODELS", value_delimiter = ',')]
+    pub fallback_models: Vec<String>,
+    #[arg(skip)]
+    pub pool: std::sync::Arc<std::sync::OnceLock<std::sync::Arc<crate::pool::ModelPool>>>,
     /// 服务实际部署的 model ID
     #[arg(long, env = "MASS_MODEL", default_value = "DeepSeek-V4-Flash")]
     pub model: String,
@@ -82,7 +87,36 @@ impl Config {
         {
             bail!("model 和 Prompt 不能为空");
         }
-        let mut url = Url::parse(&self.base_url).context("API 地址无效")?;
+        Self::completion_endpoint(&self.base_url)
+    }
+
+    pub fn models_in_priority(&self) -> Result<Vec<String>> {
+        if self.model.trim().is_empty() {
+            bail!("model 不能为空");
+        }
+        let mut models = vec![self.model.clone()];
+        for model in &self.fallback_models {
+            if model.trim().is_empty() {
+                bail!("备用模型不能为空");
+            }
+            if !models.contains(model) {
+                models.push(model.clone());
+            }
+        }
+        Ok(models)
+    }
+
+    pub fn model_pool(&self) -> Result<std::sync::Arc<crate::pool::ModelPool>> {
+        if let Some(pool) = self.pool.get() {
+            return Ok(pool.clone());
+        }
+        let pool = std::sync::Arc::new(crate::pool::ModelPool::new(self)?);
+        let _ = self.pool.set(pool);
+        Ok(self.pool.get().unwrap().clone())
+    }
+
+    fn completion_endpoint(base: &str) -> Result<Url> {
+        let mut url = Url::parse(base).context("API 地址无效")?;
         if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
             bail!("API 地址必须是 http 或 https URL");
         }

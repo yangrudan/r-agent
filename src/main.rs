@@ -5,6 +5,7 @@ mod config;
 mod files;
 mod model;
 mod parser;
+mod pool;
 mod replay;
 mod sse;
 mod tools;

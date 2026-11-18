@@ -70,6 +70,11 @@ pub async fn run(config: &Config) -> Result<()> {
         if selected.as_deref() != Some(id) {
             continue;
         }
+        if row["event"] == "model_selected" {
+            if let Some(actual) = row["data"]["model"].as_str() {
+                model = actual.to_owned();
+            }
+        }
         if row["event"] == "sse_capture" {
             capture = Some(row["data"].clone());
         }

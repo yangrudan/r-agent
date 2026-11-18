@@ -10,6 +10,7 @@ pub enum Delta {
     Content(String),
     Reasoning(String),
     Started,
+    Status(String),
     Phase(&'static str),
     Usage {
         usage: crate::usage::TokenUsage,
@@ -103,23 +104,11 @@ impl Drop for StreamTrace {
     }
 }
 
-pub fn client(config: &Config) -> Result<reqwest::Client> {
-    Ok(reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(config.connect_timeout))
-        .build()?)
-}
-
 pub async fn models(config: &Config) -> Result<Vec<String>> {
-    let client = client(config)?;
-    let mut request = client.get(config.models_endpoint()?);
-    if let Some(key) = &config.api_key {
-        request = request.bearer_auth(key);
-    }
-    let value: Value = timeout(config.idle_duration(), async {
-        request.send().await?.error_for_status()?.json().await
-    })
-    .await
-    .context("读取模型列表超时")??;
+    let response = config.model_pool()?.models(config).await?;
+    let value: Value = timeout(config.idle_duration(), response.error_for_status()?.json())
+        .await
+        .context("读取模型列表超时")??;
     let data = value
         .get("data")
         .and_then(Value::as_array)
@@ -175,55 +164,16 @@ pub async fn stream(
         trace.log("model_request", data);
         trace.check()?;
     }
-    let client = client(config)?;
     let mut payload = json!({"model":config.model,"messages":messages,"stream":true,"max_tokens":config.max_tokens});
     if !config.no_stream_usage {
         payload["stream_options"] = json!({"include_usage":true});
     }
     emit(Delta::Started)?;
     emit(Delta::Phase("等待模型响应头"))?;
-    if let Some(trace) = &config.trace {
-        trace.log("http_attempt", json!({"attempt":1}));
-    }
-    let mut response = send(config, &client, &payload).await?;
-    if !config.no_stream_usage && matches!(response.status().as_u16(), 400 | 422) {
-        let status = response.status();
-        let mut error = Vec::new();
-        while let Some(chunk) = timeout(config.idle_duration(), response.chunk())
-            .await
-            .context("读取模型错误响应超时")??
-        {
-            let remaining = 8192usize.saturating_sub(error.len());
-            error.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
-            if error.len() >= 8192 {
-                break;
-            }
-        }
-        let message = String::from_utf8_lossy(&error).to_ascii_lowercase();
-        let unsupported = (message.contains("stream_options") || message.contains("include_usage"))
-            && [
-                "unsupported",
-                "unknown",
-                "not permitted",
-                "extra_forbidden",
-                "extra inputs",
-                "unrecognized",
-            ]
-            .iter()
-            .any(|word| message.contains(word));
-        if unsupported {
-            if let Some(trace) = &config.trace {
-                trace.log("usage_options_fallback", json!({"status":status.as_u16()}));
-            }
-            payload.as_object_mut().unwrap().remove("stream_options");
-            if let Some(trace) = &config.trace {
-                trace.log("http_attempt", json!({"attempt":2}));
-            }
-            response = send(config, &client, &payload).await?;
-        } else {
-            bail!("模型服务返回 HTTP {status}，请检查 API 地址、模型名及请求参数");
-        }
-    }
+    let response = config
+        .model_pool()?
+        .request(config, Some(&payload), |text| emit(Delta::Status(text)))
+        .await?;
     if !response.status().is_success() {
         if let Some(trace) = &config.trace {
             trace.log("http_error",json!({"status":response.status().as_u16(),"elapsed_ms":started.elapsed().as_millis()}));
@@ -233,6 +183,11 @@ pub async fn stream(
             response.status()
         );
     }
+    let mut actual_config = config.clone();
+    if let Some(model) = response.extensions().get::<String>() {
+        actual_config.model = model.clone();
+    }
+    let config = &actual_config;
     let content_type = response
         .headers()
         .get("content-type")
@@ -250,9 +205,10 @@ pub async fn stream(
     if let Some(trace) = &config.trace {
         trace.log(
             "response_headers",
-            json!({"elapsed_ms":started.elapsed().as_millis(),"status":response.status().as_u16()}),
+            json!({"elapsed_ms":started.elapsed().as_millis(),"status":response.status().as_u16(),"endpoint":response.url().as_str()}),
         );
     }
+    emit(Delta::Status(format!("实际模型：{}", config.model)))?;
     observation.phase = "waiting_first_event";
     emit(Delta::Phase("等待模型首个事件"))?;
     let stream = response
@@ -532,24 +488,6 @@ where
             observation.progress(&report);
         }
     }
-}
-
-async fn send(
-    config: &Config,
-    client: &reqwest::Client,
-    payload: &Value,
-) -> Result<reqwest::Response> {
-    let mut request = client
-        .post(config.endpoint()?)
-        .header("Accept", "text/event-stream")
-        .json(payload);
-    if let Some(key) = &config.api_key {
-        request = request.bearer_auth(key);
-    }
-    timeout(config.idle_duration(), request.send())
-        .await
-        .context("等待模型响应头超时")?
-        .context("连接模型服务失败")
 }
 
 fn publish(

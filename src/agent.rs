@@ -523,6 +523,7 @@ async fn inner(
         let result = {
             let request = api::stream(&request_config, &messages, |delta| {
                 match delta {
+                    Delta::Status(text) => emit(Event::Status(text)),
                     Delta::Phase(label) => emit(Event::Phase(label)),
                     Delta::Reasoning(text) => emit(Event::Reasoning(text)),
                     Delta::Started => emit(Event::UsageStarted { step }),
