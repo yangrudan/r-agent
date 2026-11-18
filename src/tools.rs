@@ -165,6 +165,14 @@ impl Plan {
             | Self::Http { preview, .. } => Some(preview),
         }
     }
+    pub fn approval_target(&self) -> String {
+        match self {
+            Self::Write { path, .. } => path.display().to_string(),
+            Self::Shell { root, .. } => format!("工作目录 {}", root.display()),
+            Self::Http { url, .. } => url.to_string(),
+            Self::Read(_) => String::new(),
+        }
+    }
     pub fn is_shell(&self) -> bool {
         matches!(self, Self::Shell { .. })
     }

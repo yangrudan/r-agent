@@ -31,6 +31,15 @@ enum Update {
     Models(Result<Vec<String>, String>),
 }
 
+struct PendingApproval {
+    token: u64,
+    tool: String,
+    target: String,
+    preview: String,
+    scroll: u16,
+    max_scroll: u16,
+}
+
 #[derive(Default)]
 struct Turn {
     prompt: String,
@@ -60,7 +69,7 @@ struct App {
     tx: mpsc::UnboundedSender<Update>,
     generation: Option<JoinHandle<()>>,
     controls: Option<mpsc::UnboundedSender<Control>>,
-    approval: Option<(u64, String)>,
+    approval: Option<PendingApproval>,
     queued: std::collections::VecDeque<String>,
     stopping: bool,
     request_id: u64,
@@ -111,6 +120,17 @@ impl App {
     }
 
     fn scroll_chat(&mut self, lines: i16) {
+        if let Some(approval) = &mut self.approval {
+            if lines > 0 {
+                approval.scroll = approval.scroll.saturating_sub(lines as u16);
+            } else {
+                approval.scroll = approval
+                    .scroll
+                    .saturating_add(lines.unsigned_abs())
+                    .min(approval.max_scroll);
+            }
+            return;
+        }
         if lines > 0 {
             self.scroll_back = self
                 .scroll_back
@@ -300,8 +320,21 @@ impl App {
                         }
                         self.status = "已应用 steer，重新决策".into();
                     }
-                    AgentEvent::Approval { token, preview } => {
-                        self.approval = Some((token, preview));
+                    AgentEvent::Approval {
+                        token,
+                        tool,
+                        target,
+                        preview,
+                    } => {
+                        self.approval = Some(PendingApproval {
+                            token,
+                            tool,
+                            target,
+                            preview,
+                            scroll: 0,
+                            max_scroll: 0,
+                        });
+                        self.picker = None;
                         self.scroll_back = 0;
                         self.status =
                             "待审批 [y/N]：输入 y 后 Enter 执行；N/空 Enter 拒绝；其他文本为 steer"
@@ -340,17 +373,31 @@ impl App {
     /// 返回 true 表示退出。命令和普通 Prompt 在此分流。
     fn submit(&mut self) -> bool {
         let input = self.input.trim().to_owned();
-        if let Some((token, _)) = &self.approval {
+        if let Some(approval) = &self.approval {
             if input.is_empty() || matches!(input.to_ascii_lowercase().as_str(), "y" | "n") {
                 if let Some(tx) = &self.controls {
                     let _ = tx.send(Control::Approve {
-                        token: *token,
+                        token: approval.token,
                         allow: input.eq_ignore_ascii_case("y"),
                     });
                 }
+                let allowed = input.eq_ignore_ascii_case("y");
+                let label = format!(
+                    "{} {} → {}",
+                    approval.tool,
+                    approval.target,
+                    if allowed {
+                        "已提交批准，等待执行结果"
+                    } else {
+                        "已拒绝"
+                    }
+                );
+                if let Some(turn) = self.turns.last_mut() {
+                    turn.note.push_str(&format!("{label}\n"));
+                }
                 self.approval = None;
                 self.reset_input();
-                self.status = "审批结果已提交".into();
+                self.status = label;
                 return false;
             }
         }
@@ -361,6 +408,11 @@ impl App {
             return true;
         }
         if input == "/model" {
+            if self.approval.is_some() {
+                self.status = "请先批准、拒绝，或 Esc 停止后再选择模型".into();
+                self.reset_input();
+                return false;
+            }
             self.reset_input();
             let mut state = ListState::default();
             state.select(Some(
@@ -503,6 +555,75 @@ impl App {
         }
     }
 
+    fn draw_approval(&mut self, frame: &mut Frame, area: Rect) {
+        let Some(approval) = &mut self.approval else {
+            return;
+        };
+        frame.render_widget(Clear, area);
+        let block = Block::bordered()
+            .border_type(ratatui::widgets::BorderType::Double)
+            .border_style(Style::new().fg(Color::Yellow))
+            .title(format!(
+                " 需要你的确认 · {} · 尚未执行 [y/N] ",
+                approval.tool
+            ));
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        let summary = Paragraph::new(vec![
+            Line::from(format!("工具：{}", terminal_text(&approval.tool)))
+                .yellow()
+                .bold(),
+            Line::from("状态：尚未执行，等待你的选择").yellow(),
+            Line::from(format!("目标：{}", terminal_text(&approval.target))).white(),
+        ])
+        .wrap(Wrap { trim: false });
+        let summary_height = summary.line_count(inner.width).min(5) as u16;
+        let [header, details, actions] = Layout::vertical([
+            Constraint::Length(summary_height),
+            Constraint::Min(1),
+            Constraint::Length(2),
+        ])
+        .areas(inner);
+        frame.render_widget(summary, header);
+        let lines: Vec<Line> = approval
+            .preview
+            .lines()
+            .map(|line| {
+                let color = if line.starts_with("+++") || line.starts_with("---") {
+                    Color::Cyan
+                } else if line.starts_with('+') {
+                    Color::Green
+                } else if line.starts_with('-') {
+                    Color::Red
+                } else if line.starts_with("@@") {
+                    Color::Cyan
+                } else {
+                    Color::White
+                };
+                Line::from(terminal_text(line)).style(Style::new().fg(color))
+            })
+            .collect();
+        let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
+        let line_count = paragraph.line_count(details.width).min(u16::MAX as usize) as u16;
+        approval.max_scroll = line_count.saturating_sub(details.height);
+        approval.scroll = approval.scroll.min(approval.max_scroll);
+        frame.render_widget(paragraph.scroll((approval.scroll, 0)), details);
+        frame.render_widget(
+            Paragraph::new(vec![
+                Line::from("y + Enter：批准一次    Enter / n + Enter：拒绝（默认）")
+                    .yellow()
+                    .bold(),
+                Line::from(format!(
+                    "详情 {}/{} · ↑↓ / PgUp/PgDn / 滚轮浏览 · 其他文字可 steer",
+                    approval.scroll.saturating_add(1),
+                    approval.max_scroll.saturating_add(1)
+                ))
+                .dark_gray(),
+            ]),
+            actions,
+        );
+    }
+
     fn draw(&mut self, frame: &mut Frame) {
         let [header, chat, input, footer] = Layout::vertical([
             Constraint::Length(2),
@@ -569,6 +690,9 @@ impl App {
             paragraph.scroll((max_scroll.saturating_sub(self.scroll_back), 0)),
             chat,
         );
+        if self.approval.is_some() {
+            self.draw_approval(frame, chat);
+        }
         let width = input.width.saturating_sub(2) as usize;
         let (visible, cursor_column) = self.input_view(width);
         frame.render_widget(
@@ -733,15 +857,24 @@ async fn event_loop(
                             KeyCode::Down if key.modifiers.contains(KeyModifiers::SHIFT) => {
                                 app.scroll_chat(-3)
                             }
+                            KeyCode::Up if app.approval.is_some() => app.scroll_chat(1),
+                            KeyCode::Down if app.approval.is_some() => app.scroll_chat(-1),
                             KeyCode::Up => app.browse_input(true),
                             KeyCode::Down => app.browse_input(false),
                             KeyCode::Left => app.move_left(),
                             KeyCode::Right => app.move_right(),
+                            KeyCode::Home if app.approval.is_some() => {
+                                app.approval.as_mut().unwrap().scroll = 0;
+                            }
                             KeyCode::Home => app.cursor = 0,
                             KeyCode::Backspace => app.backspace(),
                             KeyCode::Char(ch) => app.insert_input(&ch.to_string()),
                             KeyCode::PageUp => app.scroll_chat(10),
                             KeyCode::PageDown => app.scroll_chat(-10),
+                            KeyCode::End if app.approval.is_some() => {
+                                let approval = app.approval.as_mut().unwrap();
+                                approval.scroll = approval.max_scroll;
+                            }
                             KeyCode::End => {
                                 app.cursor = app.input.len();
                                 app.scroll_back = 0;
@@ -784,6 +917,89 @@ mod tests {
         let config = Config::parse_from(["r-agent"]);
         let (tx, _) = mpsc::unbounded_channel();
         App::new(config, tx)
+    }
+
+    fn screen_text(terminal: &Terminal<TestBackend>) -> String {
+        use unicode_width::UnicodeWidthStr;
+        let buffer = terminal.backend().buffer();
+        let mut output = String::new();
+        for y in 0..buffer.area.height {
+            let mut x = 0;
+            while x < buffer.area.width {
+                let symbol = buffer[(x, y)].symbol();
+                output.push_str(symbol);
+                x += symbol.width().max(1) as u16;
+            }
+            output.push('\n');
+        }
+        output
+    }
+
+    #[test]
+    fn approval_panel_exposes_target_details_and_default_rejection_at_top() {
+        let mut app = app();
+        app.approval = Some(PendingApproval {
+            token: 1,
+            tool: "http_get".into(),
+            target: "http://127.0.0.1:4188/".into(),
+            preview: "GET http://127.0.0.1:4188/\n宿主回环网络；不跟随重定向".into(),
+            scroll: 0,
+            max_scroll: 0,
+        });
+        let mut terminal = Terminal::new(TestBackend::new(90, 24)).unwrap();
+        terminal.draw(|f| app.draw(f)).unwrap();
+        let screen = screen_text(&terminal);
+        for expected in [
+            "http_get",
+            "http://127.0.0.1:4188/",
+            "GET http://127.0.0.1:4188/",
+            "尚未执行",
+            "批准一次",
+            "拒绝（默认）",
+        ] {
+            assert!(screen.contains(expected), "missing {expected}");
+        }
+        let approval = app.approval.as_mut().unwrap();
+        approval.tool = "write_file".into();
+        approval.target = "/tmp/example.txt".into();
+        approval.preview = format!("--- /tmp/example.txt\n+++ /tmp/example.txt\n@@ -1,1 +1,1 @@\n-old\n+new\n{}\n+LAST_CHANGE", "context\n".repeat(100));
+        terminal.draw(|f| app.draw(f)).unwrap();
+        assert_eq!(app.approval.as_ref().unwrap().scroll, 0);
+        app.scroll_chat(-i16::MAX);
+        terminal.draw(|f| app.draw(f)).unwrap();
+        let screen = screen_text(&terminal);
+        assert!(screen.contains("+LAST_CHANGE"));
+        assert!(screen.contains("拒绝（默认）"));
+        app.scroll_chat(i16::MAX);
+        assert_eq!(app.approval.as_ref().unwrap().scroll, 0);
+        for (w, h) in [(40, 12), (20, 8), (1, 1)] {
+            let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+            terminal.draw(|f| app.draw(f)).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn approval_defaults_to_no_and_binds_exact_token() {
+        let mut app = app();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        app.controls = Some(tx);
+        app.approval = Some(PendingApproval {
+            token: 42,
+            tool: "execute_shell".into(),
+            target: "工作目录 /tmp/project".into(),
+            preview: "printf hello".into(),
+            scroll: 0,
+            max_scroll: 0,
+        });
+        app.submit();
+        assert!(matches!(
+            rx.try_recv().unwrap(),
+            Control::Approve {
+                token: 42,
+                allow: false
+            }
+        ));
+        assert!(app.approval.is_none());
     }
 
     #[tokio::test]

@@ -23,7 +23,12 @@ pub enum Event {
     Reset,
     Status(String),
     SteerApplied(String),
-    Approval { token: u64, preview: String },
+    Approval {
+        token: u64,
+        tool: String,
+        target: String,
+        preview: String,
+    },
     ApprovalClosed,
     History(Vec<Value>),
 }
@@ -278,8 +283,13 @@ pub async fn run(
                     }
                     trace.log("steer_applied", data);
                 }
-                Event::Approval { token, preview } => {
-                    let mut data = json!({"token":token,"preview_bytes":preview.len()});
+                Event::Approval {
+                    token,
+                    preview,
+                    tool,
+                    ..
+                } => {
+                    let mut data = json!({"token":token,"tool":tool,"preview_bytes":preview.len()});
                     if trace.content_enabled() {
                         data["preview"] = json!(preview);
                     }
@@ -663,6 +673,8 @@ async fn inner(
                             let token = step; // Unique within this run; UI also verifies run_id.
                             emit(Event::Approval {
                                 token,
+                                tool: call.name.clone(),
+                                target: plan.approval_target(),
                                 preview: preview.to_owned(),
                             });
                             let approved = loop {

@@ -74,9 +74,9 @@ pub async fn run() -> Result<()> {
                         Event::Content(text) => { stdout.write_all(text.as_bytes())?; stdout.flush()?; }
                         Event::Reasoning(text) if show_reasoning => { stderr.write_all(terminal_text(&text).as_bytes())?; stderr.flush()?; }
                         Event::Status(text) => { writeln!(stderr, "{text}")?; }
-                        Event::Approval { token, preview } => {
+                        Event::Approval { token, tool, target, preview } => {
                             let preview = terminal_text(&preview);
-                            writeln!(stderr, "\n{preview}\n执行上述操作？[y/N]")?; stderr.flush()?;
+                            writeln!(stderr, "\n════ 等待人工确认：{} ════\n目标：{}\n状态：尚未执行\n\n{preview}\n\ny + Enter：批准一次；Enter / n + Enter：拒绝 [y/N]",terminal_text(&tool),terminal_text(&target))?; stderr.flush()?;
                             if io::stdin().is_terminal() {
                                 enable_raw_mode()?; raw.0 = true;
                                 approval = Some(ApprovalInput { token, input: String::new() });
