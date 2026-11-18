@@ -106,6 +106,17 @@ impl Drop for StreamTrace {
 
 pub async fn models(config: &Config) -> Result<Vec<String>> {
     let response = config.model_pool()?.models(config).await?;
+    if config.provider == crate::config::Provider::Mimo
+        && matches!(response.status().as_u16(), 404 | 405)
+    {
+        let mut models = config.models_in_priority()?;
+        for id in ["mimo-v2.6-pro", "mimo-v2.6-flash"] {
+            if !models.iter().any(|m| m == id) {
+                models.push(id.to_owned());
+            }
+        }
+        return Ok(models);
+    }
     let value: Value = timeout(config.idle_duration(), response.error_for_status()?.json())
         .await
         .context("读取模型列表超时")??;

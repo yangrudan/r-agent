@@ -51,6 +51,9 @@ struct Turn {
 
 struct App {
     config: Config,
+    maas_profile: Config,
+    mimo_profile: Config,
+    maas_models: Vec<String>,
     mouse_capture: bool,
     copy_draw_pending: bool,
     selection: Option<(Position, Position)>,
@@ -103,7 +106,23 @@ impl Drop for App {
 
 impl App {
     fn new(config: Config, tx: mpsc::UnboundedSender<Update>) -> Self {
+        use clap::{CommandFactory, FromArgMatches};
+        let maas_matches = Config::command().get_matches_from(["r-agent", "--provider", "maas"]);
+        let mut maas_profile = Config::from_arg_matches(&maas_matches).unwrap();
+        maas_profile.initialize(&maas_matches);
+        let mimo_matches = Config::command().get_matches_from(["r-agent", "--provider", "mimo"]);
+        let mut mimo_profile = Config::from_arg_matches(&mimo_matches).unwrap();
+        mimo_profile.initialize(&mimo_matches);
+        if config.provider == crate::config::Provider::Maas {
+            maas_profile = config.clone();
+        } else {
+            mimo_profile = config.clone();
+        }
+        let maas_models = vec![maas_profile.model.clone()];
         Self {
+            maas_profile,
+            mimo_profile,
+            maas_models,
             config,
             mouse_capture: true,
             copy_draw_pending: false,
@@ -289,6 +308,7 @@ impl App {
     }
 
     fn load_models(&mut self) {
+        self.merge_provider_models();
         if self.loading_models {
             return;
         }
@@ -309,7 +329,14 @@ impl App {
                 self.model_task = None;
                 match result {
                     Ok(models) => {
-                        self.models = models;
+                        if self.config.provider == crate::config::Provider::Maas {
+                            self.maas_models = models.clone();
+                            self.models = models;
+                        } else {
+                            self.models =
+                                models.into_iter().map(|m| format!("MiMo · {m}")).collect();
+                        }
+                        self.merge_provider_models();
                         if let Some(state) = &mut self.picker {
                             state.select(Some(
                                 self.models
@@ -320,7 +347,11 @@ impl App {
                         }
                         self.status = format!("已加载 {} 个模型", self.models.len());
                     }
-                    Err(error) => self.status = format!("读取模型失败：{error}；/model 可重试"),
+                    Err(error) => {
+                        self.merge_provider_models();
+                        self.status =
+                            format!("读取模型失败：{error}；仍可选择已知模型，/model 可重试");
+                    }
                 }
             }
             Update::Agent(id, event) if self.generation.is_some() && id == self.request_id => {
@@ -703,14 +734,67 @@ impl App {
         }
     }
 
+    fn merge_provider_models(&mut self) {
+        for id in [
+            &self.mimo_profile.model.clone(),
+            &"mimo-v2.6-pro".to_owned(),
+            &"mimo-v2.6-flash".to_owned(),
+        ] {
+            let entry = format!("MiMo · {id}");
+            if !self.models.contains(&entry) {
+                self.models.push(entry);
+            }
+        }
+        if self.config.provider == crate::config::Provider::Mimo {
+            for id in &self.maas_models {
+                let entry = format!("MaaS · {id}");
+                if !self.models.contains(&entry) {
+                    self.models.push(entry);
+                }
+            }
+        }
+    }
+
     fn select_model(&mut self) {
         if let Some(index) = self.picker.as_ref().and_then(ListState::selected) {
-            if let Some(model) = self.models.get(index) {
+            if let Some(selected) = self.models.get(index).cloned() {
+                let (provider, model) = if let Some(id) = selected.strip_prefix("MiMo · ") {
+                    (crate::config::Provider::Mimo, id.to_owned())
+                } else if let Some(id) = selected.strip_prefix("MaaS · ") {
+                    (crate::config::Provider::Maas, id.to_owned())
+                } else {
+                    (self.config.provider, selected)
+                };
                 if self.generation.is_some() {
                     self.status = "请等待回复完成，或 Esc 关闭选择框后再 Esc 停止生成".into();
                     return;
                 }
-                if self.config.model != *model {
+                if provider != self.config.provider {
+                    if provider == crate::config::Provider::Mimo
+                        && self.mimo_profile.api_key.is_none()
+                    {
+                        self.status = "请先设置 MIMO_API_KEY 并重启，再选择 MiMo 模型".into();
+                        return;
+                    }
+                    if self.config.provider == crate::config::Provider::Maas {
+                        self.maas_profile = self.config.clone();
+                    } else {
+                        self.mimo_profile = self.config.clone();
+                    }
+                    let profile = if provider == crate::config::Provider::Mimo {
+                        &self.mimo_profile
+                    } else {
+                        &self.maas_profile
+                    };
+                    self.config.provider = provider;
+                    self.config.base_url = profile.base_url.clone();
+                    self.config.api_key = profile.api_key.clone();
+                    self.config.fallback_models = profile.fallback_models.clone();
+                    self.config.pool = profile.pool.clone();
+                    self.config.context_window_tokens = None;
+                    self.context = None;
+                }
+                if self.config.model != model {
                     self.config.context_window_tokens = None;
                     self.context = None;
                 }
@@ -1184,13 +1268,12 @@ async fn event_loop(
             }
             match event::read()? {
                 Event::Key(key) if key.kind != KeyEventKind::Release => {
-                    if app.selection.is_some() {
-                        if key.code == KeyCode::Char('c')
-                            && key.modifiers.contains(KeyModifiers::CONTROL)
-                        {
-                            app.copy_selection()?;
-                            continue;
-                        }
+                    if app.selection.is_some()
+                        && key.code == KeyCode::Char('c')
+                        && key.modifiers.contains(KeyModifiers::CONTROL)
+                    {
+                        app.copy_selection()?;
+                        continue;
                     }
                     if key.code == KeyCode::F(2) {
                         app.toggle_mouse();

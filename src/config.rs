@@ -1,12 +1,25 @@
 use anyhow::{bail, Context, Result};
-use clap::Parser;
+use clap::{Parser, ValueEnum};
 use reqwest::Url;
 use std::time::Duration;
+
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum Provider {
+    Maas,
+    Mimo,
+}
 
 /// 向内部模型发送一次 Prompt，并立即打印流式回复。
 #[derive(Parser, Clone)]
 #[command(version, about)]
 pub struct Config {
+    /// 模型服务提供方
+    #[arg(long, env = "R_AGENT_PROVIDER", value_enum, default_value = "maas")]
+    pub provider: Provider,
+    /// MiMo 凭据，与内部 MaaS 密钥分离
+    #[arg(long, env = "MIMO_API_KEY", hide_env_values = true)]
+    pub mimo_api_key: Option<String>,
+
     /// OpenAI 兼容 API 根地址，如 http://host:port/v1；也接受完整 completions 地址
     #[arg(
         long,
@@ -82,6 +95,36 @@ pub struct Config {
 }
 
 impl Config {
+    pub fn initialize(&mut self, matches: &clap::ArgMatches) {
+        if self.provider == Provider::Mimo {
+            use clap::parser::ValueSource;
+            if matches.value_source("base_url") != Some(ValueSource::CommandLine) {
+                self.base_url = std::env::var("MIMO_BASE_URL")
+                    .unwrap_or_else(|_| "https://api.xiaomimimo.com/v1".into());
+            }
+            if matches.value_source("model") != Some(ValueSource::CommandLine) {
+                self.model = std::env::var("MIMO_MODEL").unwrap_or_else(|_| "mimo-v2.6-pro".into());
+            }
+            if matches.value_source("api_key") != Some(ValueSource::CommandLine) {
+                self.api_key = self.mimo_api_key.clone();
+            }
+            if matches.value_source("fallback_models") != Some(ValueSource::CommandLine) {
+                self.fallback_models = std::env::var("MIMO_FALLBACK_MODELS")
+                    .ok()
+                    .map(|s| s.split(',').map(str::to_owned).collect())
+                    .unwrap_or_default();
+            }
+        }
+    }
+
+    pub fn authenticate(&self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        match &self.api_key {
+            Some(key) if self.provider == Provider::Mimo => request.header("api-key", key),
+            Some(key) => request.bearer_auth(key),
+            None => request,
+        }
+    }
+
     pub fn endpoint(&self) -> Result<Url> {
         if self.model.trim().is_empty() || self.prompt.as_ref().is_some_and(|p| p.trim().is_empty())
         {

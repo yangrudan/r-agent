@@ -242,3 +242,22 @@ Python 测试使用本地模拟 SSE 服务，无需真实模型或密钥。TUI �
 鼠标默认由 TUI 处理：在对话区按住左键拖选，选区高亮并冻结当前显示，松开后通过 OSC52 请求终端复制；Ctrl+C 可再次复制选区，其他按键或滚轮解除选择。终端需要允许 OSC52 剪贴板写入。F2 或 /mouse 可切换为终端原生鼠标模式。
 
 需要终端右键菜单复制或选择输入框时，按 F2 进入原生复制模式：界面暂停刷新、关闭鼠标捕获，可拖选任意可见文字并右键复制。F2 或 Esc 返回交互；复制模式下任务仍在后台运行，其他按键不提交输入或审批。
+
+
+## Xiaomi MiMo
+
+官方文档：https://mimo.mi.com/docs/zh-CN/quick-start/summary/first-api-call
+
+```sh
+export MIMO_API_KEY="你的 MiMo API Key"
+r-agent --provider mimo
+r-agent --provider mimo --model mimo-v2.6-flash '介绍一下这个项目'
+```
+
+默认按量 API 地址为 https://api.xiaomimimo.com/v1，模型 mimo-v2.6-pro。采用 api-key 请求头与 max_completion_tokens，沿用 SSE、用量统计、单步工具协议、审批及模型熔断。/model 优先查询 /models；该接口返回404/405时展示配置模型及文档列出的 pro/flash 文本模型，不代表账号已获授权。
+
+可通过 MIMO_MODEL、MIMO_BASE_URL、MIMO_FALLBACK_MODELS 配置默认值；--model、--base-url、--fallback-model 参数优先。MIMO_API_KEY 或 --mimo-api-key 提供密钥，也支持显式 --api-key。选择 mimo 时忽略 MASS_* 环境变量，防止跨服务沿用内部密钥和模型配置。保持默认 maas 则使用原 MASS_* 配置。
+
+Token Plan 用户按官方文档使用专属地址和凭据，例如 MIMO_BASE_URL=https://token-plan-cn.xiaomimimo.com/v1。当前接入文本 Chat Completions，不包括语音和图片上传。
+
+/model 菜单同时展示当前服务模型和 MiMo 文本模型（MiMo · 前缀）；选中后切换服务地址、独立凭据及连接池。需预先设置 MIMO_API_KEY；可切回缓存的 MaaS 模型。

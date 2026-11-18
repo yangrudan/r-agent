@@ -3,7 +3,7 @@ use crate::{
     config::Config,
 };
 use anyhow::{Context, Result};
-use clap::Parser;
+use clap::{CommandFactory, FromArgMatches};
 use crossterm::{
     event::{self, Event as TerminalEvent, KeyCode, KeyModifiers},
     terminal::{disable_raw_mode, enable_raw_mode},
@@ -38,7 +38,9 @@ impl Drop for RawGuard {
 }
 
 pub async fn run() -> Result<()> {
-    let config = Config::parse();
+    let matches = Config::command().get_matches();
+    let mut config = Config::from_arg_matches(&matches)?;
+    config.initialize(&matches);
     if config.replay.is_some() {
         return crate::replay::run(&config).await;
     }

@@ -88,9 +88,7 @@ impl ModelPool {
 
     pub async fn models(&self, config: &Config) -> Result<Response> {
         let mut request = self.client.get(config.models_endpoint()?);
-        if let Some(key) = &config.api_key {
-            request = request.bearer_auth(key);
-        }
+        request = config.authenticate(request);
         Ok(tokio::time::timeout(config.idle_duration(), request.send())
             .await
             .context("读取模型列表超时")??)
@@ -197,9 +195,14 @@ impl ModelPool {
                     json!({"model":model,"endpoint":url.as_str()}),
                 );
             }
-            notify(format!("MaaS 模型 {} · {}", model, url))?;
+            notify(format!("MaaS 模型 {model} · {url}"))?;
             let mut body = payload.cloned().map(|mut body| {
                 body["model"] = json!(model);
+                if config.provider == crate::config::Provider::Mimo {
+                    if let Some(limit) = body.as_object_mut().unwrap().remove("max_tokens") {
+                        body["max_completion_tokens"] = limit;
+                    }
+                }
                 body
             });
             let mut usage_retried = false;
@@ -219,9 +222,7 @@ impl ModelPool {
                         .json(body),
                     None => self.client.get(url.clone()),
                 };
-                if let Some(key) = &config.api_key {
-                    request = request.bearer_auth(key);
-                }
+                request = config.authenticate(request);
                 let sent = tokio::time::timeout(config.idle_duration(), request.send()).await;
                 let (failure, retry, reason, response) = match sent {
                     Err(_) => (true, true, "等待模型响应头超时".to_string(), None),
