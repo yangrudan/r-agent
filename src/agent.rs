@@ -22,7 +22,18 @@ pub enum Event {
     Reasoning(String),
     Reset,
     Status(String),
+    Phase(&'static str),
     SteerApplied(String),
+    Context(crate::usage::ContextInfo),
+    UsageStarted {
+        step: u64,
+    },
+    Usage {
+        step: u64,
+        usage: crate::usage::TokenUsage,
+        finished: bool,
+        complete: bool,
+    },
     Approval {
         token: u64,
         tool: String,
@@ -292,7 +303,14 @@ pub async fn run(
     }
     let mut sink = emit;
     let event_trace = trace.clone();
+    let mut phases = crate::trace::PhaseClock::default();
+    let mut observed_history = history.len();
     let mut emit = move |event: Event| {
+        if let Event::Phase(label) = &event {
+            if !phases.transition(label, event_trace.as_ref()) {
+                return;
+            }
+        }
         if let Some(trace) = &event_trace {
             match &event {
                 Event::Status(text) => trace.log("state", json!({"status":text})),
@@ -316,7 +334,8 @@ pub async fn run(
                     trace.log("approval_requested", data);
                 }
                 Event::ApprovalClosed => trace.log("approval_closed", json!({})),
-                Event::History(messages) => {
+                Event::History(messages) if messages.len() > observed_history => {
+                    observed_history = messages.len();
                     if let Some(content) = messages
                         .last()
                         .and_then(|m| m["content"].as_str())
@@ -405,6 +424,7 @@ pub async fn run(
         pending.clear();
     }
     emit(Event::ApprovalClosed);
+    drop(emit); // Close the final monotonic phase span before run_end.
     if let Some(trace) = &trace {
         trace.log("run_end",json!({"cancelled":cancelled,"error":error,"pending":pending.len(),"history_messages":history.len()}));
         if let Err(trace_error) = trace.check() {
@@ -469,10 +489,9 @@ async fn inner(
                 Control::Approve { .. } => {}
             }
         }
+        emit(Event::Phase("构建模型请求"));
         let messages = request_messages(config, sandbox, history, inference_retries);
-        if serde_json::to_vec(&messages)?.len() > 512 * 1024 {
-            bail!("上下文超过 512 KiB，请 /clear 或缩小读取范围");
-        }
+        let context_bytes = serde_json::to_vec(&messages)?.len();
         emit(Event::Reset);
         emit(Event::Status(format!(
             "决策 {step}/{} · 等待模型响应",
@@ -484,13 +503,39 @@ async fn inner(
             .saturating_mul(1 << inference_retries)
             .min(32768)
             .max(config.max_tokens);
+        emit(Event::Context(crate::usage::ContextInfo {
+            step,
+            bytes: context_bytes,
+            messages: messages.len(),
+            max_output: request_config.max_tokens,
+            window: config.context_window_tokens,
+            excerpted: inference_retries > 0,
+        }));
+        if context_bytes > crate::usage::CONTEXT_BYTES {
+            bail!(
+                "上下文JSON为 {} KiB，超过客户端 512 KiB 上限，请 /clear 或缩小读取范围",
+                context_bytes / 1024
+            );
+        }
         let mut response = String::new();
         let mut visible = false;
         let mut preview_sent = 0;
         let result = {
             let request = api::stream(&request_config, &messages, |delta| {
                 match delta {
+                    Delta::Phase(label) => emit(Event::Phase(label)),
                     Delta::Reasoning(text) => emit(Event::Reasoning(text)),
+                    Delta::Started => emit(Event::UsageStarted { step }),
+                    Delta::Usage {
+                        usage,
+                        finished,
+                        complete,
+                    } => emit(Event::Usage {
+                        step,
+                        usage,
+                        finished,
+                        complete,
+                    }),
                     Delta::Content(text) => {
                         response.push_str(&text);
                         if response.len() > 1024 * 1024 {
@@ -582,6 +627,7 @@ async fn inner(
             visible = false;
             emit(Event::Reset);
         }
+        emit(Event::Phase("解析与校验"));
         let decoded = if let Some(error) = &report.protocol_error {
             Err(anyhow::anyhow!("模型协议适配失败：{error}"))
         } else {
@@ -599,6 +645,7 @@ async fn inner(
         if let Some(trace) = &config.trace {
             match &action {
                 Ok(Action::Tool(call)) => {
+                    trace.begin_tool();
                     let mut data = json!({"kind":"tool","name":call.name,"argument_keys":call.arguments.as_object().map(|o| o.keys().collect::<Vec<_>>())});
                     if trace.content_enabled() {
                         data["arguments"] = call.arguments.clone();
@@ -670,11 +717,12 @@ async fn inner(
                     bail!("同一工具和参数连续重复超过 3 次，停止循环");
                 }
                 let label = tool_label(&call);
+                emit(Event::Phase("工具校验与准备"));
                 emit(Event::Status(format!("工具 {label} · 校验与准备")));
                 let owned_sandbox = sandbox.clone();
                 let owned_call = call.clone();
                 let prepared = {
-                    let trace = config.trace.clone();
+                    let trace = config.trace.as_ref().map(crate::trace::Trace::snapshot);
                     let preparation = async move {
                         let plan = tokio::task::spawn_blocking(move || {
                             tools::prepare(&owned_sandbox, &owned_call)
@@ -732,6 +780,7 @@ async fn inner(
                     Ok(plan) => {
                         if let Some(preview) = plan.preview() {
                             let token = step; // Unique within this run; UI also verifies run_id.
+                            emit(Event::Phase("等待人工审批"));
                             emit(Event::Approval {
                                 token,
                                 tool: call.name.clone(),
@@ -779,6 +828,7 @@ async fn inner(
                                 continue;
                             }
                         }
+                        emit(Event::Phase("工具执行"));
                         emit(Event::Status(format!("工具 {label} · 执行中")));
                         *active = Some((response.clone(), call.name.clone()));
                         let is_shell = plan.is_shell();

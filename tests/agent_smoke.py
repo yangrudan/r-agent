@@ -51,6 +51,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             with lock:
                 seen.append(body)
             case = first.split()[0]
+            if case == 'USAGE_UNSUPPORTED' and 'stream_options' in body:
+                self.send_response(400)
+                self.send_header('Content-Type','application/json')
+                self.end_headers()
+                self.wfile.write(b'{"error":"unsupported stream_options"}')
+                return
             last = messages[-1]['content']
             results = [json.loads(m['content']) for m in messages if m['role'] == 'user' and m['content'].startswith('{"tool_result"')]
             repairs = [m for m in messages if m['role'] == 'system' and '格式或参数错误' in m['content']]
@@ -197,7 +203,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 time.sleep(2)
             if case == 'INCOMPLETE':
                 return  # Never execute a complete-looking call from an incomplete network stream.
-            self.wfile.write(('data: ' + json.dumps({'choices': [{'delta': {}, 'finish_reason': finish_reason}], 'usage': {'completion_tokens': 100, 'completion_tokens_details': {'reasoning_tokens': 100 if reasoning else 0}}}) + '\n\n').encode())
+            terminal={'choices': [{'delta': {}, 'finish_reason': finish_reason}]}
+            if case != 'NO_USAGE':
+                terminal['usage']={'prompt_tokens':20,'completion_tokens':100,'total_tokens':120,'completion_tokens_details':{'reasoning_tokens':100 if reasoning else 0},'prompt_tokens_details':{'cached_tokens':10}}
+            self.wfile.write(('data: '+json.dumps(terminal)+'\n\n').encode())
             self.wfile.write(b'data: [DONE]\n\n')
             self.wfile.flush()
         except (BrokenPipeError, ConnectionResetError):
@@ -279,6 +288,14 @@ try:
         batch = cli('NATIVE_BATCH')
         assert batch.returncode != 0 and not (root/'bad.txt').exists(), batch
         print('PASS: Kimi raw/structured channels, think tags, XTML tool calls, native fragmented calls, malformed/batch calls rejected without thought/control leakage')
+        unsupported = cli('USAGE_UNSUPPORTED')
+        assert unsupported.returncode == 0 and '实际usage' in unsupported.stderr, unsupported
+        assert len([b for b in seen if b['messages'][1]['content']=='USAGE_UNSUPPORTED'])==2
+        missing = cli('NO_USAGE')
+        assert missing.returncode == 0 and '入 未知' in missing.stderr and '出 未知' in missing.stderr, missing
+        reported = cli('USAGE_REPORTED')
+        assert reported.returncode == 0 and '入 20' in reported.stderr and '出 100' in reported.stderr and '缓存 10' in reported.stderr, reported
+        print('PASS: actual prompt/output/cache usage, unknown usage stays unknown, unsupported usage-option retry is bounded')
         metadata_path = root / 'metadata.trace.jsonl'
         metadata = cli('READ CLIENT_SENSITIVE_PROMPT', '--trace-file', str(metadata_path))
         assert metadata.returncode == 0, metadata
@@ -298,6 +315,44 @@ try:
         before = len(get_hits)
         assert cli('HTTP_DENY').returncode == 0
         assert len(get_hits) == before
+        # Correlation and spans remain valid across requests, tools and completion.
+        assert all('step_id' in row and 'elapsed_ms' in row for row in lines)
+        requests = [row for row in lines if row['event']=='model_request']
+        assert len({row['request_id'] for row in requests}) == len(requests) == 2
+        assert all(row['request_id'] and row['tool_call_id'] for row in lines if row['event']=='tool_result')
+        assert any(row['event']=='phase_end' and row['data']['duration_ms']>=0 for row in lines)
+        assert not any(row['event']=='sse_capture' for row in lines)
+        for row in lines:
+            if row['event']=='model_response':
+                assert row['data']['first_event_ms'] is not None
+                assert row['data']['first_content_ms'] is not None
+        detailed_rows = [json.loads(line) for line in details_path.read_text().splitlines()]
+        first_request = next(row['request_id'] for row in detailed_rows if row['event']=='model_request')
+        before_requests = len(seen)
+        replay = subprocess.run([BIN,'--replay',str(details_path),'--replay-request',first_request,
+                                 '--base-url','invalid-and-offline'],capture_output=True,text=True,timeout=5)
+        assert replay.returncode==0, replay
+        replayed = json.loads(replay.stdout)
+        assert replayed['action']['call']['name']=='read_file' and replayed['tools_executed'] is False, replayed
+        final_replay = subprocess.run([BIN,'--replay',str(details_path)],capture_output=True,text=True,timeout=5)
+        assert json.loads(final_replay.stdout)['action']['kind']=='final', final_replay
+        assert len(seen)==before_requests, 'Replay must not make model requests'
+        # Capture a failed stream and reproduce its error without contacting the mock.
+        broken_path = root/'broken.trace.jsonl'
+        broken = cli('INCOMPLETE','--trace-file',str(broken_path),'--trace-content')
+        assert broken.returncode!=0, broken
+        broken_replay = subprocess.run([BIN,'--replay',str(broken_path)],capture_output=True,text=True,timeout=5)
+        assert broken_replay.returncode==0 and 'stream_error' in json.loads(broken_replay.stdout), broken_replay
+        # A tool preview during replay must never write a file.
+        synthetic_path = root/'offline.trace.jsonl'
+        wire = 'data: '+json.dumps({'choices':[{'delta':{'content':tool('write_file',path='never.txt',content='NO')}}]})+'\n\ndata: [DONE]\n\n'
+        synthetic_path.write_text('\n'.join(json.dumps(row) for row in [
+            {'event':'model_request','request_id':'offline','data':{'model':'test'}},
+            {'event':'sse_capture','request_id':'offline','data':{'hex':wire.encode().hex(),'complete':True,'truncated':False}}
+        ])+'\n')
+        preview = subprocess.run([BIN,'--replay',str(synthetic_path),'--workspace',str(root)],capture_output=True,text=True,timeout=5)
+        assert json.loads(preview.stdout)['action']['kind']=='tool_preview_only' and not (root/'never.txt').exists(), preview
+        print('PASS: correlated requests/tools, monotonic phase spans, offline DSML/final/error replay without network or tool execution')
         print('PASS: metadata/content trace modes, DSML normalization, reject DSML batches, Shell/HTTP still require approval')
         documentation = cli('DOC_OVERVIEW')
         assert documentation.returncode == 0 and 'parser.rs' in documentation.stdout, documentation

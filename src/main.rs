@@ -5,10 +5,12 @@ mod config;
 mod files;
 mod model;
 mod parser;
+mod replay;
 mod sse;
 mod tools;
 mod trace;
 mod tui;
+mod usage;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {

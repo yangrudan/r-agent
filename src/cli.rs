@@ -39,6 +39,9 @@ impl Drop for RawGuard {
 
 pub async fn run() -> Result<()> {
     let config = Config::parse();
+    if config.replay.is_some() {
+        return crate::replay::run(&config).await;
+    }
     config.endpoint()?;
     let Some(prompt) = config.prompt.clone() else {
         return crate::tui::run(config).await;
@@ -73,6 +76,9 @@ pub async fn run() -> Result<()> {
                     Update::Event(event) => match event {
                         Event::Content(text) => { stdout.write_all(text.as_bytes())?; stdout.flush()?; }
                         Event::Reasoning(text) if show_reasoning => { stderr.write_all(terminal_text(&text).as_bytes())?; stderr.flush()?; }
+                        Event::Context(info) => {writeln!(stderr,"{}",info.line())?;}
+                        Event::Usage {usage,finished:true,complete,..} => {writeln!(stderr,"\n实际usage：{}{}",usage.line(),if complete {""}else{"（未报告或不完整）"})?;}
+                        Event::Phase(label) => { writeln!(stderr,"阶段：{label}")?; }
                         Event::Status(text) => { writeln!(stderr, "{text}")?; }
                         Event::Approval { token, tool, target, preview } => {
                             let preview = terminal_text(&preview);

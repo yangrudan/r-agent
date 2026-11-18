@@ -37,6 +37,12 @@ pub struct Config {
     pub trace_content: bool,
     #[arg(skip)]
     pub trace: Option<crate::trace::Trace>,
+    /// 离线回放详细 trace 中的一次响应（不联网、不执行工具）
+    #[arg(long, conflicts_with_all=["prompt", "trace_file"])]
+    pub replay: Option<std::path::PathBuf>,
+    /// 指定回放 request_id；默认选择 trace 中最后一次模型请求
+    #[arg(long, requires = "replay")]
+    pub replay_request: Option<String>,
     /// Agent 工作目录；写操作仅限该目录
     #[arg(long, default_value = ".")]
     pub workspace: std::path::PathBuf,
@@ -54,6 +60,12 @@ pub struct Config {
     /// 单次模型生成 token 预算（包含推理模型的思考，避免服务端默认预算过小）
     #[arg(long, default_value = "8192", value_parser = clap::value_parser!(u64).range(256..=65536))]
     pub max_tokens: u64,
+    /// 已确认的当前模型上下文 token 上限，仅用于展示；未知时不估计
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+    pub context_window_tokens: Option<u64>,
+    /// 禁止请求 SSE usage 元数据（仅用于不兼容 stream_options 的服务）
+    #[arg(long)]
+    pub no_stream_usage: bool,
     /// 每轮最多模型决策次数（包括格式修正）
     #[arg(long, default_value = "32", value_parser = clap::value_parser!(u64).range(1..=128))]
     pub max_steps: u64,

@@ -57,6 +57,14 @@ struct App {
     history_index: Option<usize>,
     input_draft: String,
     started_at: Instant,
+    phase: Option<&'static str>,
+    phase_at: Instant,
+    run_at: Instant,
+    context: Option<crate::usage::ContextInfo>,
+    usage: crate::usage::Ledger,
+    stats_open: bool,
+    stats_scroll: u16,
+    stats_max: u16,
     turns: Vec<Turn>,
     history: Vec<Value>,
     models: Vec<String>,
@@ -98,6 +106,14 @@ impl App {
             history_index: None,
             input_draft: String::new(),
             started_at: Instant::now(),
+            phase: None,
+            phase_at: Instant::now(),
+            run_at: Instant::now(),
+            context: None,
+            usage: crate::usage::Ledger::default(),
+            stats_open: false,
+            stats_scroll: 0,
+            stats_max: 0,
             turns: Vec::new(),
             history: Vec::new(),
             models: Vec::new(),
@@ -120,6 +136,17 @@ impl App {
     }
 
     fn scroll_chat(&mut self, lines: i16) {
+        if self.stats_open {
+            if lines > 0 {
+                self.stats_scroll = self.stats_scroll.saturating_sub(lines as u16);
+            } else {
+                self.stats_scroll = self
+                    .stats_scroll
+                    .saturating_add(lines.unsigned_abs())
+                    .min(self.stats_max);
+            }
+            return;
+        }
         if let Some(approval) = &mut self.approval {
             if lines > 0 {
                 approval.scroll = approval.scroll.saturating_sub(lines as u16);
@@ -236,6 +263,8 @@ impl App {
                 "等待审批 [y/N]"
             } else if self.stopping {
                 "正在停止"
+            } else if let Some(phase) = self.phase {
+                phase
             } else {
                 match self.turns.last() {
                     Some(turn) if !turn.content.is_empty() => "正在回复",
@@ -286,7 +315,19 @@ impl App {
             }
             Update::Agent(id, event) if self.generation.is_some() && id == self.request_id => {
                 match event {
+                    AgentEvent::Phase(label) => {
+                        self.phase = Some(label);
+                        self.phase_at = Instant::now();
+                    }
                     AgentEvent::History(history) => self.history = history,
+                    AgentEvent::Context(info) => self.context = Some(info),
+                    AgentEvent::UsageStarted { step } => self.usage.start(id, step),
+                    AgentEvent::Usage {
+                        step,
+                        usage,
+                        finished,
+                        complete,
+                    } => self.usage.update(id, step, &usage, finished, complete),
                     AgentEvent::Content(text) => {
                         if let Some(turn) = self.turns.last_mut() {
                             turn.content.push_str(&text);
@@ -335,6 +376,7 @@ impl App {
                             max_scroll: 0,
                         });
                         self.picker = None;
+                        self.stats_open = false;
                         self.scroll_back = 0;
                         self.status =
                             "待审批 [y/N]：输入 y 后 Enter 执行；N/空 Enter 拒绝；其他文本为 steer"
@@ -345,6 +387,7 @@ impl App {
             }
             Update::Finished(id, outcome) if self.generation.is_some() && id == self.request_id => {
                 self.generation = None;
+                self.phase = None;
                 self.controls = None;
                 self.approval = None;
                 self.stopping = false;
@@ -425,6 +468,18 @@ impl App {
             self.load_models();
             return false;
         }
+        if input == "/usage" || input == "/context" {
+            if self.approval.is_some() {
+                self.status = "请先处理当前审批，避免用量面板遮住待确认操作".into();
+                self.reset_input();
+                return false;
+            }
+            self.stats_open = !self.stats_open;
+            self.stats_scroll = 0;
+            self.picker = None;
+            self.reset_input();
+            return false;
+        }
         if input == "/trace" {
             self.status = self.config.trace_file.as_ref().map_or("Trace 未开启；启动时加 --trace-file /tmp/r-agent.jsonl（正文另加 --trace-content）".into(),|p| format!("Trace: {}，正文记录={}",p.display(),self.config.trace_content));
             self.reset_input();
@@ -432,7 +487,7 @@ impl App {
         }
         if input == "/help" {
             self.reset_input();
-            self.status = "/steer 文本 调整任务 · /next 文本 排队 · /read 路径 读取文件 · /model 选模型 · /clear 清空对话 · /quit 退出 · Ctrl+R 思考 · 滚轮/Shift+↑↓ 滚动 · Esc 停止".into();
+            self.status = "/usage 上下文与用量 · /steer 文本 调整任务 · /next 文本 排队 · /read 路径 读取文件 · /model 选模型 · /clear 清空对话 · /quit 退出 · Ctrl+R 思考 · 滚轮/Shift+↑↓ 滚动 · Esc 停止".into();
             return false;
         }
         if self.generation.is_some() {
@@ -465,6 +520,9 @@ impl App {
             self.reset_input();
             self.turns.clear();
             self.history.clear();
+            self.request_id += 1; // New empty context; session usage remains in the ledger.
+            self.context = None;
+            self.stats_open = false;
             self.scroll_back = 0;
             self.status = "已清空对话".into();
             return false;
@@ -489,6 +547,11 @@ impl App {
     }
 
     fn start(&mut self, input: String) {
+        self.phase = None;
+        self.phase_at = Instant::now();
+        self.run_at = Instant::now();
+        self.context = None;
+        self.stats_open = false;
         self.scroll_back = 0;
         self.stopping = false;
         self.turns.push(Turn {
@@ -548,11 +611,86 @@ impl App {
                     self.status = "请等待回复完成，或 Esc 关闭选择框后再 Esc 停止生成".into();
                     return;
                 }
+                if self.config.model != *model {
+                    self.config.context_window_tokens = None;
+                    self.context = None;
+                }
                 self.config.model = model.clone();
                 self.status = format!("已切换到 {model}，保留当前对话上下文");
                 self.picker = None;
             }
         }
+    }
+
+    fn draw_stats(&mut self, frame: &mut Frame, area: Rect) {
+        frame.render_widget(Clear, area);
+        let last = self
+            .context
+            .as_ref()
+            .map(|c| self.usage.last(self.request_id, c.step))
+            .unwrap_or_default();
+        let run = self.usage.summary(Some(self.request_id));
+        let session = self.usage.summary(None);
+        let token = |value: Option<u64>| {
+            value.map_or("未知（服务未报告）".into(), |n| n.to_string())
+        };
+        let mut lines = vec![format!("模型：{}", self.config.model)];
+        if let Some(context) = &self.context {
+            lines.push(context.line());
+            let window = context.window.map_or(
+                "未知；可用 --context-window-tokens 配置确认过的上限".into(),
+                |n| format!("配置上限 {n} tokens（不是自动检测值）"),
+            );
+            lines.push(format!("模型窗口：{window}"));
+            if let (Some(input), Some(window)) = (last.input, context.window) {
+                lines.push(format!(
+                    "服务已报告输入 / 配置窗口：{input}/{window}（{:.1}%）",
+                    input as f64 * 100. / window as f64
+                ));
+            }
+        } else {
+            lines.push(format!(
+                "当前会话历史：{} 条；尚无本次请求上下文",
+                self.history.len()
+            ));
+        }
+        lines.extend([
+            format!("本次输入 tokens：{}", token(last.input)),
+            format!("本次输出 tokens：{}", token(last.output)),
+            format!(
+                "其中思考 tokens：{}（包含于输出，不重复相加）",
+                token(last.reasoning)
+            ),
+            format!("其中缓存命中 tokens：{}（包含于输入）", token(last.cached)),
+            format!("本次总 tokens：{}", token(last.total)),
+            format!("本轮累计：{}", run.line()),
+            format!("会话累计（跨任务/模型）：{}", session.line()),
+            format!(
+                "本轮完成请求 {}/{}，完整usage {}/{}；会话完成 {}/{}",
+                run.finished,
+                run.requests,
+                run.complete,
+                run.requests,
+                session.finished,
+                session.requests
+            ),
+            "≥ 表示已知下界；中断、缺失用量均不记作 0。".into(),
+            "上下文JSON字节不是token数，也不是模型窗口上限。".into(),
+            "/clear 清上下文但保留本进程实际用量，重启后清零。".into(),
+        ]);
+        let base = Style::new().fg(Color::White).bg(Color::Rgb(18, 18, 18));
+        let block = Block::bordered()
+            .style(base)
+            .title(" 上下文与实际用量 · ↑↓/滚轮滚动 · Esc 返回 ");
+        let inner = block.inner(area);
+        let paragraph = Paragraph::new(lines.join("\n"))
+            .style(base)
+            .wrap(Wrap { trim: false });
+        self.stats_max = (paragraph.line_count(inner.width).min(u16::MAX as usize) as u16)
+            .saturating_sub(inner.height);
+        self.stats_scroll = self.stats_scroll.min(self.stats_max);
+        frame.render_widget(block, area);
+        frame.render_widget(paragraph.scroll((self.stats_scroll, 0)), inner);
     }
 
     fn draw_approval(&mut self, frame: &mut Frame, area: Rect) {
@@ -630,9 +768,17 @@ impl App {
     }
 
     fn draw(&mut self, frame: &mut Frame) {
-        let [header, chat, input, footer] = Layout::vertical([
+        let stats_height = if frame.area().height >= 22 {
+            3
+        } else if frame.area().height >= 14 {
+            1
+        } else {
+            0
+        };
+        let [header, chat, stats, input, footer] = Layout::vertical([
             Constraint::Length(2),
             Constraint::Min(1),
+            Constraint::Length(stats_height),
             Constraint::Length(3),
             Constraint::Length(2),
         ])
@@ -697,6 +843,34 @@ impl App {
         );
         if self.approval.is_some() {
             self.draw_approval(frame, chat);
+        } else if self.stats_open {
+            self.draw_stats(frame, chat);
+        }
+        if stats_height > 0 {
+            let context = self.context.as_ref().map_or(
+                "上下文：尚未构建请求 · /usage 查看实际用量".into(),
+                |c| c.line(),
+            );
+            let last = self
+                .context
+                .as_ref()
+                .map(|c| self.usage.last(self.request_id, c.step))
+                .unwrap_or_default();
+            let run = self.usage.summary(Some(self.request_id));
+            let session = self.usage.summary(None);
+            frame.render_widget(
+                Paragraph::new(vec![
+                    Line::from(context),
+                    Line::from(format!("本次实际usage：{}", last.line())),
+                    Line::from(format!(
+                        "本轮 {} | 会话 {} · /usage 详情",
+                        run.brief(),
+                        session.brief()
+                    )),
+                ])
+                .style(Style::new().fg(Color::White).bg(Color::Rgb(18, 18, 18))),
+                stats,
+            );
         }
         let width = input.width.saturating_sub(2) as usize;
         let (visible, cursor_column) = self.input_view(width);
@@ -719,9 +893,14 @@ impl App {
             Paragraph::new(vec![
                 Line::from(if self.exit_armed_at.is_some_and(|at| at.elapsed() < Duration::from_secs(2)) {
                         "再次按 Ctrl+C 退出（2 秒内）；其他按键取消，会话退出后不保存".to_owned()
+                    } else if self.generation.is_some() {
+                        format!("决策 {}/{} · {} · 阶段 {:.1}s · 本轮 {:.1}s · {}",
+                            self.context.as_ref().map_or(0, |c| c.step), self.config.max_steps,
+                            self.phase.unwrap_or("启动中"), self.phase_at.elapsed().as_secs_f64(),
+                            self.run_at.elapsed().as_secs_f64(), self.status)
                     } else { self.status.clone() }),
                 Line::from(
-                    "/model 模型 · /clear 清空 · Ctrl+R 思考 · 滚轮/Shift+↑↓ 滚动 · Ctrl+C 连按两次退出",
+                    "/usage 用量 · /model 模型 · /clear 清空 · Ctrl+R 思考 · 滚轮/Shift+↑↓ 滚动 · Ctrl+C 连按两次退出",
                 )
                 .dark_gray(),
             ]),
@@ -850,6 +1029,7 @@ async fn event_loop(
                         }
                     } else {
                         match key.code {
+                            KeyCode::Esc if app.stats_open => app.stats_open = false,
                             KeyCode::Esc => app.cancel(),
                             KeyCode::Enter => {
                                 if app.submit() {
@@ -862,8 +1042,12 @@ async fn event_loop(
                             KeyCode::Down if key.modifiers.contains(KeyModifiers::SHIFT) => {
                                 app.scroll_chat(-3)
                             }
-                            KeyCode::Up if app.approval.is_some() => app.scroll_chat(1),
-                            KeyCode::Down if app.approval.is_some() => app.scroll_chat(-1),
+                            KeyCode::Up if app.approval.is_some() || app.stats_open => {
+                                app.scroll_chat(1)
+                            }
+                            KeyCode::Down if app.approval.is_some() || app.stats_open => {
+                                app.scroll_chat(-1)
+                            }
                             KeyCode::Up => app.browse_input(true),
                             KeyCode::Down => app.browse_input(false),
                             KeyCode::Left => app.move_left(),
@@ -938,6 +1122,72 @@ mod tests {
             output.push('\n');
         }
         output
+    }
+
+    #[tokio::test]
+    async fn context_and_actual_usage_are_visible_and_clear_keeps_session_totals() {
+        let mut app = app();
+        app.request_id = 7;
+        app.generation = Some(tokio::spawn(std::future::pending()));
+        app.update(Update::Agent(
+            7,
+            AgentEvent::Context(crate::usage::ContextInfo {
+                step: 1,
+                bytes: 8192,
+                messages: 4,
+                max_output: 8192,
+                window: None,
+                excerpted: false,
+            }),
+        ));
+        app.update(Update::Agent(7, AgentEvent::UsageStarted { step: 1 }));
+        let usage = crate::usage::TokenUsage {
+            input: Some(100),
+            output: Some(20),
+            reasoning: Some(5),
+            cached: Some(40),
+            total: Some(120),
+        };
+        for _ in 0..2 {
+            app.update(Update::Agent(
+                7,
+                AgentEvent::Usage {
+                    step: 1,
+                    usage: usage.clone(),
+                    finished: true,
+                    complete: true,
+                },
+            ));
+        }
+        assert_eq!(app.usage.summary(None).known.input, Some(100));
+        let mut terminal = Terminal::new(TestBackend::new(120, 28)).unwrap();
+        terminal.draw(|f| app.draw(f)).unwrap();
+        let screen = screen_text(&terminal);
+        assert!(screen.contains("上下文JSON 8.0/512 KiB"));
+        assert!(screen.contains("本次实际usage"));
+        app.input = "/usage".into();
+        app.submit();
+        terminal.draw(|f| app.draw(f)).unwrap();
+        let screen = screen_text(&terminal);
+        assert!(screen.contains("模型窗口：未知"));
+        assert!(screen.contains("本次输入 tokens：100"));
+        app.update(Update::Agent(
+            7,
+            AgentEvent::Approval {
+                token: 1,
+                tool: "http_get".into(),
+                target: "http://localhost/".into(),
+                preview: "GET http://localhost/".into(),
+            },
+        ));
+        assert!(!app.stats_open, "usage details must not obscure approval");
+        app.approval = None;
+        app.generation.take().unwrap().abort();
+        app.input = "/clear".into();
+        app.submit();
+        assert!(app.context.is_none());
+        assert_eq!(app.usage.summary(None).known.input, Some(100));
+        assert_eq!(app.usage.summary(Some(app.request_id)).requests, 0);
     }
 
     #[test]
@@ -1120,6 +1370,15 @@ mod tests {
         assert!(app.input_title(Duration::ZERO).contains("正在思考"));
         app.turns[0].content = "回复".into();
         assert!(app.input_title(Duration::ZERO).contains("正在回复"));
+        app.update(Update::Agent(0, AgentEvent::Phase("工具执行")));
+        app.phase_at = Instant::now() - Duration::from_secs(3);
+        app.run_at = Instant::now() - Duration::from_secs(8);
+        assert!(app.input_title(Duration::ZERO).contains("工具执行"));
+        let backend = ratatui::backend::TestBackend::new(180, 35);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let screen = screen_text(&terminal);
+        assert!(screen.contains("阶段 3.") && screen.contains("本轮 8."));
         app.cancel();
         app.generation.take().unwrap().abort();
         assert!(app.input_title(Duration::ZERO).contains("Enter 发送"));

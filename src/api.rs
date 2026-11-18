@@ -9,6 +9,13 @@ use tokio::time::timeout;
 pub enum Delta {
     Content(String),
     Reasoning(String),
+    Started,
+    Phase(&'static str),
+    Usage {
+        usage: crate::usage::TokenUsage,
+        finished: bool,
+        complete: bool,
+    },
 }
 
 #[derive(Debug, Default)]
@@ -21,6 +28,8 @@ pub struct StreamReport {
     pub tool_call: Option<crate::parser::ToolCall>,
     pub protocol_error: Option<String>,
     pub raw_content_bytes: usize,
+    pub usage: crate::usage::TokenUsage,
+    pub usage_complete: bool,
 }
 impl StreamReport {
     pub fn truncated(&self) -> bool {
@@ -50,10 +59,23 @@ struct StreamTrace {
     raw_bytes: usize,
     reasoning_bytes: usize,
     sample: String,
+    wire: Vec<u8>,
+    capture_truncated: bool,
+    first_event_ms: Option<u128>,
+    first_content_ms: Option<u128>,
+    first_reasoning_ms: Option<u128>,
 }
 impl StreamTrace {
     fn progress(&mut self, report: &StreamReport) {
         self.events += 1;
+        if report.content_bytes > 0 {
+            self.first_content_ms
+                .get_or_insert(self.started.elapsed().as_millis());
+        }
+        if report.reasoning_bytes > 0 {
+            self.first_reasoning_ms
+                .get_or_insert(self.started.elapsed().as_millis());
+        }
         self.raw_bytes = report.raw_content_bytes;
         self.reasoning_bytes = report.reasoning_bytes;
         if self.events == 1 || self.last.elapsed() >= Duration::from_secs(5) {
@@ -66,6 +88,9 @@ impl StreamTrace {
 }
 impl Drop for StreamTrace {
     fn drop(&mut self) {
+        if let Some(trace) = self.trace.as_ref().filter(|t| t.content_enabled()) {
+            trace.log("sse_capture", json!({"hex":trace.wire_hex(&self.wire),"complete":self.finished,"truncated":self.capture_truncated}));
+        }
         if !self.finished {
             if let Some(trace) = &self.trace {
                 let mut data = json!({"phase":self.phase,"elapsed_ms":self.started.elapsed().as_millis(),"events":self.events,"raw_content_bytes":self.raw_bytes,"reasoning_bytes":self.reasoning_bytes});
@@ -122,6 +147,9 @@ pub async fn stream(
     messages: &[Value],
     mut emit: impl FnMut(Delta) -> Result<()>,
 ) -> Result<StreamReport> {
+    if let Some(trace) = &config.trace {
+        trace.begin_request();
+    }
     let started = std::time::Instant::now();
     let mut observation = StreamTrace {
         trace: config.trace.clone(),
@@ -133,6 +161,11 @@ pub async fn stream(
         raw_bytes: 0,
         reasoning_bytes: 0,
         sample: String::new(),
+        wire: Vec::new(),
+        capture_truncated: false,
+        first_event_ms: None,
+        first_content_ms: None,
+        first_reasoning_ms: None,
     };
     if let Some(trace) = &config.trace {
         let mut data = json!({"model":config.model,"endpoint":config.endpoint()?.to_string(),"messages":messages.len(),"request_bytes":serde_json::to_vec(messages)?.len(),"max_tokens":config.max_tokens});
@@ -143,17 +176,54 @@ pub async fn stream(
         trace.check()?;
     }
     let client = client(config)?;
-    let mut request = client
-        .post(config.endpoint()?)
-        .header("Accept", "text/event-stream")
-        .json(&json!({"model": config.model, "messages": messages, "stream": true, "max_tokens": config.max_tokens}));
-    if let Some(key) = &config.api_key {
-        request = request.bearer_auth(key);
+    let mut payload = json!({"model":config.model,"messages":messages,"stream":true,"max_tokens":config.max_tokens});
+    if !config.no_stream_usage {
+        payload["stream_options"] = json!({"include_usage":true});
     }
-    let response = timeout(config.idle_duration(), request.send())
-        .await
-        .context("等待模型响应头超时")?
-        .context("连接模型服务失败")?;
+    emit(Delta::Started)?;
+    emit(Delta::Phase("等待模型响应头"))?;
+    if let Some(trace) = &config.trace {
+        trace.log("http_attempt", json!({"attempt":1}));
+    }
+    let mut response = send(config, &client, &payload).await?;
+    if !config.no_stream_usage && matches!(response.status().as_u16(), 400 | 422) {
+        let status = response.status();
+        let mut error = Vec::new();
+        while let Some(chunk) = timeout(config.idle_duration(), response.chunk())
+            .await
+            .context("读取模型错误响应超时")??
+        {
+            let remaining = 8192usize.saturating_sub(error.len());
+            error.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
+            if error.len() >= 8192 {
+                break;
+            }
+        }
+        let message = String::from_utf8_lossy(&error).to_ascii_lowercase();
+        let unsupported = (message.contains("stream_options") || message.contains("include_usage"))
+            && [
+                "unsupported",
+                "unknown",
+                "not permitted",
+                "extra_forbidden",
+                "extra inputs",
+                "unrecognized",
+            ]
+            .iter()
+            .any(|word| message.contains(word));
+        if unsupported {
+            if let Some(trace) = &config.trace {
+                trace.log("usage_options_fallback", json!({"status":status.as_u16()}));
+            }
+            payload.as_object_mut().unwrap().remove("stream_options");
+            if let Some(trace) = &config.trace {
+                trace.log("http_attempt", json!({"attempt":2}));
+            }
+            response = send(config, &client, &payload).await?;
+        } else {
+            bail!("模型服务返回 HTTP {status}，请检查 API 地址、模型名及请求参数");
+        }
+    }
     if !response.status().is_success() {
         if let Some(trace) = &config.trace {
             trace.log("http_error",json!({"status":response.status().as_u16(),"elapsed_ms":started.elapsed().as_millis()}));
@@ -177,8 +247,63 @@ pub async fn stream(
     {
         bail!("模型未返回 text/event-stream（收到 {content_type:?}），请确认使用推理 API 且支持 stream=true");
     }
-    observation.phase = "streaming";
-    let mut stream = response.bytes_stream();
+    if let Some(trace) = &config.trace {
+        trace.log(
+            "response_headers",
+            json!({"elapsed_ms":started.elapsed().as_millis(),"status":response.status().as_u16()}),
+        );
+    }
+    observation.phase = "waiting_first_event";
+    emit(Delta::Phase("等待模型首个事件"))?;
+    let stream = response
+        .bytes_stream()
+        .map(|chunk| chunk.map(|b| b.to_vec()).map_err(anyhow::Error::from));
+    decode_stream(config, stream, emit, observation).await
+}
+
+pub async fn replay_stream(
+    config: &Config,
+    chunks: Vec<Vec<u8>>,
+    emit: impl FnMut(Delta) -> Result<()>,
+) -> Result<StreamReport> {
+    let now = std::time::Instant::now();
+    let observation = StreamTrace {
+        trace: None,
+        started: now,
+        last: now,
+        phase: "replay",
+        finished: false,
+        events: 0,
+        raw_bytes: 0,
+        reasoning_bytes: 0,
+        sample: String::new(),
+        wire: Vec::new(),
+        capture_truncated: false,
+        first_event_ms: None,
+        first_content_ms: None,
+        first_reasoning_ms: None,
+    };
+    let mut offline = config.clone();
+    offline.trace = None;
+    decode_stream(
+        &offline,
+        futures_util::stream::iter(chunks.into_iter().map(Ok)),
+        emit,
+        observation,
+    )
+    .await
+}
+
+async fn decode_stream<S>(
+    config: &Config,
+    mut stream: S,
+    mut emit: impl FnMut(Delta) -> Result<()>,
+    mut observation: StreamTrace,
+) -> Result<StreamReport>
+where
+    S: futures_util::Stream<Item = Result<Vec<u8>>> + Unpin,
+{
+    let started = observation.started;
     let mut parser = SseParser::default();
     let mut report = StreamReport::default();
     let detailed = config.trace.as_ref().is_some_and(|t| t.content_enabled());
@@ -189,6 +314,9 @@ pub async fn stream(
     let mut normalized_reasoning = String::new();
     let mut decoder = crate::model::Decoder::new(&config.model);
     let mut native = crate::model::NativeCall::default();
+    let mut sequence = 0usize;
+    let mut last_generated = 0usize;
+    let mut last_usage = None;
     loop {
         let chunk = timeout(config.idle_duration(), stream.next())
             .await
@@ -196,7 +324,22 @@ pub async fn stream(
         let Some(chunk) = chunk else {
             bail!("模型连接提前关闭，未收到 [DONE]；已输出内容可能不完整");
         };
-        for event in parser.push(&chunk.context("读取模型流失败")?)? {
+        let chunk = chunk.context("读取模型流失败")?;
+        if config.trace.as_ref().is_some_and(|t| t.content_enabled()) {
+            let remaining = (8 * 1024 * 1024usize).saturating_sub(observation.wire.len());
+            observation
+                .wire
+                .extend_from_slice(&chunk[..chunk.len().min(remaining)]);
+            observation.capture_truncated |= chunk.len() > remaining;
+        }
+        for event in parser.push(&chunk)? {
+            if observation.events == 0 {
+                emit(Delta::Phase("等待模型正文或思考"))?;
+            }
+            observation
+                .first_event_ms
+                .get_or_insert(started.elapsed().as_millis());
+            observation.phase = "streaming";
             if event.trim() == "[DONE]" {
                 if report.protocol_error.is_none() {
                     match decoder.finish() {
@@ -227,6 +370,17 @@ pub async fn stream(
                         }
                     }
                 }
+                if report.content_bytes > 0 {
+                    observation
+                        .first_content_ms
+                        .get_or_insert(started.elapsed().as_millis());
+                }
+                if report.reasoning_bytes > 0 {
+                    observation
+                        .first_reasoning_ms
+                        .get_or_insert(started.elapsed().as_millis());
+                }
+                report.usage_complete = last_usage.is_some_and(|event| event >= last_generated);
                 if let Some(trace) = &config.trace {
                     let hint = if report.tool_call.is_some() {
                         "normalized-tool"
@@ -239,7 +393,7 @@ pub async fn stream(
                     } else {
                         "text"
                     };
-                    let mut data = json!({"finish_reason":report.finish_reason,"content_bytes":report.content_bytes,"reasoning_bytes":report.reasoning_bytes,"completion_tokens":report.completion_tokens,"reasoning_tokens":report.reasoning_tokens,"elapsed_ms":started.elapsed().as_millis(),"protocol_hint":hint,"adapter":decoder.family,"raw_content_bytes":report.raw_content_bytes,"protocol_error":report.protocol_error});
+                    let mut data = json!({"finish_reason":report.finish_reason,"content_bytes":report.content_bytes,"reasoning_bytes":report.reasoning_bytes,"completion_tokens":report.completion_tokens,"reasoning_tokens":report.reasoning_tokens,"elapsed_ms":started.elapsed().as_millis(),"protocol_hint":hint,"adapter":decoder.family,"raw_content_bytes":report.raw_content_bytes,"protocol_error":report.protocol_error,"usage":report.usage,"usage_complete":report.usage_complete,"first_event_ms":observation.first_event_ms,"first_content_ms":observation.first_content_ms,"first_reasoning_ms":observation.first_reasoning_ms});
                     if detailed {
                         data["content"] = json!(body);
                         data["reasoning"] = json!(reasoning_body);
@@ -249,9 +403,15 @@ pub async fn stream(
                     trace.log("model_response", data);
                     trace.check()?;
                 }
+                emit(Delta::Usage {
+                    usage: report.usage.clone(),
+                    finished: true,
+                    complete: report.usage_complete,
+                })?;
                 observation.finished = true;
                 return Ok(report);
             }
+            sequence += 1;
             let value: Value = serde_json::from_str(&event).context("模型返回了无效的 SSE JSON")?;
             if let Some(error) = value.get("error") {
                 bail!("模型返回错误：{error}");
@@ -260,6 +420,12 @@ pub async fn stream(
                 .pointer("/choices/0/delta/tool_calls")
                 .filter(|v| !v.is_null())
             {
+                if calls.as_array().is_some_and(|v| !v.is_empty()) {
+                    last_generated = sequence;
+                }
+                if calls.as_array().is_some_and(|v| !v.is_empty()) {
+                    emit(Delta::Phase("接收工具调用"))?;
+                }
                 if let Err(error) = native.push(calls) {
                     report.protocol_error = Some(format!("{error:#}"));
                 }
@@ -280,17 +446,19 @@ pub async fn stream(
                     bail!("模型输出被过滤，不能执行工具调用");
                 }
             }
-            if let Some(tokens) = value
-                .pointer("/usage/completion_tokens")
-                .and_then(Value::as_u64)
-            {
-                report.completion_tokens = Some(tokens);
-            }
-            if let Some(tokens) = value
-                .pointer("/usage/completion_tokens_details/reasoning_tokens")
-                .and_then(Value::as_u64)
-            {
-                report.reasoning_tokens = Some(tokens);
+            if let Some(usage) = value.get("usage").filter(|u| u.is_object()) {
+                let usage = crate::usage::TokenUsage::parse(usage);
+                if usage.reported() {
+                    report.usage.merge(&usage);
+                    last_usage = Some(sequence);
+                    report.completion_tokens = report.usage.output;
+                    report.reasoning_tokens = report.usage.reasoning;
+                    emit(Delta::Usage {
+                        usage: report.usage.clone(),
+                        finished: false,
+                        complete: false,
+                    })?;
+                }
             }
             let reasoning = [
                 "/choices/0/delta/reasoning_content",
@@ -301,6 +469,7 @@ pub async fn stream(
             .filter_map(|path| value.pointer(path).and_then(Value::as_str))
             .find(|text| !text.is_empty());
             if let Some(text) = reasoning {
+                last_generated = sequence;
                 decoder.explicit_reasoning();
                 if detailed {
                     reasoning_body.push_str(text);
@@ -328,6 +497,7 @@ pub async fn stream(
                     }
                 });
             if let Some(text) = content.filter(|s| !s.is_empty()) {
+                last_generated = sequence;
                 report.raw_content_bytes += text.len();
                 if report.raw_content_bytes > 1024 * 1024 {
                     bail!("模型原始输出超过 1 MiB");
@@ -364,6 +534,24 @@ pub async fn stream(
     }
 }
 
+async fn send(
+    config: &Config,
+    client: &reqwest::Client,
+    payload: &Value,
+) -> Result<reqwest::Response> {
+    let mut request = client
+        .post(config.endpoint()?)
+        .header("Accept", "text/event-stream")
+        .json(payload);
+    if let Some(key) = &config.api_key {
+        request = request.bearer_auth(key);
+    }
+    timeout(config.idle_duration(), request.send())
+        .await
+        .context("等待模型响应头超时")?
+        .context("连接模型服务失败")
+}
+
 fn publish(
     piece: crate::model::Piece,
     report: &mut StreamReport,
@@ -374,6 +562,9 @@ fn publish(
 ) -> Result<()> {
     match piece {
         crate::model::Piece::Content(text) => {
+            if !text.is_empty() {
+                emit(Delta::Phase("正在回复"))?;
+            }
             report.content_bytes += text.len();
             if detailed {
                 content.push_str(&text);
@@ -381,6 +572,9 @@ fn publish(
             emit(Delta::Content(text))
         }
         crate::model::Piece::Reasoning(text) => {
+            if !text.is_empty() {
+                emit(Delta::Phase("正在思考"))?;
+            }
             report.reasoning_bytes += text.len();
             if detailed {
                 reasoning.push_str(&text);

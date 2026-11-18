@@ -39,7 +39,7 @@ r-agent --trace-file /tmp/r-agent-full.trace.jsonl --trace-content
 tail -F /tmp/r-agent.trace.jsonl | jq .
 ```
 
-TUI 的 `/trace` 查看当前配置。日志是追加写入的 JSONL，文件权限 0600；多个任务按 `run_id` 区分，同一任务按 `step` 对齐。
+TUI 的 `/trace` 查看当前配置。日志是追加写入的 JSONL，文件权限 0600；多个任务按 `run_id` 区分，同一任务按 `step` 对齐。每条记录带 `step_id`、`request_id`、`tool_call_id`（不适用时为 null），可将一次模型请求、解析、工具准备、审批和结果串联；兼容 usage 参数的 HTTP 重发用 `http_attempt.data.attempt` 区分。
 重要事件：`run_start` → `model_request` → `model_progress` → `model_response` → `parser_decision` / `parser_error` → `approval_requested` → `approval_decision` → `tool_result` → `run_end`；steer 应用后记录 `steer_applied`。模型请求在出错/取消时还记录 `model_interrupted`（连接阶段或流阶段、已接收事件/字节、耗时），HTTP 预检记录 `http_dns`。详细模式同时保留原始和归一化后的正文/思考，便于区分模板泄漏与模型答案。
 
 - 模型到底输出了什么：查看 `model_response.data.protocol_hint`，详细模式下再看 `content`。
@@ -47,6 +47,27 @@ TUI 的 `/trace` 查看当前配置。日志是追加写入的 JSONL，文件权
 - 是否被人工批准：查看 `approval_decision.data.allow`；未经批准不会执行待确认工具。
 - 是否执行成功：查看 `tool_result.data.ok`、`exit_code`、`http_status`，详细模式下查看返回正文或 stderr。
 - 空正文与断流：查看 `finish_reason`、字节数、token 用量及 `run_end.data.error`。
+
+TUI 状态栏实时显示当前决策、阶段耗时和本轮总耗时。阶段区分等待响应头、等待首个 SSE 事件、等待正文/思考、思考、正文、工具协议解析、工具准备、人工审批及工具执行。响应头时间包含 DNS/建连/服务端等待，不能据此断言哪一方慢。阶段耗时使用单调时钟，进入下一阶段时重新计时；工具阶段不会沿用上一条正文的“正在回复”状态。
+
+trace 中 `phase_start` / `phase_end` 记录阶段和 `duration_ms`，取消/失败也会关闭最后一个阶段；`response_headers` 记录响应头耗时，`model_response` 的 `first_event_ms`、`first_content_ms`、`first_reasoning_ms` 分别记录首次完整 SSE 事件、归一化正文和思考相对请求开始的时间，未知为 null。流事件可能先是角色或用量，因此首事件不等于首正文。
+
+### 离线回放失败响应
+
+先用详细模式记录，在任务结束或正常取消后执行：
+
+```sh
+# 默认回放日志中最后一次模型请求
+r-agent --replay /tmp/r-agent-full.trace.jsonl
+
+# 查找请求 ID，然后选定某个失败步骤
+jq -r 'select(.event == "model_request") | [.request_id, .step, .data.model] | @tsv' /tmp/r-agent-full.trace.jsonl
+r-agent --replay /tmp/r-agent-full.trace.jsonl --replay-request '日志里的request_id'
+```
+
+回放复用线上 SSE 解析、模型通道适配、工具协议解析和参数校验，输出 JSON 诊断，包括归一化正文、原有错误、断流/JSON/协议错误或工具调用预览。它不访问模型、不执行工具，也不重建工具执行后的完整 Agent 循环；依赖历史的修正状态及实际权限/审批仍需结合原 trace 判断。思考只显示字节数。
+
+原始 SSE 仅详细模式记录为 `sse_capture`，先对完整捕获流脱敏再做 hex 编码，避免凭据跨网络块漏掉；hex 不是加密。每次请求最多保存 8 MiB，超出会标记 `truncated`，回放不判为完整响应。捕获在请求结束、报错或正常取消时落盘；进程被强杀可能没有捕获，旧版/普通元数据日志不能回放原始流。回放默认选择最后请求，若末次重试已成功，可按 ID 选择之前的失败请求。回放读取单行上限 20 MiB、文件上限 256 MiB，较大日志请先按 ID 筛选。
 
 不记录 Authorization 请求头或环境变量。配置的 API key、常见 Bearer/sk 凭据会脱敏；详细模式仍可能包含其他文件和对话中的敏感内容，只在需要时开启，分享日志前检查。
 
@@ -93,6 +114,7 @@ HTTP 预检在 3 秒内解析 DNS，审批面板展示完整 URL、实际协议�
 | `/clear` | 空闲时清空会话上下文，保留输入历史 |
 | `/help` | 帮助 |
 | `/trace` | 查看 trace 配置与启动方法 |
+| `/usage`、`/context` | 查看上下文与实际 token 用量详情；Esc 返回，方向键/滚轮滚动 |
 | `/quit`、`/exit`、Ctrl+D | 退出并恢复终端 |
 | Ctrl+C | 执行期间先停止任务；空闲时 2 秒内连按两次退出，其他按键取消退出确认 |
 | Esc | 停止任务并清除待执行队列；保留真实工具执行记录，不回滚已发生的变更 |
@@ -105,6 +127,21 @@ HTTP 预检在 3 秒内解析 DNS，审批面板展示完整 URL、实际协议�
 | End | 回到最新内容并恢复跟随 |
 
 输入框有旋转状态指示。支持中文和粘贴，多行粘贴合并为空格。对话与输入历史仅保存在内存，退出即清空。
+
+## 上下文与实际用量
+
+TUI 输入框上方显示当前请求消息 JSON 的大小/客户端 512 KiB 预算、消息条数、输出 token 预算，以及单次、本轮和会话累计 usage。终端较矮时简化为一行，可用 `/usage` 或 `/context` 打开详情面板。
+
+- token 数来自服务 SSE `usage`，支持 prompt/input、completion/output、total、reasoning 和缓存命中字段，不使用字符数估计。
+- 思考通常包含在输出内，缓存命中包含在输入内，累计时不会重复相加。同一次请求的重复/分段 usage 更新只替换快照，不重复累加。
+- 未提供的字段显示“未知”；真实 0 显示 0。缺失或未完成的累计显示 `≥`，表示目前已知下界；不会把中断请求当成零消耗。
+- 当前上下文的消息 JSON 字节数不是模型 token 窗口，512 KiB 百分比仅为客户端消息预算。服务的单次 prompt tokens 是实际处理的输入量，累计输入则包含多轮重复发送的历史。
+- 模型窗口默认未知。可用 `--context-window-tokens` 配置已确认的当前模型上限，详情面板标记为“配置上限”；切换模型后清除该配置，避免沿用其他模型的窗口。
+- `/clear` 清空上下文但保留当前进程的会话用量；重启后归零。审批弹出会关闭用量详情，确保操作预览不被遮挡。
+- 默认请求 `stream_options.include_usage=true`。若服务明确报错不支持该字段，会仅移除此选项重试一次；其他错误不触发此兼容重试。也可用 `--no-stream-usage` 禁止请求用量，不影响已有字段的接收。
+- 服务只在结束时提供 usage 的场景，用量会在结束时更新，不会用输出字符数伪造实时 token 计数。CLI 同样在 stderr 输出请求上下文与实际 usage。
+
+内部 MaaS 已实测返回输入 619、输出 12（其中思考 7）、总计 631；缓存未报告时明确显示未知。用量数值不等于计费金额，当前未配置价格或货币估算。
 
 ## 外层调度与内层 Agent 循环
 
