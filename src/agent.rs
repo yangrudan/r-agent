@@ -45,7 +45,8 @@ const PROMPT: &str = r#"你是 r-agent，一个在本地工作区使用工具的
 1. 已有充分依据时，输出面向用户的最终回答。普通回答直接使用自然语言，不要输出工具调用代码示例。需要输出 JSON 示例时使用 {"type":"final","content":"你的完整回答"}。
 2. 需要操作环境时，只输出一个 JSON 对象：{"type":"tool_call","name":"工具名","arguments":{参数}}。
 每次最多 1 个调用；严禁数组、多个对象、批量、嵌套调用、并发调用。arguments 的普通数据对象不是嵌套调用。不要在调用前后写解释，不要编造工具返回或假装执行。
-工具：
+工具（优先使用 JSON 协议，不要把 DSML 控制标签当作最终回答）：
+http_get: {"url":"http://localhost:端口/路径"}，经人工确认后从客户端宿主网络 GET 本机回环地址，不跟随重定向。检查用户提供的 localhost 页面优先使用此工具；Shell 沙箱的 localhost 是隔离的，禁止用 Shell 绕过网络限制。
 read_file: {"path":"文件路径","start_line":1,"end_line":200}，行号从1开始，最多1000行；end_line可省略。根据 next_line 按需继续读取。
 list_dir: {"path":"."}，列出目录。
 grep_search: {"pattern":"Rust正则表达式","path":"."}，在文件或目录搜索；结果受限，缩小范围后可重试。
@@ -234,12 +235,77 @@ fn checkpoint(history: &[Value], emit: &mut impl FnMut(Event)) {
 }
 
 pub async fn run(
-    config: Config,
+    mut config: Config,
     history: Vec<Value>,
     prompt: String,
     mut controls: mpsc::UnboundedReceiver<Control>,
-    mut emit: impl FnMut(Event),
+    emit: impl FnMut(Event),
 ) -> Outcome {
+    let trace = match config
+        .trace_file
+        .as_ref()
+        .map(|path| crate::trace::Trace::open(path, config.trace_content, config.api_key.clone()))
+        .transpose()
+    {
+        Ok(trace) => trace,
+        Err(error) => {
+            return Outcome {
+                history,
+                error: Some(format!("{error:#}")),
+                cancelled: false,
+                pending: Vec::new(),
+            }
+        }
+    };
+    config.trace = trace.clone();
+    if let Some(trace) = &trace {
+        let mut data = json!({"model":config.model,"workspace":config.workspace,"trace_content":config.trace_content,"prompt_bytes":prompt.len(),"history_messages":history.len()});
+        if trace.content_enabled() {
+            data["prompt"] = json!(prompt);
+        }
+        trace.log("run_start", data);
+    }
+    let mut sink = emit;
+    let event_trace = trace.clone();
+    let mut emit = move |event: Event| {
+        if let Some(trace) = &event_trace {
+            match &event {
+                Event::Status(text) => trace.log("state", json!({"status":text})),
+                Event::SteerApplied(text) => {
+                    let mut data = json!({"bytes":text.len()});
+                    if trace.content_enabled() {
+                        data["text"] = json!(text);
+                    }
+                    trace.log("steer_applied", data);
+                }
+                Event::Approval { token, preview } => {
+                    let mut data = json!({"token":token,"preview_bytes":preview.len()});
+                    if trace.content_enabled() {
+                        data["preview"] = json!(preview);
+                    }
+                    trace.log("approval_requested", data);
+                }
+                Event::ApprovalClosed => trace.log("approval_closed", json!({})),
+                Event::History(messages) => {
+                    if let Some(content) = messages
+                        .last()
+                        .and_then(|m| m["content"].as_str())
+                        .filter(|c| c.starts_with("{\"tool_result\""))
+                    {
+                        if let Ok(result) = serde_json::from_str::<Value>(content) {
+                            let mut data = json!({"name":result["tool_result"],"ok":result["result"]["ok"],"result_bytes":content.len(),"exit_code":result["result"]["data"]["exit_code"],"http_status":result["result"]["data"]["status"]});
+                            if trace.content_enabled() {
+                                data["result"] = result["result"].clone();
+                            }
+                            trace.log("tool_result", data);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        sink(event);
+    };
     let mut history = history;
     let mut cancelled = false;
     let mut active: Option<(String, String)> = None;
@@ -273,7 +339,9 @@ pub async fn run(
         )
         .await
     };
-    let error = match tokio::time::timeout(Duration::from_secs(config.run_timeout), result).await {
+    let mut error = match tokio::time::timeout(Duration::from_secs(config.run_timeout), result)
+        .await
+    {
         Ok(Ok(())) => None,
         Ok(Err(error)) => Some(format!("{error:#}")),
         Err(_) => Some("Agent 达到总时间上限，执行已停止；进行中的操作可能已产生部分变更".into()),
@@ -307,6 +375,12 @@ pub async fn run(
         pending.clear();
     }
     emit(Event::ApprovalClosed);
+    if let Some(trace) = &trace {
+        trace.log("run_end",json!({"cancelled":cancelled,"error":error,"pending":pending.len(),"history_messages":history.len()}));
+        if let Err(trace_error) = trace.check() {
+            error = Some(format!("{trace_error:#}"));
+        }
+    }
     Outcome {
         history,
         error,
@@ -343,6 +417,10 @@ async fn inner(
     let mut repeated = String::new();
     let mut repetitions = 0;
     'decision: for step in 1..=config.max_steps {
+        if let Some(trace) = &config.trace {
+            trace.set_step(step);
+            trace.check()?;
+        }
         while let Ok(control) = controls.try_recv() {
             match control {
                 Control::Cancel => {
@@ -385,7 +463,9 @@ async fn inner(
                         if response.len() > 1024 * 1024 {
                             bail!("单次模型输出超过 1 MiB");
                         }
-                        if !response.trim_start().starts_with(['{', '[', '`']) {
+                        if !response.trim_start().starts_with(['{', '[', '`', '<'])
+                            && !response.contains("<｜DSML｜")
+                        {
                             visible = true;
                             emit(Event::Content(text));
                         }
@@ -464,6 +544,25 @@ async fn inner(
             }
             Ok(action)
         });
+        if let Some(trace) = &config.trace {
+            match &action {
+                Ok(Action::Tool(call)) => {
+                    let mut data = json!({"kind":"tool","name":call.name,"argument_keys":call.arguments.as_object().map(|o| o.keys().collect::<Vec<_>>())});
+                    if trace.content_enabled() {
+                        data["arguments"] = call.arguments.clone();
+                    }
+                    trace.log("parser_decision", data);
+                }
+                Ok(Action::Final(answer)) => trace.log(
+                    "parser_decision",
+                    json!({"kind":"final","bytes":answer.len()}),
+                ),
+                Err(error) => trace.log(
+                    "parser_error",
+                    json!({"error":format!("{error:#}"),"repair":repairs+1}),
+                ),
+            }
+        }
         let action = match action {
             Ok(action) => {
                 repairs = 0;
@@ -571,7 +670,15 @@ async fn inner(
                                     Some(Control::Approve {
                                         token: received,
                                         allow,
-                                    }) if token == received => break allow,
+                                    }) if token == received => {
+                                        if let Some(trace) = &config.trace {
+                                            trace.log(
+                                                "approval_decision",
+                                                json!({"token":token,"allow":allow}),
+                                            );
+                                        }
+                                        break allow;
+                                    }
                                     Some(Control::Steer(text)) => {
                                         steer(text, sandbox, history, emit).await?;
                                         repairs = 0;

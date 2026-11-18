@@ -23,6 +23,12 @@ pub fn parse(response: &str) -> Result<Action> {
     if trimmed.is_empty() {
         bail!("回复为空，请返回最终回答或一个工具调用");
     }
+    if let Some(start) = trimmed.find("<｜DSML｜") {
+        let prefix = &trimmed[..start];
+        if prefix.chars().count() <= 160 && !explanatory(prefix) {
+            return parse_dsml(trimmed);
+        }
+    }
     let framed =
         trimmed.starts_with('{') || trimmed.starts_with('[') || trimmed.starts_with("```json");
     // A field name mentioned in documentation is not an action. For prose-wrapped
@@ -132,6 +138,97 @@ pub fn parse(response: &str) -> Result<Action> {
     }
 }
 
+/// Normalize one DeepSeek DSML call into the same validated ToolCall used by JSON.
+/// No DSML path can bypass tool schemas, serial scheduling, permissions or approval.
+fn parse_dsml(response: &str) -> Result<Action> {
+    static TAG: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"<(/?)｜DSML｜\s*(calls|tool_calls|invoke|parameter)([^>]*)>").unwrap()
+    });
+    let normalized = TAG
+        .replace_all(response, "<$1｜DSML｜$2$3>")
+        .replace("｜tool_calls>", "｜calls>");
+    let start = normalized
+        .find("<｜DSML｜calls>")
+        .context("DSML 缺少 calls 容器，请改用单个 JSON 工具调用")?;
+    let end = normalized
+        .find("</｜DSML｜calls>")
+        .context("DSML calls 未闭合")?;
+    if end < start + "<｜DSML｜calls>".len() {
+        bail!("DSML 标签顺序无效");
+    }
+    let tail = normalized[end + "</｜DSML｜calls>".len()..]
+        .trim()
+        .trim_matches('`')
+        .trim();
+    if !tail.is_empty() && (tail.chars().count() > 160 || explanatory(tail)) {
+        return Ok(Action::Final(response.to_owned()));
+    }
+    if normalized.matches("<｜DSML｜calls>").count() != 1
+        || normalized.matches("<｜DSML｜invoke ").count() != 1
+    {
+        bail!("DSML 每次仅允许 1 个 invoke，禁止嵌套或并行调用");
+    }
+    let body = normalized[start + "<｜DSML｜calls>".len()..end].trim();
+    let invoke = body
+        .strip_prefix("<｜DSML｜invoke name=\"")
+        .context("DSML invoke 格式无效")?;
+    let (name, parameters) = invoke
+        .split_once("\">")
+        .context("DSML invoke 缺少工具名结束标记")?;
+    if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        bail!("DSML 工具名无效");
+    }
+    let mut rest = parameters
+        .trim()
+        .strip_suffix("</｜DSML｜invoke>")
+        .context("DSML invoke 未闭合")?
+        .trim();
+    static ATTR: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"^name="([A-Za-z_][A-Za-z0-9_]*)"\s+string="(true|false)"$"#).unwrap()
+    });
+    let mut arguments = serde_json::Map::new();
+    while !rest.is_empty() {
+        let parameter = rest
+            .strip_prefix("<｜DSML｜parameter ")
+            .context("DSML parameter 格式无效或包含嵌套调用")?;
+        let (attributes, content) = parameter.split_once('>').context("DSML parameter 未闭合")?;
+        let attrs = ATTR
+            .captures(attributes)
+            .context("DSML parameter 属性无效")?;
+        let (value, remaining) = content
+            .split_once("</｜DSML｜parameter>")
+            .context("DSML parameter 缺少结束标签")?;
+        let key = attrs[1].to_owned();
+        let value = if &attrs[2] == "true" {
+            Value::String(value.to_owned())
+        } else {
+            serde_json::from_str(value).context("DSML 非字符串参数不是合法 JSON")?
+        };
+        if arguments.insert(key, value).is_some() {
+            bail!("DSML 参数重复，拒绝执行");
+        }
+        rest = remaining.trim();
+    }
+    // Some gateways wrap all parameters in one `arguments` object (the reported case).
+    let arguments = if arguments.contains_key("arguments") {
+        if arguments.len() != 1 {
+            bail!("DSML arguments 包裹不能与其他参数混用");
+        }
+        let value = arguments.remove("arguments").unwrap();
+        if !value.is_object() {
+            bail!("DSML arguments 必须是 JSON 对象");
+        }
+        value
+    } else {
+        Value::Object(arguments)
+    };
+    Ok(Action::Tool(ToolCall {
+        kind: "tool_call".into(),
+        name: name.to_owned(),
+        arguments,
+    }))
+}
+
 fn explanatory(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     ["示例：", "示例:", "举例：", "举例:", "例如："]
@@ -164,6 +261,29 @@ mod tests {
         ] { assert!(matches!(parse(text).unwrap(), Action::Final(_))); }
         let description = format!("## src 文件说明\n{}\n{{\"type\":\"tool_call\",\"name\":\"read_file\",\"arguments\":{{\"path\":\"a\"}}}}", "逐一介绍代码模块。".repeat(30));
         assert!(matches!(parse(&description).unwrap(), Action::Final(_)));
+    }
+
+    #[test]
+    fn dsml_single_call_supports_wrapped_and_direct_parameters() {
+        for source in [
+            r#"<｜DSML｜ calls><｜DSML｜ invoke name="execute_shell"><｜DSML｜ parameter name="arguments" string="false">{"command":"curl http://127.0.0.1:4188/"}</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"#,
+            r#"<｜DSML｜tool_calls><｜DSML｜invoke name="read_file"><｜DSML｜parameter name="path" string="true">src/main.rs</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜tool_calls>"#,
+        ] {
+            let Action::Tool(call) = parse(source).unwrap() else {
+                panic!()
+            };
+            crate::tools::validate(&call).unwrap();
+        }
+        let one = r#"<｜DSML｜ invoke name="read_file"><｜DSML｜ parameter name="path" string="true">a</｜DSML｜ parameter></｜DSML｜ invoke>"#;
+        assert!(parse(&format!("<｜DSML｜ calls>{one}{one}</｜DSML｜ calls>")).is_err());
+        assert!(parse("<｜DSML｜ calls>").is_err());
+        assert!(matches!(
+            parse(&format!(
+                "这是调用示例：<｜DSML｜ calls>{one}</｜DSML｜ calls>"
+            ))
+            .unwrap(),
+            Action::Final(_)
+        ));
     }
 
     #[test]

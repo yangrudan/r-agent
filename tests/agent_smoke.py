@@ -17,6 +17,7 @@ ROOT = Path(__file__).resolve().parents[1]
 BIN = str(ROOT / 'target/debug/r-agent')
 seen = []
 errors = []
+get_hits = []
 lock = threading.Lock()
 
 
@@ -29,6 +30,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
+        if self.path in ('/page','/redirect'):
+            get_hits.append(self.path)
+            self.send_response(302 if self.path == '/redirect' else 200)
+            if self.path == '/redirect': self.send_header('Location', 'http://example.invalid/never-follow')
+            self.send_header('Content-Type','text/html')
+            self.end_headers()
+            self.wfile.write(b'LOCAL_PAGE_OK')
+            return
         self.send_response(200)
         self.send_header('Content-Type', 'application/json')
         self.end_headers()
@@ -84,6 +93,27 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     finish_reason = 'length'
             elif case == 'DOC_OVERVIEW':
                 answer = '以下是 src 的逐一介绍：\n## parser.rs\n它识别 \"tool_call\" 和 \"type\":\"final\" 字段，处理 `{`、`[` 等符号。\n## tools.rs\n负责工具执行。'
+            elif case in ('DSML_READ', 'DSML_SHELL', 'DSML_BATCH'):
+                if results:
+                    if case == 'DSML_READ': assert results[-1]['result']['data']['content'] == '2: needle\n'
+                    else: assert results[-1]['result']['ok'] is False
+                    answer = 'DSML_RESULT'
+                else:
+                    name = 'read_file' if case == 'DSML_READ' else 'execute_shell'
+                    args = {'path':'sample.txt','start_line':2,'end_line':2} if case == 'DSML_READ' else {'command':"curl -sS -m 5 http://127.0.0.1:4188/"}
+                    invoke = '<｜DSML｜ invoke name="' + name + '"><｜DSML｜ parameter name="arguments" string="false">' + json.dumps(args) + '</｜DSML｜ parameter></｜DSML｜ invoke>'
+                    answer = '<｜DSML｜ calls>' + invoke * (2 if case == 'DSML_BATCH' else 1) + '</｜DSML｜ calls>'
+            elif case in ('HTTP_GET', 'HTTP_DENY', 'HTTP_REDIRECT'):
+                if not results:
+                    path = '/redirect' if case == 'HTTP_REDIRECT' else '/page'
+                    answer = tool('http_get', url=f'http://localhost:{self.server.server_port}{path}')
+                else:
+                    result = results[-1]['result']
+                    if case == 'HTTP_DENY': assert result['ok'] is False
+                    else:
+                        assert result['data']['status'] == (302 if case == 'HTTP_REDIRECT' else 200), result
+                        assert result['data']['body'] == 'LOCAL_PAGE_OK'
+                    answer = 'HTTP_RESULT'
             elif case == 'BATCH':
                 answer = tool('write_file', path='bad.txt', content='bad') + tool('read_file', path='sample.txt')
             elif case == 'INCOMPLETE':
@@ -207,6 +237,26 @@ try:
             result = cli(case)
             assert result.returncode != 0, result
             assert len([b for b in seen if b['messages'][1]['content'] == case]) == count
+        metadata_path = root / 'metadata.trace.jsonl'
+        metadata = cli('READ CLIENT_SENSITIVE_PROMPT', '--trace-file', str(metadata_path))
+        assert metadata.returncode == 0, metadata
+        lines = [json.loads(line) for line in metadata_path.read_text().splitlines()]
+        assert {'run_start','model_request','model_response','parser_decision','tool_result','run_end'} <= {line['event'] for line in lines}
+        assert 'CLIENT_SENSITIVE_PROMPT' not in metadata_path.read_text() and 'needle' not in metadata_path.read_text()
+        assert all('run_id' in line and 'step' in line for line in lines)
+        details_path = root / 'details.trace.jsonl'
+        details = cli('DSML_READ CLIENT_SENSITIVE_PROMPT', '--trace-file', str(details_path), '--trace-content')
+        assert details.returncode == 0 and 'DSML_RESULT' in details.stdout and '<｜DSML｜' not in details.stdout, details
+        records = [json.loads(line) for line in details_path.read_text().splitlines()]
+        assert any(r['event'] == 'model_response' and r['data']['protocol_hint'] == 'dsml' for r in records)
+        assert 'CLIENT_SENSITIVE_PROMPT' in details_path.read_text() and 'needle' in details_path.read_text()
+        assert cli('DSML_BATCH').returncode != 0
+        denied = cli('DSML_SHELL')
+        assert denied.returncode == 0 and 'DSML_RESULT' in denied.stdout and '<｜DSML｜' not in denied.stdout, denied
+        before = len(get_hits)
+        assert cli('HTTP_DENY').returncode == 0
+        assert len(get_hits) == before
+        print('PASS: metadata/content trace modes, DSML normalization, reject DSML batches, Shell/HTTP still require approval')
         documentation = cli('DOC_OVERVIEW')
         assert documentation.returncode == 0 and 'parser.rs' in documentation.stdout, documentation
         assert len([b for b in seen if b['messages'][1]['content'] == 'DOC_OVERVIEW']) == 1
@@ -283,6 +333,20 @@ try:
             finally:
                 tui.close()
         print('PASS: writes wait for approval, default N, stale snapshots rejected, steer invalidates old approval')
+
+        for case in ('HTTP_GET','HTTP_REDIRECT'):
+            tui = Tui(args)
+            try:
+                before = len(get_hits)
+                tui.send(case + '\r')
+                tui.wait(lambda: '[y/N]'.encode() in tui.output)
+                assert len(get_hits) == before, 'host HTTP must not run before approval'
+                tui.send('y\r')
+                tui.wait(lambda: b'HTTP_RESULT' in tui.output)
+                assert len(get_hits) == before + 1, 'redirects must not be followed'
+            finally:
+                tui.close()
+        print('PASS: approved host-loopback HTTP works without proxies, never before approval, never follows redirects')
 
         tui = Tui(args)
         try:

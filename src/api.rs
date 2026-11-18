@@ -81,6 +81,15 @@ pub async fn stream(
     messages: &[Value],
     mut emit: impl FnMut(Delta) -> Result<()>,
 ) -> Result<StreamReport> {
+    let started = std::time::Instant::now();
+    if let Some(trace) = &config.trace {
+        let mut data = json!({"model":config.model,"endpoint":config.endpoint()?.to_string(),"messages":messages.len(),"request_bytes":serde_json::to_vec(messages)?.len(),"max_tokens":config.max_tokens});
+        if trace.content_enabled() {
+            data["conversation"] = json!(messages);
+        }
+        trace.log("model_request", data);
+        trace.check()?;
+    }
     let client = client(config)?;
     let mut request = client
         .post(config.endpoint()?)
@@ -94,6 +103,9 @@ pub async fn stream(
         .context("等待模型响应头超时")?
         .context("连接模型服务失败")?;
     if !response.status().is_success() {
+        if let Some(trace) = &config.trace {
+            trace.log("http_error",json!({"status":response.status().as_u16(),"elapsed_ms":started.elapsed().as_millis()}));
+        }
         bail!(
             "模型服务返回 HTTP {}，请检查 API 地址、模型名及密钥",
             response.status()
@@ -116,6 +128,10 @@ pub async fn stream(
     let mut stream = response.bytes_stream();
     let mut parser = SseParser::default();
     let mut report = StreamReport::default();
+    let detailed = config.trace.as_ref().is_some_and(|t| t.content_enabled());
+    let mut body = String::new();
+    let mut reasoning_body = String::new();
+    let mut prefix = String::new();
     loop {
         let chunk = timeout(config.idle_duration(), stream.next())
             .await
@@ -125,6 +141,22 @@ pub async fn stream(
         };
         for event in parser.push(&chunk.context("读取模型流失败")?)? {
             if event.trim() == "[DONE]" {
+                if let Some(trace) = &config.trace {
+                    let hint = if prefix.contains("<｜DSML｜") {
+                        "dsml"
+                    } else if prefix.trim_start().starts_with(['{', '[']) {
+                        "json"
+                    } else {
+                        "text"
+                    };
+                    let mut data = json!({"finish_reason":report.finish_reason,"content_bytes":report.content_bytes,"reasoning_bytes":report.reasoning_bytes,"completion_tokens":report.completion_tokens,"reasoning_tokens":report.reasoning_tokens,"elapsed_ms":started.elapsed().as_millis(),"protocol_hint":hint});
+                    if detailed {
+                        data["content"] = json!(body);
+                        data["reasoning"] = json!(reasoning_body);
+                    }
+                    trace.log("model_response", data);
+                    trace.check()?;
+                }
                 return Ok(report);
             }
             let value: Value = serde_json::from_str(&event).context("模型返回了无效的 SSE JSON")?;
@@ -163,8 +195,17 @@ pub async fn stream(
                 {
                     if reasoning {
                         report.reasoning_bytes += text.len();
+                        if detailed {
+                            reasoning_body.push_str(text);
+                        }
                     } else {
                         report.content_bytes += text.len();
+                        if detailed {
+                            body.push_str(text);
+                        }
+                        if prefix.len() < 512 {
+                            prefix.extend(text.chars().take(128));
+                        }
                     }
                     emit(if reasoning {
                         Delta::Reasoning(text.to_owned())

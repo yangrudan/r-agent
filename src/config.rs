@@ -29,6 +29,14 @@ pub struct Config {
     /// 等待响应头或相邻数据块的最长间隔（秒），每次收到数据后重置
     #[arg(long, default_value = "120", value_parser = clap::value_parser!(u64).range(1..))]
     pub idle_timeout: u64,
+    /// JSONL 调试文件（默认只记录元数据，不记录正文）
+    #[arg(long)]
+    pub trace_file: Option<std::path::PathBuf>,
+    /// 在 trace 中额外记录对话、模型输出和工具内容，仅排查时开启
+    #[arg(long, requires = "trace_file")]
+    pub trace_content: bool,
+    #[arg(skip)]
+    pub trace: Option<crate::trace::Trace>,
     /// Agent 工作目录；写操作仅限该目录
     #[arg(long, default_value = ".")]
     pub workspace: std::path::PathBuf,

@@ -24,6 +24,45 @@ r-agent --workspace /path/to/project --read-root /path/to/reference
 r-agent --help
 ```
 
+## Trace 与调试
+
+默认不写调试日志。按需启动：
+
+```sh
+# 元数据：run_id、决策 step、耗时、结束原因、用量、协议判断、审批和工具结果状态
+r-agent --trace-file /tmp/r-agent.trace.jsonl
+
+# 详细模式：额外记录请求对话、原始模型正文/思考、工具参数和结果
+r-agent --trace-file /tmp/r-agent-full.trace.jsonl --trace-content
+
+# 另一个终端实时观察，-F 会等待首个任务创建文件
+tail -F /tmp/r-agent.trace.jsonl | jq .
+```
+
+TUI 的 `/trace` 查看当前配置。日志是追加写入的 JSONL，文件权限 0600；多个任务按 `run_id` 区分，同一任务按 `step` 对齐。
+重要事件：`run_start` → `model_request` → `model_response` → `parser_decision` / `parser_error` → `approval_requested` → `approval_decision` → `tool_result` → `run_end`；steer 应用后记录 `steer_applied`。
+
+- 模型到底输出了什么：查看 `model_response.data.protocol_hint`，详细模式下再看 `content`。
+- 是否真的进入了工具循环：查看 `parser_decision.data.kind == "tool"` 和 `name`。
+- 是否被人工批准：查看 `approval_decision.data.allow`；未经批准不会执行待确认工具。
+- 是否执行成功：查看 `tool_result.data.ok`、`exit_code`、`http_status`，详细模式下查看返回正文或 stderr。
+- 空正文与断流：查看 `finish_reason`、字节数、token 用量及 `run_end.data.error`。
+
+不记录 Authorization 请求头或环境变量。配置的 API key、常见 Bearer/sk 凭据会脱敏；详细模式仍可能包含其他文件和对话中的敏感内容，只在需要时开启，分享日志前检查。
+
+## DeepSeek DSML 与本机网页
+
+DeepSeek V4/V4.1 可能把 DSML 标签作为文本返回，而不是遵守 JSON 指令。当前兼容单个 DSML 调用，归一化后仍经过同样的工具参数、串行约束、路径权限和人工审批；多个 invoke、嵌套或不完整标签拒绝执行并进入格式修正。DSML 只是被提及或作为文档示例时不会执行。
+
+浏览器的 localhost、r-agent 所在宿主的 localhost、隔离 Shell 沙箱的 localhost 不是天然共享的。Shell 的网络隔离保持不变。
+检查本机页面可让模型使用 `http_get`：
+
+```text
+用 http_get 访问 http://localhost:4188/，报告状态码并介绍返回的 HTML。
+```
+
+该工具从 r-agent 进程所在网络访问回环地址，必须先输入 `y` 确认。只支持无 URL 用户凭据的 HTTP(S) GET；localhost 固定解析到 127.0.0.1，仅允许回环 IP，不使用代理、不跟随重定向、不发送 API 凭据；超时 10 秒，正文上限 32 KiB。它读取返回数据，不执行网页 JavaScript，也不等同于完整浏览器。
+
 ## TUI 操作
 
 | 操作 | 行为 |
@@ -35,6 +74,7 @@ r-agent --help
 | `/read 路径` | 显式将文件完整附加到本轮请求，带空格路径用引号包裹 |
 | `/clear` | 空闲时清空会话上下文，保留输入历史 |
 | `/help` | 帮助 |
+| `/trace` | 查看 trace 配置与启动方法 |
 | `/quit`、`/exit`、Ctrl+D | 退出并恢复终端 |
 | Ctrl+C | 执行期间先停止任务；空闲时 2 秒内连按两次退出，其他按键取消退出确认 |
 | Esc | 停止任务并清除待执行队列；保留真实工具执行记录，不回滚已发生的变更 |
@@ -52,7 +92,7 @@ r-agent --help
 
 外层 TUI 始终处理输入、steer、取消和审批。内层依次执行：模型决策 → 解析/参数校验 → 权限检查 → 工具执行 → 回传真实结果 → 再次决策。
 
-- 每次最多 1 个工具调用；允许不调用工具直接结束。当前使用文本 JSON 工具协议，不依赖各内部模型的原生 `tool_calls` 实现。
+- 每次最多 1 个工具调用；允许不调用工具直接结束。当前优先使用文本 JSON 工具协议，并兼容单调用 DSML，不依赖各内部模型的原生 `tool_calls` 实现。
 - `parser.rs` 支持 Markdown JSON 代码块、少量外围解释，以及识别字符串/转义的括号匹配。普通讲解中提及 `tool_call`、`type:final` 或括号，不会被当成工具调用；文档标题、较长说明及明确标为示例的对象按最终说明处理。多个调用、调用数组、额外字段、错误参数和未知工具均拒绝执行。
 - 协议或参数错误会把具体报错作为系统提示回传，最多 2 次自我修正（初次尝试 + 两次修正）。文件不存在等真实工具错误作为工具观察回传，不伪装成功。
 - 工具请求必须完整接收并校验后才可能执行；SSE 断流、`length`/`content_filter` 截断不会触发工具。空正文与生成截断不会消耗 JSON 修正次数，也不会作为空 assistant 记录写回模型。
@@ -78,6 +118,7 @@ r-agent --help
 | `list_dir` | `path`（默认 `.`）；返回名称和类型，不递归展开所有内容 |
 | `grep_search` | `pattern`、`path`（默认 `.`）；Rust 正则搜索，返回路径、行号、匹配行 |
 | `write_file` | `path`、完整 `content`；先展示全部旧/新内容的 Diff，等待 `[y/N]` |
+| `http_get` | `url`；需人工确认，使用宿主网络读取本机回环地址，返回 HTTP 状态、类型和正文 |
 | `execute_shell` | `command`；先展示准确命令、工作目录、隔离范围，等待 `[y/N]` |
 
 只读工具无需逐次确认，进度在界面显示。默认读写范围为 `--workspace`（默认当前目录）；`--read-root` 可重复增加只读范围。用户明确输入的、存在的外部文件路径仅授予该文件的只读权限，不授予其父目录权限。普通自然语言中的路径由模型主动调用 `read_file`，不再自动读取整份文件。

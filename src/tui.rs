@@ -373,6 +373,11 @@ impl App {
             self.load_models();
             return false;
         }
+        if input == "/trace" {
+            self.status = self.config.trace_file.as_ref().map_or("Trace 未开启；启动时加 --trace-file /tmp/r-agent.jsonl（正文另加 --trace-content）".into(),|p| format!("Trace: {}，正文记录={}",p.display(),self.config.trace_content));
+            self.reset_input();
+            return false;
+        }
         if input == "/help" {
             self.reset_input();
             self.status = "/steer 文本 调整任务 · /next 文本 排队 · /read 路径 读取文件 · /model 选模型 · /clear 清空对话 · /quit 退出 · Ctrl+R 思考 · 滚轮/Shift+↑↓ 滚动 · Esc 停止".into();

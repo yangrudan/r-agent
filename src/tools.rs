@@ -131,9 +131,19 @@ struct ShellArgs {
     command: String,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HttpArgs {
+    url: String,
+}
+
 #[derive(Debug)]
 pub enum Plan {
     Read(Value),
+    Http {
+        url: reqwest::Url,
+        preview: String,
+    },
     Write {
         path: PathBuf,
         before: Option<Vec<u8>>,
@@ -150,7 +160,9 @@ impl Plan {
     pub fn preview(&self) -> Option<&str> {
         match self {
             Self::Read(_) => None,
-            Self::Write { preview, .. } | Self::Shell { preview, .. } => Some(preview),
+            Self::Write { preview, .. }
+            | Self::Shell { preview, .. }
+            | Self::Http { preview, .. } => Some(preview),
         }
     }
     pub fn is_shell(&self) -> bool {
@@ -172,6 +184,10 @@ pub fn validate(call: &ToolCall) -> Result<()> {
         "write_file" => {
             let _: WriteArgs = serde_json::from_value(call.arguments.clone())?;
         }
+        "http_get" => {
+            let args: HttpArgs = serde_json::from_value(call.arguments.clone())?;
+            loopback_url(&args.url)?;
+        }
         "execute_shell" => {
             let _: ShellArgs = serde_json::from_value(call.arguments.clone())?;
         }
@@ -182,6 +198,12 @@ pub fn validate(call: &ToolCall) -> Result<()> {
 
 pub fn prepare(sandbox: &Sandbox, call: &ToolCall) -> Result<Plan> {
     match call.name.as_str() {
+        "http_get" => {
+            let args: HttpArgs = serde_json::from_value(call.arguments.clone())?;
+            let url = loopback_url(&args.url)?;
+            let preview = format!("本机 HTTP 待审批\nGET {url}\n使用 r-agent 所在主机的回环网络；不跟随重定向、不使用代理、不发送凭据。\n超时 10 秒，正文上限 32 KiB。Shell 沙箱网络保持隔离。");
+            Ok(Plan::Http { url, preview })
+        }
         "read_file" => {
             let args: ReadArgs = serde_json::from_value(call.arguments.clone())?;
             let path = sandbox.resolve(&args.path, false)?;
@@ -418,6 +440,7 @@ fn diff(path: &Path, before: Option<&[u8]>, after: &str) -> String {
 pub async fn execute(plan: Plan, sandbox: &Sandbox) -> Result<Value> {
     match plan {
         Plan::Read(value) => Ok(value),
+        Plan::Http { url, .. } => http_get(url).await,
         Plan::Write {
             path,
             before,
@@ -554,6 +577,67 @@ fn commit_write(
     result
 }
 
+fn loopback_url(raw: &str) -> Result<reqwest::Url> {
+    if raw.len() > 8192 {
+        bail!("URL 过长");
+    }
+    let mut url = reqwest::Url::parse(raw)?;
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        bail!("只允许无用户凭据的 HTTP(S) URL");
+    }
+    let host = url.host_str().unwrap_or("").trim_matches(['[', ']']);
+    let allowed = if host == "localhost" {
+        url.set_host(Some("127.0.0.1"))?;
+        true
+    } else {
+        host.parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+    };
+    if !allowed {
+        bail!("http_get 仅允许 localhost、127.0.0.0/8 或 ::1；禁止任意域名和非回环地址");
+    }
+    url.set_fragment(None);
+    Ok(url)
+}
+
+async fn http_get(url: reqwest::Url) -> Result<Value> {
+    use futures_util::StreamExt;
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(std::time::Duration::from_secs(3))
+        .timeout(std::time::Duration::from_secs(10))
+        .build()?;
+    let response = client.get(url.clone()).send().await.context(
+        "访问本机 URL 失败；请确认服务位于 r-agent 所在主机，而非另一台浏览器主机或容器",
+    )?;
+    let status = response.status().as_u16();
+    let content_type = response
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_owned();
+    let mut stream = response.bytes_stream();
+    let mut bytes = Vec::new();
+    let mut truncated = false;
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk?;
+        let remaining = OUTPUT_LIMIT.saturating_sub(bytes.len());
+        bytes.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
+        if chunk.len() >= remaining {
+            truncated = true;
+            break;
+        }
+    }
+    Ok(
+        json!({"url":url.as_str(),"status":status,"content_type":content_type,"body":String::from_utf8_lossy(&bytes),"truncated":truncated}),
+    )
+}
+
 async fn shell(root: &Path, command: &str) -> Result<Value> {
     let mut cmd = Command::new("/usr/bin/bwrap");
     cmd.args([
@@ -659,6 +743,24 @@ mod tests {
             arguments,
         }
     }
+    #[test]
+    fn host_http_is_pinned_to_loopback_and_rejects_credentials() {
+        assert_eq!(
+            loopback_url("http://localhost:4188/").unwrap().host_str(),
+            Some("127.0.0.1")
+        );
+        assert!(loopback_url("http://[::1]:4188/").is_ok());
+        for url in [
+            "http://example.com/",
+            "http://localhost.example.com/",
+            "http://10.0.0.1/",
+            "file:///etc/passwd",
+            "http://user:pass@localhost/",
+        ] {
+            assert!(loopback_url(url).is_err(), "{url}");
+        }
+    }
+
     #[test]
     fn read_ranges_search_and_symlink_escape() {
         let root = tempfile::tempdir().unwrap();

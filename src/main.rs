@@ -6,6 +6,7 @@ mod files;
 mod parser;
 mod sse;
 mod tools;
+mod trace;
 mod tui;
 
 #[tokio::main]
