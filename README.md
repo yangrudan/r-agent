@@ -24,6 +24,8 @@ r-agent --workspace /path/to/project --read-root /path/to/reference
 r-agent --help
 ```
 
+TUI 顶部常驻暖橙色小柯基形象，旁边显示当前模型与状态；小窗口自动缩为竖耳标识，切换模型、查看用量或等待审批时仍保持可见。
+
 ## Trace 与调试
 
 默认不写调试日志。按需启动：

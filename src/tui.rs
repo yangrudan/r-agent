@@ -14,7 +14,7 @@ use crossterm::{
 use ratatui::{
     layout::{Constraint, Layout, Position, Rect},
     style::{Color, Style, Stylize},
-    text::Line,
+    text::{Line, Span},
     widgets::{Block, Clear, List, ListItem, ListState, Paragraph, Wrap},
     DefaultTerminal, Frame,
 };
@@ -767,6 +767,60 @@ impl App {
         );
     }
 
+    fn draw_brand(&self, frame: &mut Frame, area: Rect) {
+        let base = Style::new().fg(Color::White).bg(Color::Rgb(18, 18, 18));
+        let accent = Color::Rgb(239, 173, 95);
+        frame.render_widget(Block::new().style(base), area);
+        if area.height < 3 {
+            frame.render_widget(
+                Paragraph::new(Line::from(vec![
+                    Span::styled(" /\\_/\\ ", base.fg(accent).bold()),
+                    Span::styled("r-agent", base.bold()),
+                    Span::styled(format!(" · {}", terminal_text(&self.config.model)), base),
+                ])),
+                area,
+            );
+            return;
+        }
+        // Upright ears, cream muzzle, long body and short legs; ordinary terminal cells.
+        let mark = [r" /\_/\_____", r"(o Y o)   \", r" /_|___|_\_/"];
+        let state = if self.stopping {
+            "停止中"
+        } else if self.approval.is_some() {
+            "等待确认"
+        } else if self.generation.is_some() {
+            "运行中"
+        } else {
+            "就绪"
+        };
+        let dot = if self.generation.is_some() {
+            Color::Yellow
+        } else {
+            accent
+        };
+        let lines = vec![
+            Line::from(vec![
+                Span::styled(format!(" {:<14}", mark[0]), base.fg(accent)),
+                Span::styled("r-agent", base.bold()),
+            ]),
+            Line::from(vec![
+                Span::styled(" (", base.fg(accent)),
+                Span::styled("o Y o", base.fg(Color::Rgb(255, 239, 207))),
+                Span::styled(format!("{:<8}", &mark[1][6..]), base.fg(accent)),
+                Span::styled(
+                    terminal_text(&self.config.model),
+                    base.fg(Color::Rgb(190, 198, 207)),
+                ),
+            ]),
+            Line::from(vec![
+                Span::styled(format!(" {:<14}", mark[2]), base.fg(accent)),
+                Span::styled("● ", base.fg(dot)),
+                Span::styled(state, base),
+            ]),
+        ];
+        frame.render_widget(Paragraph::new(lines), area);
+    }
+
     fn draw(&mut self, frame: &mut Frame) {
         let stats_height = if frame.area().height >= 22 {
             3
@@ -775,19 +829,20 @@ impl App {
         } else {
             0
         };
+        let header_height = if frame.area().height >= 16 && frame.area().width >= 48 {
+            3
+        } else {
+            1
+        };
         let [header, chat, stats, input, footer] = Layout::vertical([
-            Constraint::Length(2),
+            Constraint::Length(header_height),
             Constraint::Min(1),
             Constraint::Length(stats_height),
             Constraint::Length(3),
             Constraint::Length(2),
         ])
         .areas(frame.area());
-        frame.render_widget(
-            Paragraph::new(format!(" r-agent  ·  {}", self.config.model))
-                .style(Style::new().fg(Color::Cyan).bold()),
-            header,
-        );
+        self.draw_brand(frame, header);
         let mut lines = vec![];
         if self.turns.is_empty() {
             lines.push(Line::from(
@@ -907,7 +962,13 @@ impl App {
             footer,
         );
         if let Some(state) = &mut self.picker {
-            let area = frame.area();
+            // Keep the brand visible even when the picker fills a short terminal.
+            let area = Rect::new(
+                frame.area().x,
+                header.bottom(),
+                frame.area().width,
+                frame.area().bottom().saturating_sub(header.bottom()),
+            );
             let width = area.width.min(66);
             let height = area.height.min((self.models.len().max(1) + 4) as u16);
             let popup = Rect::new(
