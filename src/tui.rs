@@ -51,6 +51,11 @@ struct Turn {
 
 struct App {
     config: Config,
+    mouse_capture: bool,
+    copy_draw_pending: bool,
+    selection: Option<(Position, Position)>,
+    selection_buffer: Option<ratatui::buffer::Buffer>,
+    screen_buffer: Option<ratatui::buffer::Buffer>,
     input: String,
     cursor: usize,
     input_history: Vec<String>,
@@ -100,6 +105,11 @@ impl App {
     fn new(config: Config, tx: mpsc::UnboundedSender<Update>) -> Self {
         Self {
             config,
+            mouse_capture: true,
+            copy_draw_pending: false,
+            selection: None,
+            selection_buffer: None,
+            screen_buffer: None,
             input: String::new(),
             cursor: 0,
             input_history: Vec::new(),
@@ -419,6 +429,85 @@ impl App {
     }
 
     /// 返回 true 表示退出。命令和普通 Prompt 在此分流。
+    fn copy_selection(&mut self) -> Result<()> {
+        use std::io::Write;
+        use unicode_width::UnicodeWidthStr;
+        let Some((a, b)) = self.selection else {
+            return Ok(());
+        };
+        let Some(buffer) = &self.selection_buffer else {
+            return Ok(());
+        };
+        let (a, b) = if (a.y, a.x) <= (b.y, b.x) {
+            (a, b)
+        } else {
+            (b, a)
+        };
+        let mut lines = Vec::new();
+        for y in a.y..=b.y {
+            let mut line = String::new();
+            let mut x = if y == a.y { a.x } else { self.chat_area.x + 1 };
+            let end = if y == b.y {
+                b.x.saturating_add(1)
+            } else {
+                self.chat_area.right().saturating_sub(1)
+            };
+            while x < end && buffer.area.contains(Position::new(x, y)) {
+                let symbol = buffer[(x, y)].symbol();
+                line.push_str(symbol);
+                x = x.saturating_add(symbol.width().max(1) as u16);
+            }
+            lines.push(line.trim_end().to_owned());
+        }
+        let text = lines.join("\n");
+        let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut encoded = String::new();
+        for bytes in text.as_bytes().chunks(3) {
+            let n = ((bytes[0] as u32) << 16)
+                | ((bytes.get(1).copied().unwrap_or(0) as u32) << 8)
+                | (bytes.get(2).copied().unwrap_or(0) as u32);
+            encoded.push(alphabet[((n >> 18) & 63) as usize] as char);
+            encoded.push(alphabet[((n >> 12) & 63) as usize] as char);
+            encoded.push(if bytes.len() > 1 {
+                alphabet[((n >> 6) & 63) as usize] as char
+            } else {
+                '='
+            });
+            encoded.push(if bytes.len() > 2 {
+                alphabet[(n & 63) as usize] as char
+            } else {
+                '='
+            });
+        }
+        let mut out = io::stdout();
+        write!(out, "\x1b]52;c;{encoded}\x07")?;
+        out.flush()?;
+        Ok(())
+    }
+
+    fn toggle_mouse(&mut self) {
+        self.selection = None;
+        self.selection_buffer = None;
+        let result = if self.mouse_capture {
+            execute!(io::stdout(), DisableMouseCapture)
+        } else {
+            execute!(io::stdout(), EnableMouseCapture)
+        };
+        match result {
+            Ok(()) => {
+                self.mouse_capture = !self.mouse_capture;
+                self.copy_draw_pending = true;
+                self.status = if self.mouse_capture {
+                    "应用鼠标模式：拖选高亮，松开复制；滚轮浏览；F2 原生鼠标".into()
+                } else {
+                    "复制模式：输出和输入框均可拖选 → 右键复制；F2 / Esc 返回（界面暂停刷新）"
+                        .into()
+                };
+            }
+            Err(error) => self.status = format!("切换鼠标模式失败：{error}"),
+        }
+    }
+
     fn submit(&mut self) -> bool {
         let input = self.input.trim().to_owned();
         if let Some(approval) = &self.approval {
@@ -490,9 +579,14 @@ impl App {
             self.reset_input();
             return false;
         }
+        if input == "/mouse" {
+            self.toggle_mouse();
+            self.reset_input();
+            return false;
+        }
         if input == "/help" {
             self.reset_input();
-            self.status = "/nodes 模型健康健康 · /usage 上下文与用量 · /steer 文本 调整任务 · /next 文本 排队 · /read 路径 读取文件 · /model 选模型 · /clear 清空对话 · /quit 退出 · Ctrl+R 思考 · 滚轮/Shift+↑↓ 滚动 · Esc 停止".into();
+            self.status = "F2 鼠标模式 · /mouse 切换 · /nodes 模型健康 · /usage 上下文与用量 · /steer 文本 调整任务 · /next 文本 排队 · /read 路径 读取文件 · /model 选模型 · /clear 清空对话 · /quit 退出 · Ctrl+R 思考 · 滚轮/Shift+↑↓ 滚动 · Esc 停止".into();
             return false;
         }
         if self.generation.is_some() {
@@ -832,6 +926,34 @@ impl App {
     }
 
     fn draw(&mut self, frame: &mut Frame) {
+        if let (Some((a, b)), Some(buffer)) = (self.selection, self.selection_buffer.as_ref()) {
+            if buffer.area == frame.area() {
+                *frame.buffer_mut() = buffer.clone();
+                let (a, b) = if (a.y, a.x) <= (b.y, b.x) {
+                    (a, b)
+                } else {
+                    (b, a)
+                };
+                for y in a.y..=b.y {
+                    let start = if y == a.y { a.x } else { self.chat_area.x + 1 };
+                    let end = if y == b.y {
+                        b.x.saturating_add(1)
+                    } else {
+                        self.chat_area.right().saturating_sub(1)
+                    };
+                    for x in start..end {
+                        if frame.area().contains(Position::new(x, y)) {
+                            frame.buffer_mut()[(x, y)]
+                                .set_bg(Color::Rgb(55, 85, 110))
+                                .set_fg(Color::White);
+                        }
+                    }
+                }
+                return;
+            }
+            self.selection = None;
+            self.selection_buffer = None;
+        }
         let stats_height = if frame.area().height >= 22 {
             3
         } else if frame.area().height >= 14 {
@@ -965,7 +1087,7 @@ impl App {
                             self.run_at.elapsed().as_secs_f64(), self.status)
                     } else { self.status.clone() }),
                 Line::from(
-                    "/usage 用量 · /model 模型 · /clear 清空 · Ctrl+R 思考 · 滚轮/Shift+↑↓ 滚动 · Ctrl+C 连按两次退出",
+                    "F2 原生拖选/右键复制 · /usage 用量 · /model 模型 · /clear 清空 · Ctrl+R 思考 · 滚轮/Shift+↑↓ 滚动 · Ctrl+C 连按两次退出",
                 )
                 .dark_gray(),
             ]),
@@ -1011,6 +1133,7 @@ impl App {
                 .highlight_symbol("❯ ");
             frame.render_stateful_widget(list, popup, state);
         }
+        self.screen_buffer = Some(frame.buffer_mut().clone());
     }
 }
 
@@ -1051,13 +1174,36 @@ async fn event_loop(
                 Err(_) => break,
             }
         }
-        terminal.draw(|f| app.draw(f))?;
+        if app.mouse_capture || app.copy_draw_pending {
+            terminal.draw(|f| app.draw(f))?;
+            app.copy_draw_pending = false;
+        }
         for _ in 0..256 {
             if !event::poll(Duration::ZERO)? {
                 break;
             }
             match event::read()? {
                 Event::Key(key) if key.kind != KeyEventKind::Release => {
+                    if app.selection.is_some() {
+                        if key.code == KeyCode::Char('c')
+                            && key.modifiers.contains(KeyModifiers::CONTROL)
+                        {
+                            app.copy_selection()?;
+                            continue;
+                        }
+                    }
+                    if key.code == KeyCode::F(2) {
+                        app.toggle_mouse();
+                        continue;
+                    }
+                    if !app.mouse_capture {
+                        if key.code == KeyCode::Esc {
+                            app.toggle_mouse();
+                        }
+                        continue;
+                    }
+                    app.selection = None;
+                    app.selection_buffer = None;
                     let ctrl_c = key.modifiers.contains(KeyModifiers::CONTROL)
                         && key.code == KeyCode::Char('c');
                     if !ctrl_c {
@@ -1150,8 +1296,29 @@ async fn event_loop(
                             .contains(Position::new(mouse.column, mouse.row)) =>
                 {
                     match mouse.kind {
-                        MouseEventKind::ScrollUp => app.scroll_chat(3),
-                        MouseEventKind::ScrollDown => app.scroll_chat(-3),
+                        MouseEventKind::Down(event::MouseButton::Left) => {
+                            let point = Position::new(mouse.column, mouse.row);
+                            app.selection = Some((point, point));
+                            app.selection_buffer = app.screen_buffer.clone();
+                        }
+                        MouseEventKind::Drag(event::MouseButton::Left) => {
+                            if let Some((_, end)) = &mut app.selection {
+                                *end = Position::new(mouse.column, mouse.row);
+                            }
+                        }
+                        MouseEventKind::Up(event::MouseButton::Left) => {
+                            app.copy_selection()?;
+                        }
+                        MouseEventKind::ScrollUp => {
+                            app.selection = None;
+                            app.selection_buffer = None;
+                            app.scroll_chat(3);
+                        }
+                        MouseEventKind::ScrollDown => {
+                            app.selection = None;
+                            app.selection_buffer = None;
+                            app.scroll_chat(-3);
+                        }
                         _ => {}
                     }
                 }
