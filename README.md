@@ -40,7 +40,7 @@ tail -F /tmp/r-agent.trace.jsonl | jq .
 ```
 
 TUI 的 `/trace` 查看当前配置。日志是追加写入的 JSONL，文件权限 0600；多个任务按 `run_id` 区分，同一任务按 `step` 对齐。
-重要事件：`run_start` → `model_request` → `model_response` → `parser_decision` / `parser_error` → `approval_requested` → `approval_decision` → `tool_result` → `run_end`；steer 应用后记录 `steer_applied`。
+重要事件：`run_start` → `model_request` → `model_progress` → `model_response` → `parser_decision` / `parser_error` → `approval_requested` → `approval_decision` → `tool_result` → `run_end`；steer 应用后记录 `steer_applied`。模型请求在出错/取消时还记录 `model_interrupted`（连接阶段或流阶段、已接收事件/字节、耗时），HTTP 预检记录 `http_dns`。详细模式同时保留原始和归一化后的正文/思考，便于区分模板泄漏与模型答案。
 
 - 模型到底输出了什么：查看 `model_response.data.protocol_hint`，详细模式下再看 `content`。
 - 是否真的进入了工具循环：查看 `parser_decision.data.kind == "tool"` 和 `name`。
@@ -50,18 +50,36 @@ TUI 的 `/trace` 查看当前配置。日志是追加写入的 JSONL，文件权
 
 不记录 Authorization 请求头或环境变量。配置的 API key、常见 Bearer/sk 凭据会脱敏；详细模式仍可能包含其他文件和对话中的敏感内容，只在需要时开启，分享日志前检查。
 
-## DeepSeek DSML 与本机网页
+## 模型适配与网络访问
 
-DeepSeek V4/V4.1 可能把 DSML 标签作为文本返回，而不是遵守 JSON 指令。当前兼容单个 DSML 调用，归一化后仍经过同样的工具参数、串行约束、路径权限和人工审批；多个 invoke、嵌套或不完整标签拒绝执行并进入格式修正。DSML 只是被提及或作为文档示例时不会执行。
+`model.rs` 在输出到 TUI、CLI、历史和工具解析器之前统一处理模型通道：
 
-浏览器的 localhost、r-agent 所在宿主的 localhost、隔离 Shell 沙箱的 localhost 不是天然共享的。Shell 的网络隔离保持不变。
-检查本机页面可让模型使用 `http_get`：
+- Kimi K3 的 XTML `think`、`response`、`tools` 分别映射为思考、正文和工具，不直接显示消息控制标记。
+- 支持通道标记跨 SSE 事件拆分、Kimi 无开头的思考预填充、标准 `reasoning_content`、`reasoning` 和部分网关的嵌套推理字段。
+- 原生流式 `tool_calls` 按片段拼接，单个合法调用归一化为内部 JSON；多个索引、混合调用或不完整参数拒绝执行。
+- DeepSeek DSML、021 的 `<tool_call>工具名: {...}` / `工具名>{...}`、JSON 的 `name+arguments` / `function` 包裹都归一化到同一调用流程。
+- 归一化不扩大权限，不允许并行或嵌套调用，写文件、Shell、HTTP 仍需人工审批。调用与最终答案混合输出时要求只重发待执行调用，不能在修正时跳过实际读取直接声称结果。
+- 当前对模型的工具结果仍采用内部文本观察协议，不自动发送复杂原生 tools schemas。网关已正确分离思考时正文继续流式显示；Kimi 未定通道的原始内容会先缓冲，直到识别边界（纯文本回退在响应结束时输出），避免把思考错当正文。
+- 格式适配不等于模型推理/服务可用性保证；服务空正文、截断和超时仍会明确报错，不能伪造读取成功。
 
-```text
-用 http_get 访问 http://localhost:4188/，报告状态码并介绍返回的 HTML。
+浏览器、r-agent 宿主和 Shell 沙箱的 localhost 不天然共享。Shell 始终无网络，网页通过需人工审批的 `http_get` 访问。
+默认允许回环地址、`*.zhejianglab.org` 和 `zhejianglab.org`；其他域名/IP 用配置白名单明确指定：
+
+```sh
+# 显式列表会覆盖默认域名列表；回环地址始终允许
+r-agent --http-allow-host '*.zhejianglab.org,docs.example.com'
+# 也可通过 MASS_HTTP_ALLOW_HOST 设置逗号分隔的列表
 ```
 
-该工具从 r-agent 进程所在网络访问回环地址，必须先输入 `y` 确认。只支持无 URL 用户凭据的 HTTP(S) GET；localhost 固定解析到 127.0.0.1，仅允许回环 IP，不使用代理、不跟随重定向、不发送 API 凭据；超时 10 秒，正文上限 32 KiB。它读取返回数据，不执行网页 JavaScript，也不等同于完整浏览器。
+```text
+用 http_get 访问 http://nhwoodpecker.zhejianglab.org/，报告状态码并介绍页面。
+```
+
+HTTP 预检在 3 秒内解析 DNS，审批面板展示完整 URL、实际协议、端口及 IP，批准后锁定解析结果进行请求，并保留 Host/SNI。仅支持无 URL 用户凭据的 HTTP(S) GET；不使用代理，不附带 API 密钥/Cookie，不自动把 HTTP 改为 HTTPS。未指定、组播、广播、链路本地目标拒绝访问。
+
+请求超时 10 秒、正文上限 32 KiB。重定向返回 Location、解析后的目标和白名单判断，不自动跟随；HTML 返回 `script_urls` 作为动态页面线索，也不自动抓取。模型需要读取脚本或跟进重定向时必须再发起明确请求并再次审批。这不是完整浏览器，不执行 JavaScript。
+
+已对用户提供的 `nhwoodpecker.zhejianglab.org` 验证 Agent 审批后通过宿主 HTTP 访问 `10.15.19.135:80` 返回 200，并获得脚本线索；不能仅凭域名判断内网/公网。
 
 ## TUI 操作
 
@@ -92,7 +110,7 @@ DeepSeek V4/V4.1 可能把 DSML 标签作为文本返回，而不是遵守 JSON 
 
 外层 TUI 始终处理输入、steer、取消和审批。内层依次执行：模型决策 → 解析/参数校验 → 权限检查 → 工具执行 → 回传真实结果 → 再次决策。
 
-- 每次最多 1 个工具调用；允许不调用工具直接结束。当前优先使用文本 JSON 工具协议，并兼容单调用 DSML，不依赖各内部模型的原生 `tool_calls` 实现。
+- 每次最多 1 个工具调用；允许不调用工具直接结束。当前优先使用文本 JSON 工具协议，接收端兼容单调用 DSML、Kimi XTML、021 标签及原生流式调用，统一经过校验。
 - `parser.rs` 支持 Markdown JSON 代码块、少量外围解释，以及识别字符串/转义的括号匹配。普通讲解中提及 `tool_call`、`type:final` 或括号，不会被当成工具调用；文档标题、较长说明及明确标为示例的对象按最终说明处理。多个调用、调用数组、额外字段、错误参数和未知工具均拒绝执行。
 - 协议或参数错误会把具体报错作为系统提示回传，最多 2 次自我修正（初次尝试 + 两次修正）。文件不存在等真实工具错误作为工具观察回传，不伪装成功。
 - 工具请求必须完整接收并校验后才可能执行；SSE 断流、`length`/`content_filter` 截断不会触发工具。空正文与生成截断不会消耗 JSON 修正次数，也不会作为空 assistant 记录写回模型。
@@ -118,14 +136,14 @@ DeepSeek V4/V4.1 可能把 DSML 标签作为文本返回，而不是遵守 JSON 
 | `list_dir` | `path`（默认 `.`）；返回名称和类型，不递归展开所有内容 |
 | `grep_search` | `pattern`、`path`（默认 `.`）；Rust 正则搜索，返回路径、行号、匹配行 |
 | `write_file` | `path`、完整 `content`；先展示全部旧/新内容的 Diff，等待 `[y/N]` |
-| `http_get` | `url`；需人工确认，使用宿主网络读取本机回环地址，返回 HTTP 状态、类型和正文 |
+| `http_get` | `url`；白名单内 HTTP(S) GET，DNS 预检后审批，返回 HTTP 状态、IP、类型、正文、重定向和脚本线索 |
 | `execute_shell` | `command`；先展示准确命令、工作目录、隔离范围，等待 `[y/N]` |
 
 只读工具无需逐次确认，进度在界面显示。默认读写范围为 `--workspace`（默认当前目录）；`--read-root` 可重复增加只读范围。用户明确输入的、存在的外部文件路径仅授予该文件的只读权限，不授予其父目录权限。普通自然语言中的路径由模型主动调用 `read_file`，不再自动读取整份文件。
 
 文件路径经规范化和范围校验，写入仅限工作区，禁止通过工具修改 `.git` 元数据。写入时使用目录文件描述符和 `O_NOFOLLOW` 防止符号链接将操作导向外部路径；审批后重新检查原文件快照，变化时拒绝覆盖；通过同目录临时文件原子替换。
 
-TUI 审批使用独立黄色双线面板，明确展示工具、目标、尚未执行状态，以及完整命令/HTTP 请求或红绿 Diff。详情从顶部开始，↑↓、PgUp/PgDn、滚轮独立滚动，Home/End 到详情开头/末尾；批准/默认拒绝提示固定在面板底部，不随详情滚走。
+TUI 审批使用独立深色底白字双线面板，明确展示工具、目标、尚未执行状态，以及完整命令/HTTP 请求或红绿 Diff。详情从顶部开始，↑↓、PgUp/PgDn、滚轮独立滚动，Home/End 到详情开头/末尾；批准/默认拒绝提示固定在面板底部，不随详情滚走。
 
 TUI 审批时输入 `y` 后 Enter 才执行；`N` 或空 Enter 拒绝；其他文字视为 steer，旧预览失效。CLI 在非交互输入下自动拒绝高危操作；交互终端可以输入 `[y/N]`。模型的“用户已同意”不构成授权。
 
@@ -155,3 +173,17 @@ python3 tests/agent_smoke.py
 ```
 
 Python 测试使用本地模拟 SSE 服务，无需真实模型或密钥。TUI 测试若安装 `pyte`，额外校验滚动后的屏幕内容。Agent 测试覆盖串行只读调用、宽容解析、两次修正上限、多调用拒绝、审批/默认拒绝、审批后文件变化、steer、后续队列、取消记录、超时和沙箱失败时不回退。内部 `DeepSeek-V4-Flash` 已实测通过“主动 read_file → 工具结果 → 再次决策回答”。
+
+### 本次内部模型实测范围（2026-11-18）
+
+六个模型均完成过基础回答测试，未出现已知控制标记泄漏。这不代表所有工具任务已稳定：
+
+| 模型 | 单文件工具闭环实测 |
+| --- | --- |
+| DeepSeek-V4-Flash / DeepSeek-V4.1-Flash | 实际 read_file 后回答，通过 |
+| GLM-5.3 | 实际 read_file 后回答，通过 |
+| 021SFM-236B-Thinking | 补上已观察到的工具标签格式后，实际 read_file 并回答 cli::run，通过 |
+| Kimi-K3 | 基础回答及工具调用已验证；部分工具任务在等待服务响应头时超时，尚不能认定端到端稳定 |
+| 021SFM-236B-Instruct | 仍出现调用与最终答案混杂、跳过读取的倾向；客户端会阻断而不是假称执行成功，尚不能认定工具遵循稳定 |
+
+测试中的 60/90/120 秒上限用于暴露失败；正常运行仍默认 `--run-timeout 600`。协议兼容不能消除模型能力或 MaaS 服务延迟。详细 trace 能区分连接/等待响应头、已开始流式接收、通道解析、实际工具执行等阶段；不要把所有失败都归为 JSON 解析错误。

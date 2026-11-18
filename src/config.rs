@@ -43,6 +43,14 @@ pub struct Config {
     /// 额外允许读取的目录（可重复指定）
     #[arg(long)]
     pub read_root: Vec<std::path::PathBuf>,
+    /// HTTP 可访问的域名/IP 白名单，支持 *.example.org；始终仍需逐次审批
+    #[arg(
+        long,
+        env = "MASS_HTTP_ALLOW_HOST",
+        value_delimiter = ',',
+        default_value = "*.zhejianglab.org,zhejianglab.org"
+    )]
+    pub http_allow_host: Vec<String>,
     /// 单次模型生成 token 预算（包含推理模型的思考，避免服务端默认预算过小）
     #[arg(long, default_value = "8192", value_parser = clap::value_parser!(u64).range(256..=65536))]
     pub max_tokens: u64,

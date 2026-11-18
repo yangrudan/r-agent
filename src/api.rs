@@ -18,6 +18,9 @@ pub struct StreamReport {
     pub reasoning_bytes: usize,
     pub completion_tokens: Option<u64>,
     pub reasoning_tokens: Option<u64>,
+    pub tool_call: Option<crate::parser::ToolCall>,
+    pub protocol_error: Option<String>,
+    pub raw_content_bytes: usize,
 }
 impl StreamReport {
     pub fn truncated(&self) -> bool {
@@ -34,6 +37,44 @@ impl StreamReport {
             self.reasoning_tokens
                 .map_or("未提供".into(), |n| n.to_string())
         )
+    }
+}
+
+struct StreamTrace {
+    trace: Option<crate::trace::Trace>,
+    started: std::time::Instant,
+    last: std::time::Instant,
+    phase: &'static str,
+    finished: bool,
+    events: usize,
+    raw_bytes: usize,
+    reasoning_bytes: usize,
+    sample: String,
+}
+impl StreamTrace {
+    fn progress(&mut self, report: &StreamReport) {
+        self.events += 1;
+        self.raw_bytes = report.raw_content_bytes;
+        self.reasoning_bytes = report.reasoning_bytes;
+        if self.events == 1 || self.last.elapsed() >= Duration::from_secs(5) {
+            if let Some(trace) = &self.trace {
+                trace.log("model_progress",json!({"phase":self.phase,"elapsed_ms":self.started.elapsed().as_millis(),"events":self.events,"raw_content_bytes":self.raw_bytes,"reasoning_bytes":self.reasoning_bytes}));
+            }
+            self.last = std::time::Instant::now();
+        }
+    }
+}
+impl Drop for StreamTrace {
+    fn drop(&mut self) {
+        if !self.finished {
+            if let Some(trace) = &self.trace {
+                let mut data = json!({"phase":self.phase,"elapsed_ms":self.started.elapsed().as_millis(),"events":self.events,"raw_content_bytes":self.raw_bytes,"reasoning_bytes":self.reasoning_bytes});
+                if trace.content_enabled() {
+                    data["partial_content_sample"] = json!(self.sample);
+                }
+                trace.log("model_interrupted", data);
+            }
+        }
     }
 }
 
@@ -82,6 +123,17 @@ pub async fn stream(
     mut emit: impl FnMut(Delta) -> Result<()>,
 ) -> Result<StreamReport> {
     let started = std::time::Instant::now();
+    let mut observation = StreamTrace {
+        trace: config.trace.clone(),
+        started,
+        last: started,
+        phase: "connecting",
+        finished: false,
+        events: 0,
+        raw_bytes: 0,
+        reasoning_bytes: 0,
+        sample: String::new(),
+    };
     if let Some(trace) = &config.trace {
         let mut data = json!({"model":config.model,"endpoint":config.endpoint()?.to_string(),"messages":messages.len(),"request_bytes":serde_json::to_vec(messages)?.len(),"max_tokens":config.max_tokens});
         if trace.content_enabled() {
@@ -125,6 +177,7 @@ pub async fn stream(
     {
         bail!("模型未返回 text/event-stream（收到 {content_type:?}），请确认使用推理 API 且支持 stream=true");
     }
+    observation.phase = "streaming";
     let mut stream = response.bytes_stream();
     let mut parser = SseParser::default();
     let mut report = StreamReport::default();
@@ -132,6 +185,10 @@ pub async fn stream(
     let mut body = String::new();
     let mut reasoning_body = String::new();
     let mut prefix = String::new();
+    let mut normalized_content = String::new();
+    let mut normalized_reasoning = String::new();
+    let mut decoder = crate::model::Decoder::new(&config.model);
+    let mut native = crate::model::NativeCall::default();
     loop {
         let chunk = timeout(config.idle_duration(), stream.next())
             .await
@@ -141,30 +198,78 @@ pub async fn stream(
         };
         for event in parser.push(&chunk.context("读取模型流失败")?)? {
             if event.trim() == "[DONE]" {
+                if report.protocol_error.is_none() {
+                    match decoder.finish() {
+                        Ok(parts) => {
+                            for piece in parts {
+                                publish(
+                                    piece,
+                                    &mut report,
+                                    &mut normalized_content,
+                                    &mut normalized_reasoning,
+                                    detailed,
+                                    &mut emit,
+                                )?;
+                            }
+                        }
+                        Err(error) => report.protocol_error = Some(format!("{error:#}")),
+                    }
+                    match native.finish() {
+                        Ok(call) => report.tool_call = call,
+                        Err(error) => report.protocol_error = Some(format!("{error:#}")),
+                    }
+                    if let Some(call) = decoder.tool.take() {
+                        if report.tool_call.is_some() {
+                            report.protocol_error =
+                                Some("混合了原生和 Kimi 通道调用，拒绝执行".into());
+                        } else {
+                            report.tool_call = Some(call);
+                        }
+                    }
+                }
                 if let Some(trace) = &config.trace {
-                    let hint = if prefix.contains("<｜DSML｜") {
+                    let hint = if report.tool_call.is_some() {
+                        "normalized-tool"
+                    } else if prefix.contains("<|open|>") || prefix.contains("<|close|>") {
+                        "kimi-xtml"
+                    } else if prefix.contains("<｜DSML｜") {
                         "dsml"
                     } else if prefix.trim_start().starts_with(['{', '[']) {
                         "json"
                     } else {
                         "text"
                     };
-                    let mut data = json!({"finish_reason":report.finish_reason,"content_bytes":report.content_bytes,"reasoning_bytes":report.reasoning_bytes,"completion_tokens":report.completion_tokens,"reasoning_tokens":report.reasoning_tokens,"elapsed_ms":started.elapsed().as_millis(),"protocol_hint":hint});
+                    let mut data = json!({"finish_reason":report.finish_reason,"content_bytes":report.content_bytes,"reasoning_bytes":report.reasoning_bytes,"completion_tokens":report.completion_tokens,"reasoning_tokens":report.reasoning_tokens,"elapsed_ms":started.elapsed().as_millis(),"protocol_hint":hint,"adapter":decoder.family,"raw_content_bytes":report.raw_content_bytes,"protocol_error":report.protocol_error});
                     if detailed {
                         data["content"] = json!(body);
                         data["reasoning"] = json!(reasoning_body);
+                        data["normalized_content"] = json!(normalized_content);
+                        data["normalized_reasoning"] = json!(normalized_reasoning);
                     }
                     trace.log("model_response", data);
                     trace.check()?;
                 }
+                observation.finished = true;
                 return Ok(report);
             }
             let value: Value = serde_json::from_str(&event).context("模型返回了无效的 SSE JSON")?;
             if let Some(error) = value.get("error") {
                 bail!("模型返回错误：{error}");
             }
-            if value.pointer("/choices/0/delta/tool_calls").is_some() {
-                bail!("当前使用文本工具协议，模型意外返回原生 tool_calls");
+            if let Some(calls) = value
+                .pointer("/choices/0/delta/tool_calls")
+                .filter(|v| !v.is_null())
+            {
+                if let Err(error) = native.push(calls) {
+                    report.protocol_error = Some(format!("{error:#}"));
+                }
+            }
+            if value
+                .pointer("/choices/0/delta/refusal")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty())
+            {
+                bail!("模型拒绝输出，不能执行工具调用");
             }
             if let Some(reason) = value
                 .pointer("/choices/0/finish_reason")
@@ -187,33 +292,100 @@ pub async fn stream(
             {
                 report.reasoning_tokens = Some(tokens);
             }
-            for (field, reasoning) in [("reasoning_content", true), ("content", false)] {
-                if let Some(text) = value
-                    .pointer(&format!("/choices/0/delta/{field}"))
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                {
-                    if reasoning {
-                        report.reasoning_bytes += text.len();
-                        if detailed {
-                            reasoning_body.push_str(text);
-                        }
+            let reasoning = [
+                "/choices/0/delta/reasoning_content",
+                "/choices/0/delta/reasoning",
+                "/choices/0/delta/provider_specific_fields/reasoning_content",
+            ]
+            .iter()
+            .filter_map(|path| value.pointer(path).and_then(Value::as_str))
+            .find(|text| !text.is_empty());
+            if let Some(text) = reasoning {
+                decoder.explicit_reasoning();
+                if detailed {
+                    reasoning_body.push_str(text);
+                }
+                publish(
+                    crate::model::Piece::Reasoning(text.to_owned()),
+                    &mut report,
+                    &mut normalized_content,
+                    &mut normalized_reasoning,
+                    detailed,
+                    &mut emit,
+                )?;
+            }
+            let content = value
+                .pointer("/choices/0/delta/content")
+                .and_then(Value::as_str)
+                .or_else(|| {
+                    if report.raw_content_bytes == 0 {
+                        value
+                            .pointer("/choices/0/message/content")
+                            .and_then(Value::as_str)
+                            .or_else(|| value.pointer("/choices/0/text").and_then(Value::as_str))
                     } else {
-                        report.content_bytes += text.len();
-                        if detailed {
-                            body.push_str(text);
-                        }
-                        if prefix.len() < 512 {
-                            prefix.extend(text.chars().take(128));
-                        }
+                        None
                     }
-                    emit(if reasoning {
-                        Delta::Reasoning(text.to_owned())
-                    } else {
-                        Delta::Content(text.to_owned())
-                    })?;
+                });
+            if let Some(text) = content.filter(|s| !s.is_empty()) {
+                report.raw_content_bytes += text.len();
+                if report.raw_content_bytes > 1024 * 1024 {
+                    bail!("模型原始输出超过 1 MiB");
+                }
+                if detailed {
+                    body.push_str(text);
+                    if observation.sample.len() < 8192 {
+                        observation.sample.extend(text.chars().take(2048));
+                    }
+                }
+                if prefix.len() < 512 {
+                    prefix.extend(text.chars().take(128));
+                }
+                if report.protocol_error.is_none() {
+                    match decoder.push(text) {
+                        Ok(parts) => {
+                            for piece in parts {
+                                publish(
+                                    piece,
+                                    &mut report,
+                                    &mut normalized_content,
+                                    &mut normalized_reasoning,
+                                    detailed,
+                                    &mut emit,
+                                )?;
+                            }
+                        }
+                        Err(error) => report.protocol_error = Some(format!("{error:#}")),
+                    }
                 }
             }
+            observation.progress(&report);
+        }
+    }
+}
+
+fn publish(
+    piece: crate::model::Piece,
+    report: &mut StreamReport,
+    content: &mut String,
+    reasoning: &mut String,
+    detailed: bool,
+    emit: &mut impl FnMut(Delta) -> Result<()>,
+) -> Result<()> {
+    match piece {
+        crate::model::Piece::Content(text) => {
+            report.content_bytes += text.len();
+            if detailed {
+                content.push_str(&text);
+            }
+            emit(Delta::Content(text))
+        }
+        crate::model::Piece::Reasoning(text) => {
+            report.reasoning_bytes += text.len();
+            if detailed {
+                reasoning.push_str(&text);
+            }
+            emit(Delta::Reasoning(text))
         }
     }
 }

@@ -58,6 +58,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             slow = False
             reasoning = ''
             finish_reason = 'stop'
+            native_chunks = None
             if case in ('READ', 'REPAIR', 'CHAIN', 'CANCEL_AFTER_READ'):
                 if case == 'REPAIR' and not repairs:
                     answer = tool('read_file', start_line=1)  # Missing required path.
@@ -91,6 +92,33 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 else:
                     answer = tool('write_file', path='bad.txt', content='must not execute')
                     finish_reason = 'length'
+            elif case in ('KIMI_RAW','KIMI_EXPLICIT','THINK_TAG','KIMI_PARTIAL'):
+                if case == 'KIMI_RAW':
+                    answer = 'INTERNAL_THINK<|close|>think<|sep|><|open|>response<|sep|>KIMI_FINAL<|close|>response<|sep|><|close|>message<|sep|><|end_of_msg|>'
+                elif case == 'KIMI_EXPLICIT':
+                    reasoning = 'INTERNAL_THINK'
+                    answer = 'NORMAL_BODY'
+                elif case == 'THINK_TAG': answer = '<think>INTERNAL_THINK</think>VISIBLE'
+                else: answer = '<|open|>response'
+            elif case in ('KIMI_TOOL','NATIVE_READ','NATIVE_BATCH'):
+                if results: answer = 'MODEL_TOOL_OK'
+                elif case == 'KIMI_TOOL':
+                    answer = 'INTERNAL_THINK<|close|>think<|sep|><|open|>tools<|sep|><|open|>call tool="read_file" index="1"<|sep|><|open|>json type="object"<|sep|>{"path":"sample.txt","start_line":2,"end_line":2}<|close|>json<|sep|><|close|>call<|sep|><|close|>tools<|sep|>'
+                elif case == 'NATIVE_BATCH':
+                    answer = ''
+                    native_chunks = [[{'index':0,'id':'a','function':{'name':'write_file','arguments':'{"path":"bad.txt","content":"bad"}'}},{'index':1,'id':'b','function':{'name':'read_file','arguments':'{"path":"sample.txt"}'}}]]
+                else:
+                    answer = ''
+                    native_chunks = [[{'index':0,'id':'read-id','type':'function','function':{'name':'read_','arguments':'{"path":'}}],[{'index':0,'function':{'name':'file','arguments':'"sample.txt","start_line":2,"end_line":2}'}}]]
+                    finish_reason = 'tool_calls'
+            elif case == 'SFM_PENDING':
+                if results: answer='PENDING_READ_OK'
+                elif not repairs: answer=tool('read_file',path='sample.txt',start_line=2,end_line=2)+' '+json.dumps({'type':'final','content':'fabricated'})
+                elif len([m for m in messages if m['role']=='assistant']) == 1: answer=json.dumps({'type':'final','content':'fabricated'})
+                else: answer=tool('read_file',path='sample.txt',start_line=2,end_line=2)
+            elif case == 'SFM_TOOL':
+                if results: assert not any('<tool_call>' in m['content'] for m in messages if m['role']=='assistant')
+                answer='MODEL_TOOL_OK' if results else '我会先读取文件。<tool_call>read_file>{"path":"sample.txt","start_line":2,"end_line":2}'
             elif case == 'DOC_OVERVIEW':
                 answer = '以下是 src 的逐一介绍：\n## parser.rs\n它识别 \"tool_call\" 和 \"type\":\"final\" 字段，处理 `{`、`[` 等符号。\n## tools.rs\n负责工具执行。'
             elif case in ('DSML_READ', 'DSML_SHELL', 'DSML_BATCH'):
@@ -159,6 +187,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             if reasoning:
                 self.wfile.write(('data: ' + json.dumps({'choices': [{'delta': {'reasoning_content': reasoning}}]}, ensure_ascii=False) + '\n\n').encode())
+            if native_chunks:
+                for chunk in native_chunks:
+                    self.wfile.write(('data: '+json.dumps({'choices':[{'delta':{'tool_calls':chunk}}]})+'\n\n').encode())
             wire = 'data: ' + json.dumps({'choices': [{'delta': {'content': answer}}]}, ensure_ascii=False) + '\n\n'
             self.wfile.write(wire.encode())
             self.wfile.flush()
@@ -226,8 +257,10 @@ try:
         (root / 'sample.txt').write_text('first\nneedle\nlast\n')
         args = ['--base-url', f'http://127.0.0.1:{server.server_port}/v1', '--model', 'test', '--workspace', directory]
 
-        def cli(case, *extra):
-            return subprocess.run([BIN, *args, *extra, case], capture_output=True, text=True, timeout=10)
+        def cli(case, *extra, model=None):
+            invocation = args.copy()
+            if model: invocation[invocation.index('--model')+1] = model
+            return subprocess.run([BIN, *invocation, *extra, case], capture_output=True, text=True, timeout=10)
 
         for case in ('READ', 'REPAIR', 'CHAIN'):
             result = cli(case)
@@ -237,6 +270,15 @@ try:
             result = cli(case)
             assert result.returncode != 0, result
             assert len([b for b in seen if b['messages'][1]['content'] == case]) == count
+        for case, model, expected in [('KIMI_RAW','Kimi-K3','KIMI_FINAL'),('KIMI_EXPLICIT','Kimi-K3','NORMAL_BODY'),('THINK_TAG','GLM-5.3','VISIBLE'),('KIMI_TOOL','Kimi-K3','MODEL_TOOL_OK'),('NATIVE_READ','test','MODEL_TOOL_OK'),('SFM_TOOL','021SFM-236B-Thinking','MODEL_TOOL_OK'),('SFM_PENDING','021SFM-236B-Instruct','PENDING_READ_OK')]:
+            adapted = cli(case, model=model)
+            assert adapted.returncode == 0 and expected in adapted.stdout, (case,adapted)
+            assert 'INTERNAL_THINK' not in adapted.stdout and '<|' not in adapted.stdout and '<think>' not in adapted.stdout, (case,adapted.stdout)
+        malformed = cli('KIMI_PARTIAL', model='Kimi-K3')
+        assert malformed.returncode != 0 and '协议' in malformed.stderr and '<|' not in malformed.stdout, malformed
+        batch = cli('NATIVE_BATCH')
+        assert batch.returncode != 0 and not (root/'bad.txt').exists(), batch
+        print('PASS: Kimi raw/structured channels, think tags, XTML tool calls, native fragmented calls, malformed/batch calls rejected without thought/control leakage')
         metadata_path = root / 'metadata.trace.jsonl'
         metadata = cli('READ CLIENT_SENSITIVE_PROMPT', '--trace-file', str(metadata_path))
         assert metadata.returncode == 0, metadata

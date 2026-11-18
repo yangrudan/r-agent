@@ -17,6 +17,7 @@ const FILE_LIMIT: u64 = 256 * 1024;
 #[derive(Clone)]
 pub struct Sandbox {
     pub root: PathBuf,
+    pub http_hosts: Vec<String>,
     read_roots: Vec<PathBuf>,
     explicit_files: Vec<PathBuf>,
     root_dir: std::sync::Arc<File>,
@@ -34,8 +35,12 @@ impl Sandbox {
             .map(|p| p.canonicalize())
             .collect::<std::io::Result<Vec<_>>>()?;
         let root_dir = std::sync::Arc::new(File::open(&root)?);
+        for host in &config.http_allow_host {
+            validate_host_pattern(host)?;
+        }
         Ok(Self {
             root,
+            http_hosts: config.http_allow_host.clone(),
             root_dir,
             read_roots,
             explicit_files: Vec::new(),
@@ -142,6 +147,8 @@ pub enum Plan {
     Read(Value),
     Http {
         url: reqwest::Url,
+        addresses: Vec<std::net::SocketAddr>,
+        allowed_hosts: Vec<String>,
         preview: String,
     },
     Write {
@@ -194,7 +201,7 @@ pub fn validate(call: &ToolCall) -> Result<()> {
         }
         "http_get" => {
             let args: HttpArgs = serde_json::from_value(call.arguments.clone())?;
-            loopback_url(&args.url)?;
+            basic_http_url(&args.url)?;
         }
         "execute_shell" => {
             let _: ShellArgs = serde_json::from_value(call.arguments.clone())?;
@@ -208,9 +215,13 @@ pub fn prepare(sandbox: &Sandbox, call: &ToolCall) -> Result<Plan> {
     match call.name.as_str() {
         "http_get" => {
             let args: HttpArgs = serde_json::from_value(call.arguments.clone())?;
-            let url = loopback_url(&args.url)?;
-            let preview = format!("本机 HTTP 待审批\nGET {url}\n使用 r-agent 所在主机的回环网络；不跟随重定向、不使用代理、不发送凭据。\n超时 10 秒，正文上限 32 KiB。Shell 沙箱网络保持隔离。");
-            Ok(Plan::Http { url, preview })
+            let url = allowed_http_url(&args.url, &sandbox.http_hosts)?;
+            Ok(Plan::Http {
+                url,
+                addresses: Vec::new(),
+                allowed_hosts: sandbox.http_hosts.clone(),
+                preview: String::new(),
+            })
         }
         "read_file" => {
             let args: ReadArgs = serde_json::from_value(call.arguments.clone())?;
@@ -448,7 +459,12 @@ fn diff(path: &Path, before: Option<&[u8]>, after: &str) -> String {
 pub async fn execute(plan: Plan, sandbox: &Sandbox) -> Result<Value> {
     match plan {
         Plan::Read(value) => Ok(value),
-        Plan::Http { url, .. } => http_get(url).await,
+        Plan::Http {
+            url,
+            addresses,
+            allowed_hosts,
+            ..
+        } => http_get(url, addresses, &allowed_hosts).await,
         Plan::Write {
             path,
             before,
@@ -585,50 +601,178 @@ fn commit_write(
     result
 }
 
-fn loopback_url(raw: &str) -> Result<reqwest::Url> {
+fn basic_http_url(raw: &str) -> Result<reqwest::Url> {
     if raw.len() > 8192 {
         bail!("URL 过长");
     }
     let mut url = reqwest::Url::parse(raw)?;
     if !matches!(url.scheme(), "http" | "https")
+        || url.host_str().is_none()
         || !url.username().is_empty()
         || url.password().is_some()
     {
         bail!("只允许无用户凭据的 HTTP(S) URL");
     }
-    let host = url.host_str().unwrap_or("").trim_matches(['[', ']']);
-    let allowed = if host == "localhost" {
+    if url.host_str() == Some("localhost") {
         url.set_host(Some("127.0.0.1"))?;
-        true
-    } else {
-        host.parse::<std::net::IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback())
-    };
-    if !allowed {
-        bail!("http_get 仅允许 localhost、127.0.0.0/8 或 ::1；禁止任意域名和非回环地址");
     }
     url.set_fragment(None);
     Ok(url)
 }
+fn validate_host_pattern(pattern: &str) -> Result<()> {
+    if pattern.parse::<std::net::IpAddr>().is_ok() {
+        return Ok(());
+    }
+    let domain = pattern.strip_prefix("*.").unwrap_or(pattern);
+    if domain.is_empty()
+        || domain.contains(['/', ':', '@', '?', '#', '*'])
+        || domain.starts_with('.')
+        || domain.ends_with('.')
+        || !domain
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
+    {
+        bail!("HTTP 白名单必须为准确域名/IP或 *.域名：{pattern}");
+    }
+    Ok(())
+}
+fn allowed_http_url(raw: &str, hosts: &[String]) -> Result<reqwest::Url> {
+    let url = basic_http_url(raw)?;
+    let host = url.host_str().unwrap().trim_matches(['[', ']']);
+    let loopback = host
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| ip.is_loopback());
+    let allowed = loopback
+        || hosts.iter().any(|pattern| {
+            let pattern = pattern.to_ascii_lowercase();
+            if let Some(suffix) = pattern.strip_prefix("*.") {
+                host.ends_with(&format!(".{suffix}")) && host.len() > suffix.len() + 1
+            } else {
+                host == pattern
+                    || host
+                        .parse::<std::net::IpAddr>()
+                        .ok()
+                        .zip(pattern.parse::<std::net::IpAddr>().ok())
+                        .is_some_and(|(a, b)| a == b)
+            }
+        });
+    if !allowed {
+        bail!("HTTP 目标 {host} 不在白名单。允许回环地址与配置的域名；其他目标请用 --http-allow-host 明确配置。不能根据域名推断它是公网或内网");
+    }
+    Ok(url)
+}
+#[cfg(test)]
+fn loopback_url(raw: &str) -> Result<reqwest::Url> {
+    allowed_http_url(raw, &[])
+}
+fn safe_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(ip) => {
+            !ip.is_unspecified() && !ip.is_multicast() && !ip.is_broadcast() && !ip.is_link_local()
+        }
+        std::net::IpAddr::V6(ip) => {
+            if let Some(v4) = ip.to_ipv4_mapped() {
+                safe_ip(v4.into())
+            } else {
+                !ip.is_unspecified() && !ip.is_multicast() && ip.segments()[0] & 0xffc0 != 0xfe80
+            }
+        }
+    }
+}
 
-async fn http_get(url: reqwest::Url) -> Result<Value> {
+/// DNS is bounded and completed before approval. Execution pins these exact addresses.
+pub async fn preflight(mut plan: Plan, trace: Option<crate::trace::Trace>) -> Result<Plan> {
+    if let Plan::Http {
+        url,
+        addresses,
+        preview,
+        ..
+    } = &mut plan
+    {
+        let host = url
+            .host_str()
+            .context("HTTP 缺少主机名")?
+            .trim_matches(['[', ']']);
+        let port = url.port_or_known_default().context("HTTP 缺少端口")?;
+        let started = std::time::Instant::now();
+        let resolved = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            tokio::net::lookup_host((host, port)),
+        )
+        .await
+        .context("DNS 解析超过 3 秒")?
+        .with_context(|| format!("DNS 解析 {host} 失败"))?;
+        for address in resolved.take(16) {
+            if !safe_ip(address.ip()) {
+                bail!(
+                    "DNS 目标 {} 是未指定、组播或链路本地地址，拒绝访问",
+                    address.ip()
+                );
+            }
+            if !addresses.contains(&address) {
+                addresses.push(address);
+            }
+        }
+        if addresses.is_empty() {
+            bail!("DNS 未返回可用地址");
+        }
+        let ips = addresses
+            .iter()
+            .map(|a| a.ip().to_string())
+            .collect::<Vec<_>>();
+        *preview=format!("HTTP GET 待审批\nGET {url}\n主机：{host}    端口：{port}    协议：{}\nDNS/IP：{}\n网络：r-agent 宿主；执行时锁定上述地址。\n不自动升级 HTTPS，不跟随重定向，不使用代理，不附带 API 密钥或 Cookie。\n超时 10 秒，正文上限 32 KiB。Shell 沙箱网络保持隔离。",url.scheme(),ips.join(", "));
+        if let Some(trace) = trace {
+            trace.log("http_dns",json!({"host":host,"port":port,"addresses":ips,"elapsed_ms":started.elapsed().as_millis()}));
+        }
+    }
+    Ok(plan)
+}
+
+async fn http_get(
+    url: reqwest::Url,
+    addresses: Vec<std::net::SocketAddr>,
+    allowed_hosts: &[String],
+) -> Result<Value> {
     use futures_util::StreamExt;
+    if addresses.is_empty() {
+        bail!("HTTP 操作未完成 DNS 预检，拒绝执行");
+    }
+    let host = url.host_str().context("HTTP 缺少主机名")?;
     let client = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
+        .resolve_to_addrs(host, &addresses)
         .connect_timeout(std::time::Duration::from_secs(3))
         .timeout(std::time::Duration::from_secs(10))
         .build()?;
-    let response = client.get(url.clone()).send().await.context(
-        "访问本机 URL 失败；请确认服务位于 r-agent 所在主机，而非另一台浏览器主机或容器",
-    )?;
+    let response = client.get(url.clone()).send().await.with_context(|| {
+        format!(
+            "GET {}://{}:{} 失败（宿主网络、无代理；未自动切换 HTTP/HTTPS）",
+            url.scheme(),
+            host,
+            url.port_or_known_default().unwrap_or(0)
+        )
+    })?;
     let status = response.status().as_u16();
+    let remote = response.remote_addr();
+    if remote.is_some_and(|address| !addresses.contains(&address)) {
+        bail!("HTTP 实际连接地址与审批时的 DNS/IP 不一致，拒绝处理响应");
+    }
     let content_type = response
         .headers()
         .get("content-type")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_owned();
+    let location = response
+        .headers()
+        .get("location")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+    let redirect = location.as_ref().and_then(|value| url.join(value).ok());
+    let redirect_allowed = redirect
+        .as_ref()
+        .is_some_and(|u| allowed_http_url(u.as_str(), allowed_hosts).is_ok());
     let mut stream = response.bytes_stream();
     let mut bytes = Vec::new();
     let mut truncated = false;
@@ -641,8 +785,20 @@ async fn http_get(url: reqwest::Url) -> Result<Value> {
             break;
         }
     }
+    let body = String::from_utf8_lossy(&bytes).into_owned();
+    let mut scripts = Vec::new();
+    if content_type.contains("html") {
+        static SCRIPT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+            regex::Regex::new(r#"(?i)<script\b[^>]*\bsrc\s*=\s*["']([^"']+)["']"#).unwrap()
+        });
+        for captures in SCRIPT.captures_iter(&body).take(16) {
+            if let Ok(script) = url.join(&captures[1]) {
+                scripts.push(json!({"url":script.as_str(),"allowed":allowed_http_url(script.as_str(),allowed_hosts).is_ok()}));
+            }
+        }
+    }
     Ok(
-        json!({"url":url.as_str(),"status":status,"content_type":content_type,"body":String::from_utf8_lossy(&bytes),"truncated":truncated}),
+        json!({"url":url.as_str(),"status":status,"content_type":content_type,"body":body,"truncated":truncated,"remote_addr":remote.map(|a|a.to_string()),"resolved_addresses":addresses.iter().map(|a|a.to_string()).collect::<Vec<_>>(),"location":location,"redirect_url":redirect.map(|u|u.to_string()),"redirect_allowed":redirect_allowed,"redirect_followed":false,"script_urls":scripts}),
     )
 }
 
@@ -751,6 +907,56 @@ mod tests {
             arguments,
         }
     }
+    #[test]
+    fn company_domains_are_explicitly_allowed_without_guessing_public_or_private() {
+        let hosts = vec!["*.zhejianglab.org".into()];
+        assert!(allowed_http_url("http://nhwoodpecker.zhejianglab.org/", &hosts).is_ok());
+        for url in [
+            "http://zhejianglab.org.evil.test/",
+            "http://evilzhejianglab.org/",
+            "http://10.15.19.135/",
+        ] {
+            assert!(allowed_http_url(url, &hosts).is_err(), "{url}");
+        }
+        assert!(allowed_http_url("http://10.15.19.135/", &["10.15.19.135".into()]).is_ok());
+        assert!(safe_ip("10.15.19.135".parse().unwrap()));
+        assert!(!safe_ip("169.254.169.254".parse().unwrap()));
+        assert!(!safe_ip("0.0.0.0".parse().unwrap()));
+        assert!(!safe_ip("::".parse().unwrap()));
+    }
+
+    #[tokio::test]
+    async fn http_execution_pins_dns_but_preserves_host_header_and_reports_scripts() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = vec![0; 4096];
+            let count = stream.read(&mut request).await.unwrap();
+            let text = String::from_utf8_lossy(&request[..count]);
+            assert!(text
+                .to_ascii_lowercase()
+                .contains("host: internal-test.invalid:"));
+            let body = "<html><script src=\"/app.js\"></script></html>";
+            let response=format!("HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len());
+            stream.write_all(response.as_bytes()).await.unwrap();
+        });
+        let url = reqwest::Url::parse(&format!("http://internal-test.invalid:{}/", address.port()))
+            .unwrap();
+        let result = http_get(url, vec![address], &["internal-test.invalid".into()])
+            .await
+            .unwrap();
+        assert_eq!(result["status"], 200);
+        assert_eq!(result["remote_addr"], address.to_string());
+        assert_eq!(result["script_urls"][0]["allowed"], true);
+        assert!(result["script_urls"][0]["url"]
+            .as_str()
+            .unwrap()
+            .ends_with("/app.js"));
+        server.await.unwrap();
+    }
+
     #[test]
     fn host_http_is_pinned_to_loopback_and_rejects_credentials() {
         assert_eq!(

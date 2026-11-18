@@ -51,7 +51,7 @@ const PROMPT: &str = r#"你是 r-agent，一个在本地工作区使用工具的
 2. 需要操作环境时，只输出一个 JSON 对象：{"type":"tool_call","name":"工具名","arguments":{参数}}。
 每次最多 1 个调用；严禁数组、多个对象、批量、嵌套调用、并发调用。arguments 的普通数据对象不是嵌套调用。不要在调用前后写解释，不要编造工具返回或假装执行。
 工具（优先使用 JSON 协议，不要把 DSML 控制标签当作最终回答）：
-http_get: {"url":"http://localhost:端口/路径"}，经人工确认后从客户端宿主网络 GET 本机回环地址，不跟随重定向。检查用户提供的 localhost 页面优先使用此工具；Shell 沙箱的 localhost 是隔离的，禁止用 Shell 绕过网络限制。
+http_get: {"url":"http://域名或IP:端口/路径"}，经人工确认后从客户端宿主网络 GET 白名单目标，支持允许的公司内网域名。保持用户提供的 HTTP/HTTPS，不自动升级；DNS/IP 由工具核实，禁止仅凭域名声称它是公网。重定向和 script_urls 只是提示，不会自动抓取；确需跟进时单独调用并再次审批。Shell 沙箱网络保持隔离，禁止用 Shell 绕过网络限制。
 read_file: {"path":"文件路径","start_line":1,"end_line":200}，行号从1开始，最多1000行；end_line可省略。根据 next_line 按需继续读取。
 list_dir: {"path":"."}，列出目录。
 grep_search: {"pattern":"Rust正则表达式","path":"."}，在文件或目录搜索；结果受限，缩小范围后可重试。
@@ -62,7 +62,7 @@ execute_shell: {"command":"Shell命令"}，需人工审批，在无网络沙箱�
 用户在执行期间补充的消息是steer，请调整当前任务，废弃不再相关的操作。任务完成时直接给出最终回答，不需要为回答强行调用工具。"#;
 
 fn system(config: &Config, sandbox: &Sandbox) -> Value {
-    json!({"role":"system", "content":format!("{PROMPT}\n工作区：{}\n单轮最多 {} 次决策。",sandbox.root.display(),config.max_steps)})
+    json!({"role":"system", "content":format!("{PROMPT}\n工作区：{}\n单轮最多 {} 次决策。\nHTTP 允许回环地址和这些域名规则：{}；请求前需展示 URL、DNS/IP、端口并人工确认。",sandbox.root.display(),config.max_steps,sandbox.http_hosts.join(", "))})
 }
 
 /// Build provider-facing messages without modifying the authoritative tool history.
@@ -202,6 +202,26 @@ fn file_excerpt(text: &str) -> String {
         &joined
     };
     format!("[客户端请求节选：头部与声明；省略部分不能视作已完整展示]\n{excerpt}")
+}
+
+fn preview_boundary(response: &str) -> usize {
+    if response.trim_start().starts_with(['{', '[', '`', '<']) {
+        return 0;
+    }
+    const TAGS: [&str; 2] = ["<｜DSML｜", "<tool_call>"];
+    if let Some(index) = TAGS.iter().filter_map(|tag| response.find(tag)).min() {
+        return index;
+    }
+    let keep = (1..=response.len().min(32))
+        .rev()
+        .find(|count| {
+            response.is_char_boundary(response.len() - count)
+                && TAGS
+                    .iter()
+                    .any(|tag| tag.starts_with(&response[response.len() - count..]))
+        })
+        .unwrap_or(0);
+    response.len() - keep
 }
 
 fn tool_label(call: &crate::parser::ToolCall) -> String {
@@ -424,6 +444,7 @@ async fn inner(
 ) -> Result<()> {
     let mut repairs = 0;
     let mut inference_retries = 0usize;
+    let mut must_retry_tool = false;
     let mut repeated = String::new();
     let mut repetitions = 0;
     'decision: for step in 1..=config.max_steps {
@@ -441,6 +462,7 @@ async fn inner(
                     steer(text, sandbox, history, emit).await?;
                     repairs = 0;
                     inference_retries = 0;
+                    must_retry_tool = false;
                     repeated.clear();
                     repetitions = 0;
                 }
@@ -464,6 +486,7 @@ async fn inner(
             .max(config.max_tokens);
         let mut response = String::new();
         let mut visible = false;
+        let mut preview_sent = 0;
         let result = {
             let request = api::stream(&request_config, &messages, |delta| {
                 match delta {
@@ -473,11 +496,11 @@ async fn inner(
                         if response.len() > 1024 * 1024 {
                             bail!("单次模型输出超过 1 MiB");
                         }
-                        if !response.trim_start().starts_with(['{', '[', '`', '<'])
-                            && !response.contains("<｜DSML｜")
-                        {
+                        let boundary = preview_boundary(&response);
+                        if boundary > preview_sent {
                             visible = true;
-                            emit(Event::Content(text));
+                            emit(Event::Content(response[preview_sent..boundary].to_owned()));
+                            preview_sent = boundary;
                         }
                     }
                 }
@@ -501,6 +524,7 @@ async fn inner(
                 steer(text, sandbox, history, emit).await?;
                 repairs = 0;
                 inference_retries = 0;
+                must_retry_tool = false;
                 repeated.clear();
                 repetitions = 0;
                 continue;
@@ -517,6 +541,7 @@ async fn inner(
                     steer(text, sandbox, history, emit).await?;
                     repairs = 0;
                     inference_retries = 0;
+                    must_retry_tool = false;
                     repeated.clear();
                     repetitions = 0;
                     continue 'decision;
@@ -528,7 +553,11 @@ async fn inner(
                 _ => {}
             }
         }
-        if response.trim().is_empty() || report.truncated() {
+        if response.trim().is_empty()
+            && report.tool_call.is_none()
+            && report.protocol_error.is_none()
+            || report.truncated()
+        {
             emit(Event::Reset);
             let category = if report.truncated() {
                 "生成被 token 预算截断"
@@ -548,7 +577,20 @@ async fn inner(
             continue;
         }
         inference_retries = 0;
-        let action = parser::parse(&response).and_then(|action| {
+        if let Some(call) = &report.tool_call {
+            response = serde_json::to_string(call)?;
+            visible = false;
+            emit(Event::Reset);
+        }
+        let decoded = if let Some(error) = &report.protocol_error {
+            Err(anyhow::anyhow!("模型协议适配失败：{error}"))
+        } else {
+            parser::parse(&response)
+        };
+        let action = decoded.and_then(|action| {
+            if must_retry_tool && matches!(action, Action::Final(_)) {
+                return Err(parser::PendingToolRepair.into());
+            }
             if let Action::Tool(call) = &action {
                 tools::validate(call)?;
             }
@@ -575,16 +617,22 @@ async fn inner(
         }
         let action = match action {
             Ok(action) => {
+                must_retry_tool = false;
                 repairs = 0;
                 action
             }
             Err(error) => {
+                if error.downcast_ref::<parser::PendingToolRepair>().is_some() {
+                    must_retry_tool = true;
+                }
                 emit(Event::Reset);
                 if repairs >= 2 {
                     bail!("工具协议连续修正 2 次仍失败：{error:#}");
                 }
                 repairs += 1;
-                history.push(json!({"role":"assistant","content":response}));
+                if !response.trim().is_empty() {
+                    history.push(json!({"role":"assistant","content":response}));
+                }
                 history.push(json!({"role":"system","content":format!("格式或参数错误：{error:#}。这是第 {repairs}/2 次自我修正。仅返回一个合法工具调用对象，或最终回答；不要输出多个调用。") }));
                 emit(Event::Status(format!(
                     "工具格式错误，正在自我修正 {repairs}/2"
@@ -598,12 +646,17 @@ async fn inner(
                 if !visible || answer != response {
                     emit(Event::Reset);
                     emit(Event::Content(answer.clone()));
+                } else if preview_sent < answer.len() {
+                    emit(Event::Content(answer[preview_sent..].to_owned()));
                 }
                 history.push(json!({"role":"assistant","content":answer}));
                 checkpoint(history, emit);
                 return Ok(());
             }
             Action::Tool(call) => {
+                // Persist a single canonical action; raw vendor control tags stay
+                // in opt-in trace rather than being replayed as chat-template text.
+                let response = serde_json::to_string(&call)?;
                 emit(Event::Reset);
                 let signature =
                     serde_json::to_string(&json!({"name":call.name,"arguments":call.arguments}))?;
@@ -621,9 +674,15 @@ async fn inner(
                 let owned_sandbox = sandbox.clone();
                 let owned_call = call.clone();
                 let prepared = {
-                    let preparation = tokio::task::spawn_blocking(move || {
-                        tools::prepare(&owned_sandbox, &owned_call)
-                    });
+                    let trace = config.trace.clone();
+                    let preparation = async move {
+                        let plan = tokio::task::spawn_blocking(move || {
+                            tools::prepare(&owned_sandbox, &owned_call)
+                        })
+                        .await
+                        .context("工具准备任务失败")??;
+                        tools::preflight(plan, trace).await
+                    };
                     tokio::pin!(preparation);
                     loop {
                         tokio::select! {
@@ -637,10 +696,11 @@ async fn inner(
                     }
                 };
                 let plan = match prepared {
-                    Wait::Done(result) => result.context("工具准备任务失败")?,
+                    Wait::Done(result) => result,
                     Wait::Control(Some(Control::Steer(text))) => {
                         steer(text, sandbox, history, emit).await?;
                         repairs = 0;
+                        must_retry_tool = false;
                         repeated.clear();
                         repetitions = 0;
                         continue;
@@ -655,6 +715,7 @@ async fn inner(
                         Control::Steer(text) => {
                             steer(text, sandbox, history, emit).await?;
                             repairs = 0;
+                            must_retry_tool = false;
                             repeated.clear();
                             repetitions = 0;
                             continue 'decision;
@@ -694,6 +755,7 @@ async fn inner(
                                     Some(Control::Steer(text)) => {
                                         steer(text, sandbox, history, emit).await?;
                                         repairs = 0;
+                                        must_retry_tool = false;
                                         repeated.clear();
                                         repetitions = 0;
                                         continue 'decision;
@@ -755,6 +817,7 @@ async fn inner(
                                 if let Some(Control::Steer(text)) = control {
                                     steer(text, sandbox, history, emit).await?;
                                     repairs = 0;
+                                    must_retry_tool = false;
                                     repeated.clear();
                                     repetitions = 0;
                                     continue;
@@ -805,6 +868,23 @@ fn record_tool(
 mod tests {
     use super::*;
     use clap::Parser;
+
+    #[test]
+    fn partial_control_tags_are_held_until_tool_classification() {
+        let prefix = "先读文件。";
+        for tag in ["<tool_call>", "<｜DSML｜"] {
+            for (end, _) in tag.char_indices().skip(1) {
+                assert_eq!(
+                    preview_boundary(&format!("{prefix}{}", &tag[..end])),
+                    prefix.len()
+                );
+            }
+            assert_eq!(
+                preview_boundary(&format!("{prefix}{tag}参数")),
+                prefix.len()
+            );
+        }
+    }
 
     #[test]
     fn recovery_excerpts_only_request_copy_and_keeps_latest_observation() {

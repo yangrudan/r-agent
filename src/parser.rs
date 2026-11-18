@@ -1,9 +1,9 @@
 //! Tolerant framing, strict action validation. Nothing executes during parsing.
 use anyhow::{bail, Context, Result};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ToolCall {
     #[serde(rename = "type")]
@@ -18,19 +18,36 @@ pub enum Action {
     Final(String),
 }
 
+#[derive(Debug)]
+pub struct PendingToolRepair;
+impl std::fmt::Display for PendingToolRepair {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("待执行工具尚未得到真实结果。请仅重发一个工具调用；不要把调用与最终答案混在一起，也不要跳过读取直接给结论")
+    }
+}
+impl std::error::Error for PendingToolRepair {}
+
 pub fn parse(response: &str) -> Result<Action> {
     let trimmed = response.trim();
     if trimmed.is_empty() {
         bail!("回复为空，请返回最终回答或一个工具调用");
     }
-    if let Some(start) = trimmed.find("<｜DSML｜") {
-        let prefix = &trimmed[..start];
-        if prefix.chars().count() <= 160 && !explanatory(prefix) {
-            return parse_dsml(trimmed);
-        }
-    }
     let framed =
         trimmed.starts_with('{') || trimmed.starts_with('[') || trimmed.starts_with("```json");
+    if !framed {
+        if let Some(start) = trimmed.find("<｜DSML｜") {
+            let prefix = &trimmed[..start];
+            if prefix.chars().count() <= 160 && !explanatory(prefix) {
+                return parse_dsml(trimmed);
+            }
+        }
+        if let Some(start) = trimmed.find("<tool_call>") {
+            let prefix = &trimmed[..start];
+            if prefix.chars().count() <= 160 && !explanatory(prefix) {
+                return parse_legacy_call(&trimmed[start..]);
+            }
+        }
+    }
     // A field name mentioned in documentation is not an action. For prose-wrapped
     // calls require an actual object opening, not merely the word "tool_call".
     static ENVELOPE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
@@ -105,6 +122,11 @@ pub fn parse(response: &str) -> Result<Action> {
         bail!("JSON 不完整：括号或字符串未闭合");
     }
     if objects.len() != 1 {
+        if objects.iter().any(|object| {
+            serde_json::from_str::<Value>(object).is_ok_and(|v| v["type"] == "tool_call")
+        }) {
+            bail!(PendingToolRepair);
+        }
         bail!("需要且仅允许 1 个 JSON 对象，实际为 {}", objects.len());
     }
     if !framed {
@@ -134,8 +156,97 @@ pub fn parse(response: &str) -> Result<Action> {
                     .to_owned(),
             ))
         }
-        _ => bail!("type 必须是 tool_call 或 final；自然语言最终回答不需要 JSON"),
+        _ => normalize_legacy_object(value).map(Action::Tool),
     }
+}
+
+/// Observed 021 template: `<tool_call>read_file: { ... }` (closing tag may
+/// be consumed by the serving stop sequence). Full SSE completion is still required.
+fn parse_legacy_call(source: &str) -> Result<Action> {
+    if source.matches("<tool_call>").count() != 1 {
+        bail!("每次仅允许一个 tool_call，禁止批量或嵌套");
+    }
+    let body = source.strip_prefix("<tool_call>").unwrap().trim();
+    let body = if let Some((body, tail)) = body.split_once("</tool_call>") {
+        if !tail.trim().is_empty() {
+            bail!("tool_call 后存在额外输出");
+        }
+        body.trim()
+    } else {
+        body
+    };
+    if body.starts_with('{') {
+        let value: Value =
+            serde_json::from_str(body).context("tool_call JSON 无效或包含多个调用")?;
+        if value["type"] == "tool_call" {
+            return Ok(Action::Tool(serde_json::from_value(value)?));
+        }
+        return normalize_legacy_object(value).map(Action::Tool);
+    }
+    let delimiter = body
+        .find([':', '>'])
+        .context("tool_call 必须为 工具名: JSON参数 或 工具名>JSON参数")?;
+    let name = body[..delimiter].trim();
+    let arguments = &body[delimiter + 1..];
+    if name.is_empty()
+        || name.len() > 128
+        || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        bail!("tool_call 工具名无效");
+    }
+    let arguments: Value =
+        serde_json::from_str(arguments).context("tool_call 参数 JSON 不完整或包含额外内容")?;
+    if !arguments.is_object() {
+        bail!("tool_call 参数必须是对象");
+    }
+    Ok(Action::Tool(ToolCall {
+        kind: "tool_call".into(),
+        name: name.into(),
+        arguments,
+    }))
+}
+fn normalize_legacy_object(value: Value) -> Result<ToolCall> {
+    let object = value.as_object().context("工具调用必须为单个对象")?;
+    let function = if let Some(function) = object.get("function") {
+        if object
+            .keys()
+            .any(|k| !matches!(k.as_str(), "function" | "id" | "type"))
+            || object.get("type").is_some_and(|v| v != "function")
+        {
+            bail!("不支持的 function 包裹字段");
+        }
+        function
+    } else {
+        &value
+    };
+    let args = function.as_object().context("function 必须为对象")?;
+    if args.len() != 2
+        || !args.contains_key("name")
+        || !(args.contains_key("arguments") || args.contains_key("parameters"))
+    {
+        bail!("type 必须是 tool_call/final，或提供单个 name+arguments 调用");
+    }
+    let name = args["name"]
+        .as_str()
+        .context("工具名必须是字符串")?
+        .to_owned();
+    let arguments = args
+        .get("arguments")
+        .or_else(|| args.get("parameters"))
+        .unwrap();
+    let arguments = if let Some(text) = arguments.as_str() {
+        serde_json::from_str(text)?
+    } else {
+        arguments.clone()
+    };
+    if !arguments.is_object() {
+        bail!("工具参数必须是对象");
+    }
+    Ok(ToolCall {
+        kind: "tool_call".into(),
+        name,
+        arguments,
+    })
 }
 
 /// Normalize one DeepSeek DSML call into the same validated ToolCall used by JSON.
@@ -284,6 +395,35 @@ mod tests {
             .unwrap(),
             Action::Final(_)
         ));
+    }
+
+    #[test]
+    fn control_tags_inside_json_arguments_remain_literal_data() {
+        let value = serde_json::json!({"type":"tool_call","name":"write_file","arguments":{"path":"a.txt","content":"<｜DSML｜ calls><tool_call> literal"}});
+        let Action::Tool(call) = parse(&value.to_string()).unwrap() else {
+            panic!()
+        };
+        assert_eq!(
+            call.arguments["content"],
+            "<｜DSML｜ calls><tool_call> literal"
+        );
+    }
+
+    #[test]
+    fn observed_021_tool_tag_is_a_call_not_a_final_answer() {
+        for source in [
+            r#"我会先读取文件。<tool_call>read_file: {"path":"src/main.rs","start_line":1,"end_line":100}"#,
+            r#"<tool_call>{"function":{"name":"read_file","arguments":{"path":"a"}}}</tool_call>"#,
+            r#"{"name":"read_file","arguments":{"path":"a"}}"#,
+            r#"<tool_call>list_dir>{"path":"."}</tool_call>"#,
+        ] {
+            let Action::Tool(call) = parse(source).unwrap() else {
+                panic!()
+            };
+            crate::tools::validate(&call).unwrap();
+        }
+        assert!(parse(r#"<tool_call>read_file: {"path":"a"}<tool_call>write_file: {}"#).is_err());
+        assert!(parse(r#"<tool_call>read_file: {"path":"a"} trailing"#).is_err());
     }
 
     #[test]

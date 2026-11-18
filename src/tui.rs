@@ -560,9 +560,12 @@ impl App {
             return;
         };
         frame.render_widget(Clear, area);
+        let base = Style::new().fg(Color::White).bg(Color::Rgb(18, 18, 18));
         let block = Block::bordered()
+            .style(base)
+            .title_style(base)
             .border_type(ratatui::widgets::BorderType::Double)
-            .border_style(Style::new().fg(Color::Yellow))
+            .border_style(base)
             .title(format!(
                 " 需要你的确认 · {} · 尚未执行 [y/N] ",
                 approval.tool
@@ -571,11 +574,12 @@ impl App {
         frame.render_widget(block, area);
         let summary = Paragraph::new(vec![
             Line::from(format!("工具：{}", terminal_text(&approval.tool)))
-                .yellow()
+                .white()
                 .bold(),
-            Line::from("状态：尚未执行，等待你的选择").yellow(),
+            Line::from("状态：尚未执行，等待你的选择").white(),
             Line::from(format!("目标：{}", terminal_text(&approval.target))).white(),
         ])
+        .style(base)
         .wrap(Wrap { trim: false });
         let summary_height = summary.line_count(inner.width).min(5) as u16;
         let [header, details, actions] = Layout::vertical([
@@ -603,7 +607,7 @@ impl App {
                 Line::from(terminal_text(line)).style(Style::new().fg(color))
             })
             .collect();
-        let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
+        let paragraph = Paragraph::new(lines).style(base).wrap(Wrap { trim: false });
         let line_count = paragraph.line_count(details.width).min(u16::MAX as usize) as u16;
         approval.max_scroll = line_count.saturating_sub(details.height);
         approval.scroll = approval.scroll.min(approval.max_scroll);
@@ -611,15 +615,16 @@ impl App {
         frame.render_widget(
             Paragraph::new(vec![
                 Line::from("y + Enter：批准一次    Enter / n + Enter：拒绝（默认）")
-                    .yellow()
+                    .white()
                     .bold(),
                 Line::from(format!(
                     "详情 {}/{} · ↑↓ / PgUp/PgDn / 滚轮浏览 · 其他文字可 steer",
                     approval.scroll.saturating_add(1),
                     approval.max_scroll.saturating_add(1)
                 ))
-                .dark_gray(),
-            ]),
+                .white(),
+            ])
+            .style(base),
             actions,
         );
     }
