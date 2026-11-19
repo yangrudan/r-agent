@@ -8,7 +8,83 @@ use ratatui::{
     Frame,
 };
 
+const NAVY: Color = Color::Rgb(12, 22, 35);
+const PANEL: Color = Color::Rgb(19, 34, 49);
+const CYAN: Color = Color::Rgb(71, 218, 228);
+const DIM_CYAN: Color = Color::Rgb(53, 111, 129);
+const CREAM: Color = Color::Rgb(236, 232, 216);
+const ORANGE: Color = Color::Rgb(255, 178, 83);
+const GREEN: Color = Color::Rgb(126, 226, 167);
+const SPRITE: &[u8; 80 * 80 * 4] = include_bytes!("../../assets/corgi-terminal.rgba");
+
+fn sprite_pixel(x: usize, y: usize) -> Color {
+    let index = (y.min(79) * 80 + x.min(79)) * 4;
+    let alpha = SPRITE[index + 3] as u16;
+    let blend = |source: u8, background: u8| {
+        ((source as u16 * alpha + background as u16 * (255 - alpha)) / 255) as u8
+    };
+    Color::Rgb(
+        blend(SPRITE[index], 19),
+        blend(SPRITE[index + 1], 34),
+        blend(SPRITE[index + 2], 49),
+    )
+}
+
+fn draw_corgi_sprite(frame: &mut Frame, area: Rect) {
+    if area.width < 14 || area.height < 7 { return; }
+    let width = area.width.saturating_sub(2).min(area.height.saturating_mul(2)).min(42);
+    let height = width / 2;
+    let left = area.x + area.width.saturating_sub(width) / 2;
+    let top = area.y + area.height.saturating_sub(height) / 2;
+    for row in 0..height {
+        for column in 0..width {
+            let x = column as usize * 80 / width as usize;
+            let y1 = row as usize * 160 / width as usize;
+            let y2 = (row as usize * 2 + 1) * 80 / (height as usize * 2);
+            let a1 = SPRITE[(y1.min(79) * 80 + x) * 4 + 3];
+            let a2 = SPRITE[(y2.min(79) * 80 + x) * 4 + 3];
+            let cell = &mut frame.buffer_mut()[(left + column, top + row)];
+            match (a1 >= 16, a2 >= 16) {
+                (true, true) => { cell.set_symbol("▀").set_fg(sprite_pixel(x, y1)).set_bg(sprite_pixel(x, y2)); }
+                (true, false) => { cell.set_symbol("▀").set_fg(sprite_pixel(x, y1)).set_bg(PANEL); }
+                (false, true) => { cell.set_symbol("▄").set_fg(sprite_pixel(x, y2)).set_bg(PANEL); }
+                (false, false) => { cell.set_symbol(" ").set_bg(PANEL); }
+            }
+        }
+    }
+}
+
 impl App {
+    fn draw_showcase_sidebar(&self, frame: &mut Frame, area: Rect) {
+        let block = Block::bordered()
+            .title(" KORGI / SYSTEM ")
+            .title_style(Style::new().fg(CYAN).bold())
+            .border_style(Style::new().fg(DIM_CYAN))
+            .style(Style::new().fg(CREAM).bg(PANEL));
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        if inner.height == 0 { return; }
+        let info_height = inner.height.min(5);
+        let [info, mascot] = Layout::vertical([
+            Constraint::Length(info_height),
+            Constraint::Min(0),
+        ]).areas(inner);
+        let state = if self.stopping { "STOPPING" } else if self.approval.is_some() { "APPROVAL" }
+            else if self.generation.is_some() { "RUNNING" } else { "READY" };
+        let project = self.config.workspace.file_name().and_then(|name| name.to_str()).unwrap_or("workspace");
+        let model = self.config.model.chars().take(info.width.saturating_sub(11) as usize).collect::<String>();
+        let step = self.context.as_ref().map_or(0, |context| context.step);
+        let lines = vec![
+            Line::from(Span::styled(" ┌ PROJECT STATUS", Style::new().fg(CYAN).bold())),
+            Line::from(vec![Span::styled(" │ REPO   ", Style::new().fg(DIM_CYAN)), Span::styled(project, Style::new().fg(CREAM))]),
+            Line::from(vec![Span::styled(" │ MODEL  ", Style::new().fg(DIM_CYAN)), Span::styled(model, Style::new().fg(ORANGE))]),
+            Line::from(vec![Span::styled(" │ STATE  ", Style::new().fg(DIM_CYAN)), Span::styled(state, Style::new().fg(if self.generation.is_some() { GREEN } else { CYAN }).bold())]),
+            Line::from(vec![Span::styled(" └ STEPS  ", Style::new().fg(DIM_CYAN)), Span::styled(format!("{step}/{}", self.config.max_steps), Style::new().fg(CREAM))]),
+        ];
+        frame.render_widget(Paragraph::new(lines).style(Style::new().bg(PANEL)), info);
+        draw_corgi_sprite(frame, mascot);
+    }
+
     pub(super) fn draw_stats(&mut self, frame: &mut Frame, area: Rect) {
         frame.render_widget(Clear, area);
         let last = self
@@ -69,9 +145,11 @@ impl App {
             "≥ 表示已知下界；中断、缺失用量均不记作 0。".into(),
             "上下文JSON字节不是token数，也不是模型窗口上限。".into(),
         ]);
-        let base = Style::new().fg(Color::White).bg(Color::Rgb(18, 18, 18));
+        let base = Style::new().fg(CREAM).bg(PANEL);
         let block = Block::bordered()
             .style(base)
+            .border_style(Style::new().fg(CYAN))
+            .title_style(Style::new().fg(CYAN).bold())
             .title(" 模型健康 · 上下文与实际用量 · ↑↓/滚轮滚动 · Esc 返回 ");
         let inner = block.inner(area);
         let paragraph = Paragraph::new(lines.join("\n"))
@@ -89,12 +167,12 @@ impl App {
             return;
         };
         frame.render_widget(Clear, area);
-        let base = Style::new().fg(Color::White).bg(Color::Rgb(18, 18, 18));
+        let base = Style::new().fg(CREAM).bg(PANEL);
         let block = Block::bordered()
             .style(base)
-            .title_style(base)
+            .title_style(Style::new().fg(ORANGE).bg(PANEL).bold())
             .border_type(ratatui::widgets::BorderType::Double)
-            .border_style(base)
+            .border_style(Style::new().fg(ORANGE))
             .title(format!(
                 " 需要你的确认 · {} · 尚未执行 [y/N] ",
                 approval.tool
@@ -143,7 +221,7 @@ impl App {
         frame.render_widget(paragraph.scroll((approval.scroll, 0)), details);
         frame.render_widget(
             Paragraph::new(vec![
-                Line::from("y + Enter：批准一次    Enter / n + Enter：拒绝（默认）")
+                Line::from("y 批准一次 · Enter/n 拒绝（默认）")
                     .white()
                     .bold(),
                 Line::from(format!(
@@ -159,20 +237,23 @@ impl App {
     }
 
     pub(super) fn draw_brand(&self, frame: &mut Frame, area: Rect) {
-        let base = Style::new().fg(Color::White).bg(Color::Rgb(18, 18, 18));
-        let accent = Color::Rgb(239, 173, 95);
-        frame.render_widget(Block::new().style(base), area);
+        let base = Style::new().fg(CREAM).bg(NAVY);
+        let accent = ORANGE;
         if area.height < 3 {
+            let bar = Style::new().fg(NAVY).bg(CYAN);
+            frame.render_widget(Block::new().style(bar), area);
             frame.render_widget(
                 Paragraph::new(Line::from(vec![
-                    Span::styled(" /\\_/\\ ", base.fg(accent).bold()),
-                    Span::styled("r-agent", base.bold()),
-                    Span::styled(format!(" · {}", terminal_text(&self.config.model)), base),
-                ])),
+                    Span::styled(" ▣ KORGI / R-AGENT ", bar.bold()),
+                    Span::styled(" ◈ ", bar),
+                    Span::styled(terminal_text(&self.config.model), bar.bold()),
+                    Span::styled(if self.generation.is_some() { "  ● LIVE" } else { "  ● READY" }, bar.bold()),
+                ])).style(bar),
                 area,
             );
             return;
         }
+        frame.render_widget(Block::new().style(base), area);
         // Upright ears, cream muzzle, long body and short legs; ordinary terminal cells.
         let mark = [r" /\_/\_____", r"(o Y o)   \", r" /_|___|_\_/"];
         let state = if self.stopping {
@@ -184,11 +265,7 @@ impl App {
         } else {
             "就绪"
         };
-        let dot = if self.generation.is_some() {
-            Color::Yellow
-        } else {
-            accent
-        };
+        let dot = if self.generation.is_some() { GREEN } else { accent };
         let lines = vec![
             Line::from(vec![
                 Span::styled(format!(" {:<14}", mark[0]), base.fg(accent)),
@@ -241,39 +318,56 @@ impl App {
             self.selection = None;
             self.selection_buffer = None;
         }
-        let stats_height = if frame.area().height >= 22 {
+        let showcase = frame.area().width >= 78 && frame.area().height >= 23;
+        let stats_height = if showcase {
+            1
+        } else if frame.area().height >= 22 {
             3
         } else if frame.area().height >= 14 {
             1
         } else {
             0
         };
-        let header_height = if frame.area().height >= 16 && frame.area().width >= 48 {
+        let header_height = if showcase {
+            1
+        } else if frame.area().height >= 16 && frame.area().width >= 48 {
             3
         } else {
             1
         };
-        let [header, chat, stats, input, footer] = Layout::vertical([
+        let [header, body, stats, input, footer] = Layout::vertical([
             Constraint::Length(header_height),
             Constraint::Min(1),
             Constraint::Length(stats_height),
             Constraint::Length(3),
-            Constraint::Length(2),
+            Constraint::Length(if showcase { 1 } else { 2 }),
         ])
         .areas(frame.area());
         self.draw_brand(frame, header);
+        let chat = if showcase {
+            let sidebar_width = (body.width * 39 / 100).clamp(30, 48);
+            let [sidebar, output] = Layout::horizontal([
+                Constraint::Length(sidebar_width),
+                Constraint::Min(1),
+            ]).areas(body);
+            self.draw_showcase_sidebar(frame, sidebar);
+            output
+        } else {
+            body
+        };
         let mut lines = vec![];
         if self.turns.is_empty() {
-            lines.push(Line::from(format!(
-                "欢迎使用 {}。输入消息后按 Enter 发送；执行中继续输入可 steer。",
-                self.config.provider.label()
-            )));
-            lines.push(Line::from("Ctrl+C 连按两次退出。"));
+            lines.push(Line::from("➜  KORGI DEV TERMINAL").style(Style::new().fg(CYAN).bold()));
+            lines.push(Line::from(format!("➜  workspace · {}", self.config.workspace.display())).style(Style::new().fg(CREAM)));
+            lines.push(Line::from(format!("➜  model     · {} / {}", self.config.provider.label(), self.config.model)).style(Style::new().fg(CREAM)));
+            lines.push(Line::from("➜  tools     · read / write / shell").style(Style::new().fg(GREEN)));
+            lines.push(Line::from("➜  输入任务并按 Enter；/plan 创建执行图。").style(Style::new().fg(CYAN)));
+            lines.push(Line::from("➜  输入 / 查看命令；执行中继续输入可调整任务。").style(Style::new().fg(DIM_CYAN)));
         }
         for turn in &self.turns {
-            lines.push(Line::from("你".green().bold()));
-            lines.extend(turn.prompt.lines().map(|s| Line::from(terminal_text(s))));
-            lines.push(Line::from(format!("助手 · {}", turn.model)).cyan().bold());
+            lines.push(Line::from("➜ YOU".to_owned()).style(Style::new().fg(GREEN).bold()));
+            lines.extend(turn.prompt.lines().map(|s| Line::from(terminal_text(s)).style(Style::new().fg(CREAM))));
+            lines.push(Line::from(format!("◆ AGENT · {}", turn.model)).style(Style::new().fg(CYAN).bold()));
             if self.config.show_reasoning && !turn.reasoning.is_empty() {
                 lines.push(Line::from("思考".yellow()));
                 lines.extend(
@@ -282,7 +376,13 @@ impl App {
                         .map(|s| Line::from(terminal_text(s)).dark_gray()),
                 );
             }
-            lines.extend(turn.content.lines().map(|s| Line::from(terminal_text(s))));
+            lines.extend(turn.content.lines().map(|s| {
+                let color = if s.contains("失败") || s.contains("ERROR") { Color::Rgb(255, 124, 119) }
+                    else if s.contains("成功") || s.contains("PASS") || s.contains("SUCCESS") { GREEN }
+                    else if s.trim_start().starts_with(['$', '➜']) { CYAN }
+                    else { CREAM };
+                Line::from(terminal_text(s)).style(Style::new().fg(color))
+            }));
             if !turn.note.is_empty() {
                 lines.extend(
                     turn.note
@@ -296,10 +396,12 @@ impl App {
             Paragraph::new(lines)
                 .wrap(Wrap { trim: false })
                 .block(Block::bordered().title(if self.scroll_back > 0 {
-                    " 对话 · 已暂停跟随 · End 回到底部 "
+                    " TERMINAL OUTPUT · 已暂停跟随 · End 回到底部 "
                 } else {
-                    " 对话 · 滚轮 / Shift+↑↓ 滚动 "
-                }));
+                    " TERMINAL OUTPUT · LIVE "
+                }).title_style(Style::new().fg(CYAN).bold())
+                .border_style(Style::new().fg(DIM_CYAN))
+                .style(Style::new().bg(NAVY).fg(CREAM)));
         let height = paragraph
             .line_count(chat.width.saturating_sub(2))
             .min(u16::MAX as usize) as u16;
@@ -331,31 +433,33 @@ impl App {
                 .unwrap_or_default();
             let run = self.usage.summary(Some(self.request_id));
             let session = self.usage.summary(None);
-            frame.render_widget(
-                Paragraph::new(vec![
+            let status_lines = if showcase {
+                vec![Line::from(vec![
+                    Span::styled(" ◈ SYSTEM ", Style::new().fg(CYAN).bold()),
+                    Span::styled(format!("{context}  ·  本次实际usage：{}  ·  /usage", last.line()), Style::new().fg(CREAM)),
+                ])]
+            } else {
+                vec![
                     Line::from(context),
                     Line::from(format!("本次实际usage：{}", last.line())),
-                    Line::from(format!(
-                        "本轮 {} | 会话 {} · /usage 详情",
-                        run.brief(),
-                        session.brief()
-                    )),
-                ])
-                .style(Style::new().fg(Color::White).bg(Color::Rgb(18, 18, 18))),
-                stats,
-            );
+                    Line::from(format!("本轮 {} | 会话 {} · /usage 详情", run.brief(), session.brief())),
+                ]
+            };
+            frame.render_widget(Paragraph::new(status_lines).style(Style::new().fg(CREAM).bg(PANEL)), stats);
         }
         let width = input.width.saturating_sub(2) as usize;
         let (visible, cursor_column) = self.input_view(width);
         frame.render_widget(
-            Paragraph::new(visible.as_str()).block(
+            Paragraph::new(visible.as_str()).style(Style::new().fg(CREAM).bg(NAVY)).block(
                 Block::bordered()
                     .title(self.input_title(self.started_at.elapsed()))
+                    .title_style(Style::new().fg(CYAN).bold())
                     .border_style(Style::new().fg(if self.generation.is_some() {
-                        Color::Yellow
+                        ORANGE
                     } else {
-                        Color::Cyan
-                    })),
+                        DIM_CYAN
+                    }))
+                    .style(Style::new().bg(NAVY)),
             ),
             input,
         );
@@ -376,7 +480,7 @@ impl App {
                     "F2 原生拖选/右键复制 · Ctrl+R 思考 · 滚轮/Shift+↑↓ 滚动 · Ctrl+C 连按两次退出",
                 )
                 .dark_gray(),
-            ]),
+            ]).style(Style::new().fg(CYAN).bg(NAVY)),
             footer,
         );
         if let Some(state) = &mut self.picker {
@@ -427,8 +531,8 @@ impl App {
             );
             frame.render_widget(Clear, popup);
             let list = List::new(items)
-                .block(Block::bordered().title(title))
-                .highlight_style(Style::new().bg(Color::DarkGray).fg(Color::Cyan))
+                .block(Block::bordered().title(title).border_style(Style::new().fg(CYAN)).style(Style::new().bg(PANEL).fg(CREAM)))
+                .highlight_style(Style::new().bg(DIM_CYAN).fg(CREAM).bold())
                 .highlight_symbol("❯ ");
             frame.render_stateful_widget(list, popup, state);
         }

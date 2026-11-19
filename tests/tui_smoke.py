@@ -79,11 +79,17 @@ def send(text):
     pump()
 
 
+def wait_for(predicate, timeout=3):
+    deadline = time.monotonic() + timeout
+    while not predicate() and time.monotonic() < deadline:
+        pump(0.1)
+    return predicate()
+
+
 try:
     pump(0.5)
     send('/')
-    pump(0.3)
-    assert b'/steer' in output and b'/usage' in output, 'slash command popup was not displayed'
+    assert wait_for(lambda: b'/steer' in output and b'/usage' in output), 'slash command popup was not displayed'
     send('\x15')  # Ctrl+U resets input and closes the popup
     send('/model\r')
     assert b'Second' in output, 'live /models results were not displayed'
@@ -146,15 +152,15 @@ try:
     output.clear()
     send('\x1b[<64;5;5M' * 40)  # SGR wheel up over chat.
     if screen is not None:
-        assert any('LINE-000' in row for row in screen.display), screen.display
+        assert wait_for(lambda: any('LINE-000' in row for row in screen.display)), screen.display
     output.clear()
     send('\x1b[F')  # End restores follow-to-bottom.
     if screen is not None:
-        assert any('LINE-099' in row for row in screen.display), screen.display
+        assert wait_for(lambda: any('LINE-099' in row for row in screen.display)), screen.display
     output.clear()
     send('\x1b[1;2A' * 40)  # Shift+Up scrolls chat, not input history.
     if screen is not None:
-        assert any('LINE-000' in row for row in screen.display), screen.display
+        assert wait_for(lambda: any('LINE-000' in row for row in screen.display)), screen.display
     send('\x03')
     assert process.poll() is None, 'first Ctrl+C must not exit'
     send('x')  # Any other key cancels confirmation.

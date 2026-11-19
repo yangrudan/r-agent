@@ -24,10 +24,8 @@ r-agent --workspace /path/to/project --read-root /path/to/reference
 r-agent --help
 ```
 
-TUI 顶部常驻暖橙色小柯基形象，旁边显示当前模型与状态；小窗口自动缩为竖耳标识，切换模型、查看用量或等待审批时仍保持可见。
+TUI 在宽终端采用青色标题栏、左侧像素柯基与运行状态、右侧终端输出的双栏布局；窄窗口自动收为单栏。像素柯基素材保存在 `assets/corgi-coder.png`，终端使用随项目内置的半格彩色版本。
 
-
-![TUI 截图](docs/tui.png)
 
 ## Plan 与 Autopilot
 

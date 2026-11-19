@@ -1352,9 +1352,10 @@ fn terminal_event(app: &mut App, event: Event) -> Result<bool> {
                 }
                 Event::Mouse(mouse)
                     if app.picker.is_none()
-                        && app
-                            .chat_area
-                            .contains(Position::new(mouse.column, mouse.row)) =>
+                        && (app.chat_area.contains(Position::new(mouse.column, mouse.row))
+                            || (matches!(mouse.kind, MouseEventKind::ScrollUp | MouseEventKind::ScrollDown)
+                                && mouse.row >= app.chat_area.y
+                                && mouse.row < app.chat_area.bottom())) =>
                 {
                     match mouse.kind {
                         MouseEventKind::Down(event::MouseButton::Left) => {
@@ -1544,6 +1545,37 @@ mod tests {
         assert!(app.workflow_active, "必须进入 DAG 调度，而不是普通聊天");
         assert!(app.turns.last().unwrap().prompt.starts_with("Autopilot："));
         app.generation.take().unwrap().abort();
+    }
+
+    #[test]
+    fn showcase_layout_renders_pixel_corgi_and_terminal() {
+        let mut app = app();
+        let mut terminal = Terminal::new(TestBackend::new(120, 35)).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let screen = screen_text(&terminal);
+        assert!(screen.contains("KORGI / R-AGENT"));
+        assert!(screen.contains("PROJECT STATUS"));
+        assert!(screen.contains("TERMINAL OUTPUT"));
+        let buffer = terminal.backend().buffer();
+        let mut sprite_cells = 0;
+        let mut rows = Vec::new();
+        for y in 0..buffer.area.height {
+            for x in 0..buffer.area.width {
+                let cell = &buffer[(x, y)];
+                if matches!(cell.symbol(), "▀" | "▄") { sprite_cells += 1; }
+                if std::env::var_os("R_AGENT_VISUAL_PREVIEW").is_some() {
+                    let rgb = |color: ratatui::style::Color| match color {
+                        ratatui::style::Color::Rgb(r, g, b) => [r, g, b],
+                        _ => [220, 220, 220],
+                    };
+                    rows.push(serde_json::json!([x, y, cell.symbol(), rgb(cell.fg), rgb(cell.bg)]));
+                }
+            }
+        }
+        assert!(sprite_cells > 100, "大屏模式应显示彩色像素柯基");
+        if std::env::var_os("R_AGENT_VISUAL_PREVIEW").is_some() {
+            std::fs::write("/tmp/r-agent-tui-preview.json", serde_json::to_vec(&rows).unwrap()).unwrap();
+        }
     }
 
     fn screen_text(terminal: &Terminal<TestBackend>) -> String {
