@@ -393,6 +393,10 @@ impl App {
                     COMMANDS.iter().map(|c| ListItem::new(*c)).collect(),
                     " 命令 · ↑↓ Enter · Esc 关闭 ",
                 ),
+                PickerKind::AutopilotModels => (
+                    self.models.iter().map(|m| ListItem::new(format!("{} {m}", if self.auto_model_selection.contains(m) { "[x]" } else { "[ ]" }))).collect(),
+                    " Autopilot 模型 · Space 勾选 · Enter 启动 · Esc 返回 ",
+                ),
                 PickerKind::Models => (
                     if self.models.is_empty() {
                         vec![ListItem::new(if self.loading_models {

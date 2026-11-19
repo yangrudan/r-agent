@@ -516,6 +516,8 @@ struct LoopState {
     must_retry_tool: bool,
     repeated: String,
     repetitions: u32,
+    writes: std::collections::HashMap<String, u8>,
+    shell_calls: u8,
 }
 impl LoopState {
     /// 生成阶段的 steer：新方向作废全部修正、恢复与重复计数。
@@ -529,6 +531,8 @@ impl LoopState {
         self.must_retry_tool = false;
         self.repeated.clear();
         self.repetitions = 0;
+        self.writes.clear();
+        self.shell_calls = 0;
     }
 }
 
@@ -737,17 +741,19 @@ async fn inner(
                     state.must_retry_tool = true;
                 }
                 emit(Event::Reset);
-                if state.repairs >= 2 {
-                    bail!("工具协议连续修正 2 次仍失败：{error:#}");
+                const MAX_REPAIRS: u32 = 3;
+                if state.repairs >= MAX_REPAIRS {
+                    bail!("工具协议连续修正 {MAX_REPAIRS} 次仍失败：{error:#}");
                 }
                 state.repairs += 1;
+                let malformed_dsml = format!("{error:#}").contains("DSML");
                 if !response.trim().is_empty() {
-                    history.push(Message::Assistant(response));
+                    history.push(Message::Assistant(if malformed_dsml { "[客户端丢弃了未闭合的 DSML 调用；不要续写它]".into() } else { response }));
                 }
-                history.push(Message::System(format!("格式或参数错误：{error:#}。这是第 {}/2 次自我修正。仅返回一个合法工具调用对象，或最终回答；不要输出多个调用。", state.repairs)));
+                history.push(Message::System(format!("格式或参数错误：{error:#}。这是第 {}/{} 次自我修正。请重新输出完整内容；调用工具时只返回一个完整 JSON 对象：{{\"type\":\"tool_call\",\"name\":\"工具名\",\"arguments\":{{}}}}。不要续写 DSML 标签，不要输出多个调用。", state.repairs, MAX_REPAIRS)));
                 emit(Event::Status(format!(
-                    "工具格式错误，正在自我修正 {}/2",
-                    state.repairs
+                    "工具格式错误，正在自我修正 {}/{}",
+                    state.repairs, MAX_REPAIRS
                 )));
                 checkpoint(history, emit);
                 continue;
@@ -780,6 +786,18 @@ async fn inner(
                 }
                 if state.repetitions > 3 {
                     bail!("同一工具和参数连续重复超过 3 次，停止循环");
+                }
+                if config.autopilot {
+                    if call.name == "write_file" {
+                        let path = call.arguments["path"].as_str().unwrap_or_default().to_owned();
+                        let count = state.writes.entry(path).or_default();
+                        *count = count.saturating_add(1);
+                        if *count > 3 { bail!("Autopilot 同一文件写入超过 3 次，停止节点并核实结果"); }
+                    }
+                    if call.name == "execute_shell" {
+                        state.shell_calls = state.shell_calls.saturating_add(1);
+                        if state.shell_calls > 8 { bail!("Autopilot Shell 调用超过 8 次，停止节点并核实结果"); }
+                    }
                 }
                 let label = tool_label(&call);
                 emit(Event::Phase("工具校验与准备"));

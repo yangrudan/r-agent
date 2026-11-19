@@ -78,7 +78,7 @@ mod tests {
         let plan = Plan { goal: "goal".into(), nodes: vec![Node { id: "one".into(), task: "task".into(), depends_on: vec![] }] };
         plan.save(root.path()).unwrap();
         assert_eq!(Plan::load(root.path()).unwrap().unwrap().nodes[0].id, "one");
-        let mut progress = Progress { plan: plan.clone(), nodes: HashMap::new() };
+        let mut progress = Progress { plan: plan.clone(), nodes: HashMap::new(), schema_version: 2 };
         progress.nodes.insert("one".into(), NodeProgress { state: "running".into(), result: None, model: Some("m".into()) });
         progress.save(root.path()).unwrap();
         assert_eq!(Progress::load(root.path()).unwrap().unwrap().nodes["one"].state, "running");
@@ -100,7 +100,7 @@ mod tests {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Progress { pub plan: Plan, pub nodes: HashMap<String, NodeProgress> }
+pub struct Progress { pub plan: Plan, pub nodes: HashMap<String, NodeProgress>, #[serde(default)] pub schema_version: u8 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct NodeProgress { pub state: String, pub result: Option<String>, pub model: Option<String> }
 impl Progress {
