@@ -3,6 +3,7 @@ mod api;
 mod cli;
 mod config;
 mod files;
+mod message;
 mod model;
 mod parser;
 mod pool;

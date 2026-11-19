@@ -1,15 +1,18 @@
+mod http;
+mod shell;
+
 use crate::{config::Config, parser::ToolCall};
 use anyhow::{bail, Context, Result};
+use http::{allowed_http_url, basic_http_url, http_get, safe_ip, validate_host_pattern};
 use regex::RegexBuilder;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use shell::shell;
 use std::{
     fs::{self, File, OpenOptions},
     io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
-    process::Stdio,
 };
-use tokio::{io::AsyncReadExt, process::Command};
 
 pub const OUTPUT_LIMIT: usize = 32 * 1024;
 const FILE_LIMIT: u64 = 256 * 1024;
@@ -601,84 +604,11 @@ fn commit_write(
     result
 }
 
-fn basic_http_url(raw: &str) -> Result<reqwest::Url> {
-    if raw.len() > 8192 {
-        bail!("URL 过长");
-    }
-    let mut url = reqwest::Url::parse(raw)?;
-    if !matches!(url.scheme(), "http" | "https")
-        || url.host_str().is_none()
-        || !url.username().is_empty()
-        || url.password().is_some()
-    {
-        bail!("只允许无用户凭据的 HTTP(S) URL");
-    }
-    if url.host_str() == Some("localhost") {
-        url.set_host(Some("127.0.0.1"))?;
-    }
-    url.set_fragment(None);
-    Ok(url)
-}
-fn validate_host_pattern(pattern: &str) -> Result<()> {
-    if pattern.parse::<std::net::IpAddr>().is_ok() {
-        return Ok(());
-    }
-    let domain = pattern.strip_prefix("*.").unwrap_or(pattern);
-    if domain.is_empty()
-        || domain.contains(['/', ':', '@', '?', '#', '*'])
-        || domain.starts_with('.')
-        || domain.ends_with('.')
-        || !domain
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
-    {
-        bail!("HTTP 白名单必须为准确域名/IP或 *.域名：{pattern}");
-    }
-    Ok(())
-}
-fn allowed_http_url(raw: &str, hosts: &[String]) -> Result<reqwest::Url> {
-    let url = basic_http_url(raw)?;
-    let host = url.host_str().unwrap().trim_matches(['[', ']']);
-    let loopback = host
-        .parse::<std::net::IpAddr>()
-        .is_ok_and(|ip| ip.is_loopback());
-    let allowed = loopback
-        || hosts.iter().any(|pattern| {
-            let pattern = pattern.to_ascii_lowercase();
-            if let Some(suffix) = pattern.strip_prefix("*.") {
-                host.ends_with(&format!(".{suffix}")) && host.len() > suffix.len() + 1
-            } else {
-                host == pattern
-                    || host
-                        .parse::<std::net::IpAddr>()
-                        .ok()
-                        .zip(pattern.parse::<std::net::IpAddr>().ok())
-                        .is_some_and(|(a, b)| a == b)
-            }
-        });
-    if !allowed {
-        bail!("HTTP 目标 {host} 不在白名单。允许回环地址与配置的域名；其他目标请用 --http-allow-host 明确配置。不能根据域名推断它是公网或内网");
-    }
-    Ok(url)
-}
 #[cfg(test)]
 fn loopback_url(raw: &str) -> Result<reqwest::Url> {
     allowed_http_url(raw, &[])
 }
-fn safe_ip(ip: std::net::IpAddr) -> bool {
-    match ip {
-        std::net::IpAddr::V4(ip) => {
-            !ip.is_unspecified() && !ip.is_multicast() && !ip.is_broadcast() && !ip.is_link_local()
-        }
-        std::net::IpAddr::V6(ip) => {
-            if let Some(v4) = ip.to_ipv4_mapped() {
-                safe_ip(v4.into())
-            } else {
-                !ip.is_unspecified() && !ip.is_multicast() && ip.segments()[0] & 0xffc0 != 0xfe80
-            }
-        }
-    }
-}
+
 
 /// DNS is bounded and completed before approval. Execution pins these exact addresses.
 pub async fn preflight(mut plan: Plan, trace: Option<crate::trace::Trace>) -> Result<Plan> {
@@ -728,167 +658,6 @@ pub async fn preflight(mut plan: Plan, trace: Option<crate::trace::Trace>) -> Re
     Ok(plan)
 }
 
-async fn http_get(
-    url: reqwest::Url,
-    addresses: Vec<std::net::SocketAddr>,
-    allowed_hosts: &[String],
-) -> Result<Value> {
-    use futures_util::StreamExt;
-    if addresses.is_empty() {
-        bail!("HTTP 操作未完成 DNS 预检，拒绝执行");
-    }
-    let host = url.host_str().context("HTTP 缺少主机名")?;
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .resolve_to_addrs(host, &addresses)
-        .connect_timeout(std::time::Duration::from_secs(3))
-        .timeout(std::time::Duration::from_secs(10))
-        .build()?;
-    let response = client.get(url.clone()).send().await.with_context(|| {
-        format!(
-            "GET {}://{}:{} 失败（宿主网络、无代理；未自动切换 HTTP/HTTPS）",
-            url.scheme(),
-            host,
-            url.port_or_known_default().unwrap_or(0)
-        )
-    })?;
-    let status = response.status().as_u16();
-    let remote = response.remote_addr();
-    if remote.is_some_and(|address| !addresses.contains(&address)) {
-        bail!("HTTP 实际连接地址与审批时的 DNS/IP 不一致，拒绝处理响应");
-    }
-    let content_type = response
-        .headers()
-        .get("content-type")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_owned();
-    let location = response
-        .headers()
-        .get("location")
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_owned);
-    let redirect = location.as_ref().and_then(|value| url.join(value).ok());
-    let redirect_allowed = redirect
-        .as_ref()
-        .is_some_and(|u| allowed_http_url(u.as_str(), allowed_hosts).is_ok());
-    let mut stream = response.bytes_stream();
-    let mut bytes = Vec::new();
-    let mut truncated = false;
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk?;
-        let remaining = OUTPUT_LIMIT.saturating_sub(bytes.len());
-        bytes.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
-        if chunk.len() >= remaining {
-            truncated = true;
-            break;
-        }
-    }
-    let body = String::from_utf8_lossy(&bytes).into_owned();
-    let mut scripts = Vec::new();
-    if content_type.contains("html") {
-        static SCRIPT: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-            regex::Regex::new(r#"(?i)<script\b[^>]*\bsrc\s*=\s*["']([^"']+)["']"#).unwrap()
-        });
-        for captures in SCRIPT.captures_iter(&body).take(16) {
-            if let Ok(script) = url.join(&captures[1]) {
-                scripts.push(json!({"url":script.as_str(),"allowed":allowed_http_url(script.as_str(),allowed_hosts).is_ok()}));
-            }
-        }
-    }
-    Ok(
-        json!({"url":url.as_str(),"status":status,"content_type":content_type,"body":body,"truncated":truncated,"remote_addr":remote.map(|a|a.to_string()),"resolved_addresses":addresses.iter().map(|a|a.to_string()).collect::<Vec<_>>(),"location":location,"redirect_url":redirect.map(|u|u.to_string()),"redirect_allowed":redirect_allowed,"redirect_followed":false,"script_urls":scripts}),
-    )
-}
-
-async fn shell(root: &Path, command: &str) -> Result<Value> {
-    let mut cmd = Command::new("/usr/bin/bwrap");
-    cmd.args([
-        "--unshare-all",
-        "--die-with-parent",
-        "--new-session",
-        "--clearenv",
-        "--setenv",
-        "PATH",
-        "/usr/bin:/bin",
-        "--setenv",
-        "HOME",
-        "/tmp",
-        "--ro-bind",
-        "/usr",
-        "/usr",
-        "--symlink",
-        "usr/bin",
-        "/bin",
-        "--ro-bind-try",
-        "/lib",
-        "/lib",
-        "--ro-bind-try",
-        "/lib64",
-        "/lib64",
-        "--proc",
-        "/proc",
-        "--dev",
-        "/dev",
-        "--tmpfs",
-        "/tmp",
-    ])
-    .arg("--bind")
-    .arg(root)
-    .arg(root)
-    .arg("--chdir")
-    .arg(root)
-    .args(["--", "/bin/sh", "-c"])
-    .arg(command)
-    .env_clear()
-    .stdin(Stdio::null())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped())
-    .kill_on_drop(true);
-    // bwrap is the containment boundary; no fallback to unsandboxed host shell.
-    unsafe {
-        cmd.pre_exec(|| {
-            for (resource, limit) in [
-                (libc::RLIMIT_CPU, 30),
-                (libc::RLIMIT_FSIZE, 16 * 1024 * 1024),
-                (libc::RLIMIT_AS, 1024 * 1024 * 1024),
-            ] {
-                let limits = libc::rlimit {
-                    rlim_cur: limit,
-                    rlim_max: limit,
-                };
-                if libc::setrlimit(resource, &limits) != 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-            }
-            Ok(())
-        });
-    }
-    let mut child = cmd
-        .spawn()
-        .context("沙箱启动失败，需要 Linux bubblewrap；禁止无沙箱回退")?;
-    let stdout = child.stdout.take().context("缺少 stdout")?;
-    let stderr = child.stderr.take().context("缺少 stderr")?;
-    let collect = async move {
-        let read = |stream: Box<dyn tokio::io::AsyncRead + Unpin + Send>| async move {
-            let mut bytes = Vec::new();
-            stream
-                .take(OUTPUT_LIMIT as u64 + 1)
-                .read_to_end(&mut bytes)
-                .await?;
-            Ok::<_, std::io::Error>(bytes)
-        };
-        let (stdout, stderr, status) =
-            tokio::try_join!(read(Box::new(stdout)), read(Box::new(stderr)), child.wait())?;
-        Ok::<_, anyhow::Error>(
-            json!({"exit_code":status.code(),"stdout":String::from_utf8_lossy(&stdout[..stdout.len().min(OUTPUT_LIMIT)]),"stderr":String::from_utf8_lossy(&stderr[..stderr.len().min(OUTPUT_LIMIT)]),"truncated":stdout.len()>OUTPUT_LIMIT || stderr.len()>OUTPUT_LIMIT}),
-        )
-    };
-    tokio::time::timeout(std::time::Duration::from_secs(30), collect)
-        .await
-        .context("Shell 执行超过 30 秒，进程已停止；可能已产生部分工作区变更")?
-}
 
 #[cfg(test)]
 mod tests {

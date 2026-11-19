@@ -2,12 +2,13 @@
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
 use std::{
-    fs::{File, OpenOptions},
+    fs::OpenOptions,
     io::Write,
     os::unix::fs::OpenOptionsExt,
     path::Path,
     sync::{
         atomic::{AtomicU64, Ordering},
+        mpsc::{channel, sync_channel, Sender, SyncSender},
         Arc, Mutex,
     },
     time::{SystemTime, UNIX_EPOCH},
@@ -21,9 +22,29 @@ struct Scope {
     tool_call_id: Option<String>,
 }
 
+enum Job {
+    Write(Vec<u8>),
+    Flush(SyncSender<()>),
+}
+
+/// 专用写线程：flock 与磁盘 I/O 不占用调用线程（含 tokio worker）。
+struct Sink {
+    tx: Mutex<Option<Sender<Job>>>,
+    thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+impl Drop for Sink {
+    fn drop(&mut self) {
+        // 取走 Sender 即关闭通道；写线程排空队列后退出，join 保证无丢失写入。
+        self.tx.lock().unwrap().take();
+        if let Some(handle) = self.thread.lock().unwrap().take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Trace {
-    writer: Arc<Mutex<File>>,
+    sink: Arc<Sink>,
     failure: Arc<Mutex<Option<String>>>,
     run_id: String,
     scope: Arc<Mutex<Scope>>,
@@ -31,6 +52,7 @@ pub struct Trace {
     started: std::time::Instant,
     include_content: bool,
     key: Option<String>,
+    key_pattern: Option<regex::bytes::Regex>,
 }
 impl Trace {
     pub fn open(path: &Path, include_content: bool, key: Option<String>) -> Result<Self> {
@@ -46,9 +68,44 @@ impl Trace {
         }
         use std::os::unix::fs::PermissionsExt;
         file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        let failure = Arc::new(Mutex::new(None));
+        let (tx, rx) = channel::<Job>();
+        let writer_failure = Arc::clone(&failure);
+        let thread = std::thread::Builder::new()
+            .name("trace-writer".into())
+            .spawn(move || {
+                use std::os::fd::AsRawFd;
+                let mut file = file;
+                let fd = file.as_raw_fd();
+                while let Ok(job) = rx.recv() {
+                    let result = match job {
+                        Job::Write(bytes) => (|| -> std::io::Result<()> {
+                            if unsafe { libc::flock(fd, libc::LOCK_EX) } != 0 {
+                                return Err(std::io::Error::last_os_error());
+                            }
+                            let result = file.write_all(&bytes).and_then(|_| file.flush());
+                            unsafe {
+                                libc::flock(fd, libc::LOCK_UN);
+                            }
+                            result
+                        })(),
+                        Job::Flush(ack) => {
+                            let _ = ack.send(());
+                            continue;
+                        }
+                    };
+                    if let Err(error) = result {
+                        *writer_failure.lock().unwrap() = Some(error.to_string());
+                    }
+                }
+            })
+            .context("启动 trace 写线程失败")?;
         Ok(Self {
-            writer: Arc::new(Mutex::new(file)),
-            failure: Arc::new(Mutex::new(None)),
+            sink: Arc::new(Sink {
+                tx: Mutex::new(Some(tx)),
+                thread: Mutex::new(Some(thread)),
+            }),
+            failure,
             run_id: format!(
                 "{}-{}-{}",
                 std::process::id(),
@@ -59,6 +116,10 @@ impl Trace {
             requests: Arc::new(AtomicU64::new(0)),
             started: std::time::Instant::now(),
             include_content,
+            key_pattern: key
+                .as_deref()
+                .filter(|k| !k.is_empty())
+                .map(|k| regex::bytes::Regex::new(&regex::escape(k)).expect("转义后的字面量必然合法")),
             key,
         })
     }
@@ -90,27 +151,41 @@ impl Trace {
     pub fn log(&self, event: &str, data: Value) {
         let scope = self.scope.lock().unwrap().clone();
         let row = json!({"v":2,"ts_ms":now(),"elapsed_ms":self.started.elapsed().as_millis(),"run_id":self.run_id,"step":scope.step,"step_id":format!("{}:s{}",self.run_id,scope.step),"request_id":scope.request_id,"tool_call_id":scope.tool_call_id,"event":event,"data":self.redact(data)});
-        let result = (|| -> std::io::Result<()> {
-            let mut writer = self.writer.lock().unwrap();
-            let mut bytes = serde_json::to_vec(&row)?;
-            bytes.push(b'\n');
-            use std::os::fd::AsRawFd;
-            let fd = writer.as_raw_fd();
-            if unsafe { libc::flock(fd, libc::LOCK_EX) } != 0 {
-                return Err(std::io::Error::last_os_error());
+        let mut bytes = match serde_json::to_vec(&row) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                *self.failure.lock().unwrap() = Some(error.to_string());
+                return;
             }
-            let result = writer.write_all(&bytes).and_then(|_| writer.flush());
-            unsafe {
-                libc::flock(fd, libc::LOCK_UN);
-            }
-            result?;
-            writer.flush()
-        })();
-        if let Err(error) = result {
-            *self.failure.lock().unwrap() = Some(error.to_string());
+        };
+        bytes.push(b'\n');
+        if self
+            .sink
+            .tx
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_none_or(|tx| tx.send(Job::Write(bytes)).is_err())
+        {
+            *self.failure.lock().unwrap() = Some("trace 写线程已退出".into());
+        }
+    }
+    /// 等待已提交的行全部落盘（写线程串行处理，收到 ack 即完成）。
+    pub fn flush(&self) {
+        let (ack, done) = sync_channel(1);
+        if self
+            .sink
+            .tx
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|tx| tx.send(Job::Flush(ack)).is_ok())
+        {
+            let _ = done.recv();
         }
     }
     pub fn check(&self) -> Result<()> {
+        self.flush();
         if let Some(error) = self.failure.lock().unwrap().as_ref() {
             anyhow::bail!("trace 写入失败：{error}");
         }
@@ -119,8 +194,7 @@ impl Trace {
     /// Redact over the entire wire, including credentials split across network chunks.
     pub fn wire_hex(&self, wire: &[u8]) -> String {
         let mut bytes = wire.to_vec();
-        if let Some(key) = self.key.as_ref().filter(|k| !k.is_empty()) {
-            let pattern = regex::bytes::Regex::new(&regex::escape(key)).unwrap();
+        if let Some(pattern) = &self.key_pattern {
             bytes = pattern.replace_all(&bytes, &b"[REDACTED]"[..]).into_owned();
         }
         static TOKENS: std::sync::LazyLock<regex::bytes::Regex> = std::sync::LazyLock::new(|| {

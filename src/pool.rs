@@ -155,18 +155,15 @@ impl ModelPool {
         let mut tried = 0;
         let mut last_error = String::new();
         for index in order {
-            let selected = {
+            let (model, epoch, recovered, cooling) = {
                 let mut nodes = self.nodes.lock().unwrap();
                 let node = &mut nodes[index];
                 let was_cooldown = matches!(node.health, Health::Cooldown(_));
                 if !node.available(Instant::now()) {
-                    Some((node.model.clone(), node.epoch, false, true))
+                    (node.model.clone(), node.epoch, false, true)
                 } else {
-                    Some((node.model.clone(), node.epoch, was_cooldown, false))
+                    (node.model.clone(), node.epoch, was_cooldown, false)
                 }
-            };
-            let Some((model, epoch, recovered, cooling)) = selected else {
-                unreachable!()
             };
             if cooling {
                 if let Some(trace) = &config.trace {
@@ -344,7 +341,7 @@ impl ModelPool {
         failure: bool,
         reason: &str,
     ) -> bool {
-        let (opened, failures, cooling, applied) = {
+        let (opened, failures, cooling, applied, model) = {
             let mut nodes = self.nodes.lock().unwrap();
             let node = &mut nodes[index];
             let applied = epoch == node.epoch;
@@ -354,11 +351,63 @@ impl ModelPool {
                 node.failures,
                 matches!(node.health, Health::Cooldown(_)),
                 applied,
+                node.model.clone(),
             )
         };
         if let Some(trace) = &config.trace {
-            trace.log("model_health",json!({"model":self.nodes.lock().unwrap()[index].model,"counted_failure":failure,"consecutive_failures":failures,"applied":applied,"state":if cooling {"Cooldown"}else{"Healthy"},"cooldown_seconds":if cooling{60}else{0},"reason":reason}));
+            trace.log("model_health",json!({"model":model,"counted_failure":failure,"consecutive_failures":failures,"applied":applied,"state":if cooling {"Cooldown"}else{"Healthy"},"cooldown_seconds":if cooling{60}else{0},"reason":reason}));
         }
         opened
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn node(epoch: u64) -> ModelState {
+        ModelState {
+            model: "DeepSeek-V4-Flash".into(),
+            health: Health::Healthy,
+            failures: 0,
+            epoch,
+        }
+    }
+
+    #[test]
+    fn breaker_opens_after_three_consecutive_failures_then_recovers_after_cooldown() {
+        let now = Instant::now();
+        let mut state = node(0);
+        assert!(state.available(now));
+        assert!(!state.record(0, true, now));
+        assert!(!state.record(0, true, now));
+        assert!(state.record(0, true, now), "第 3 次连续失败应开启熔断");
+        assert!(!state.available(now), "冷却期内不可用");
+        let later = now + COOLDOWN + Duration::from_secs(1);
+        assert!(state.available(later), "冷却结束自动恢复");
+        assert_eq!(state.epoch, 2);
+        // 恢复后成功清零，连续 3 次失败再次熔断。
+        assert!(!state.record(2, true, later));
+        assert!(!state.record(2, false, later));
+        assert!(!state.record(2, true, later));
+        assert!(!state.record(2, true, later));
+        assert!(state.record(2, true, later));
+    }
+
+    #[test]
+    fn stale_epoch_results_are_ignored() {
+        let now = Instant::now();
+        let mut state = node(5);
+        assert!(!state.record(5, true, now));
+        assert!(!state.record(5, true, now));
+        assert_eq!(state.failures, 2);
+        // 故障转移前起飞的旧请求：成功不重置计数，失败也不累计。
+        assert!(!state.record(4, false, now));
+        assert!(!state.record(4, true, now));
+        assert_eq!(state.failures, 2);
+        assert!(matches!(state.health, Health::Healthy));
+        // 当前 epoch 的成功才重置。
+        assert!(!state.record(5, false, now));
+        assert_eq!(state.failures, 0);
     }
 }
