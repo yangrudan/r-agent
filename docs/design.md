@@ -1,0 +1,282 @@
+## 模型连接池与熔断
+
+同一个 MaaS 地址下，主模型与备用模型按顺序选择：
+
+```sh
+r-agent --model DeepSeek-V4-Flash --fallback-model Kimi-K3 --fallback-model GLM-5.3
+export MASS_FALLBACK_MODELS="Kimi-K3,GLM-5.3"
+```
+
+每个模型独立累计连续连接/响应头超时或5xx；达到3次后冷却60秒。请求失败时尝试下一健康模型，冷却期间跳过，到期重新参与优先级选择。4xx不自动切换，取消不计失败，接受成功响应头后的断流不重发。所有模型冷却时立即报错。连接池和模型状态在会话内共享，重启清零。/model切换改变首选模型；/nodes或/usage查看模型状态。/models列表读取独立于熔断状态。旧的备用地址配置已移除。
+
+## Trace 与调试
+
+默认不写调试日志。按需启动：
+
+```sh
+# 元数据：run_id、决策 step、耗时、结束原因、用量、协议判断、审批和工具结果状态
+r-agent --trace-file /tmp/r-agent.trace.jsonl
+
+# 详细模式：额外记录请求对话、原始模型正文/思考、工具参数和结果
+r-agent --trace-file /tmp/r-agent-full.trace.jsonl --trace-content
+
+# 另一个终端实时观察，-F 会等待首个任务创建文件
+tail -F /tmp/r-agent.trace.jsonl | jq .
+```
+
+TUI 内 `/trace` 可随时开启/关闭记录：开启后写到当前目录 `r-agent-trace.jsonl`，从下一个任务起生效（正文仍需启动时加 `--trace-content`）。日志是追加写入的 JSONL，文件权限 0600；多个任务按 `run_id` 区分，同一任务按 `step` 对齐。每条记录带 `step_id`、`request_id`、`tool_call_id`（不适用时为 null），可将一次模型请求、解析、工具准备、审批和结果串联；兼容 usage 参数的 HTTP 重发用 `http_attempt.data.attempt` 区分。
+重要事件：`run_start` → `model_request` → `model_progress` → `model_response` → `parser_decision` / `parser_error` → `approval_requested` → `approval_decision` → `tool_result` → `run_end`；steer 应用后记录 `steer_applied`。模型请求在出错/取消时还记录 `model_interrupted`（连接阶段或流阶段、已接收事件/字节、耗时），HTTP 预检记录 `http_dns`。详细模式同时保留原始和归一化后的正文/思考，便于区分模板泄漏与模型答案。
+
+- 模型到底输出了什么：查看 `model_response.data.protocol_hint`，详细模式下再看 `content`。
+- 是否真的进入了工具循环：查看 `parser_decision.data.kind == "tool"` 和 `name`。
+- 是否被人工批准：查看 `approval_decision.data.allow`；未经批准不会执行待确认工具。
+- 是否执行成功：查看 `tool_result.data.ok`、`exit_code`、`http_status`，详细模式下查看返回正文或 stderr。
+- 空正文与断流：查看 `finish_reason`、字节数、token 用量及 `run_end.data.error`。
+
+TUI 状态栏实时显示当前决策、阶段耗时和本轮总耗时。阶段区分等待响应头、等待首个 SSE 事件、等待正文/思考、思考、正文、工具协议解析、工具准备、人工审批及工具执行。响应头时间包含 DNS/建连/服务端等待，不能据此断言哪一方慢。阶段耗时使用单调时钟，进入下一阶段时重新计时；工具阶段不会沿用上一条正文的“正在回复”状态。
+
+trace 中 `phase_start` / `phase_end` 记录阶段和 `duration_ms`，取消/失败也会关闭最后一个阶段；`response_headers` 记录响应头耗时，`model_response` 的 `first_event_ms`、`first_content_ms`、`first_reasoning_ms` 分别记录首次完整 SSE 事件、归一化正文和思考相对请求开始的时间，未知为 null。流事件可能先是角色或用量，因此首事件不等于首正文。
+
+### 离线回放失败响应
+
+先用详细模式记录，在任务结束或正常取消后执行：
+
+```sh
+# 默认回放日志中最后一次模型请求
+r-agent --replay /tmp/r-agent-full.trace.jsonl
+
+# 查找请求 ID，然后选定某个失败步骤
+jq -r 'select(.event == "model_request") | [.request_id, .step, .data.model] | @tsv' /tmp/r-agent-full.trace.jsonl
+r-agent --replay /tmp/r-agent-full.trace.jsonl --replay-request '日志里的request_id'
+```
+
+回放复用线上 SSE 解析、模型通道适配、工具协议解析和参数校验，输出 JSON 诊断，包括归一化正文、原有错误、断流/JSON/协议错误或工具调用预览。它不访问模型、不执行工具，也不重建工具执行后的完整 Agent 循环；依赖历史的修正状态及实际权限/审批仍需结合原 trace 判断。思考只显示字节数。
+
+原始 SSE 仅详细模式记录为 `sse_capture`，先对完整捕获流脱敏再做 hex 编码，避免凭据跨网络块漏掉；hex 不是加密。每次请求最多保存 8 MiB，超出会标记 `truncated`，回放不判为完整响应。捕获在请求结束、报错或正常取消时落盘；进程被强杀可能没有捕获，旧版/普通元数据日志不能回放原始流。回放默认选择最后请求，若末次重试已成功，可按 ID 选择之前的失败请求。回放读取单行上限 20 MiB、文件上限 256 MiB，较大日志请先按 ID 筛选。
+
+不记录 Authorization 请求头或环境变量。配置的 API key、常见 Bearer/sk 凭据会脱敏；详细模式仍可能包含其他文件和对话中的敏感内容，只在需要时开启，分享日志前检查。
+
+## 模型适配与网络访问
+
+`model.rs` 在输出到 TUI、CLI、历史和工具解析器之前统一处理模型通道：
+
+- Kimi K3 的 XTML `think`、`response`、`tools` 分别映射为思考、正文和工具，不直接显示消息控制标记。
+- 支持通道标记跨 SSE 事件拆分、Kimi 无开头的思考预填充、标准 `reasoning_content`、`reasoning` 和部分网关的嵌套推理字段。
+- 原生流式 `tool_calls` 按片段拼接，单个合法调用归一化为内部 JSON；多个索引、混合调用或不完整参数拒绝执行。
+- DeepSeek DSML、021 的 `<tool_call>工具名: {...}` / `工具名>{...}`、JSON 的 `name+arguments` / `function` 包裹都归一化到同一调用流程。
+- 归一化不扩大权限，不允许并行或嵌套调用，写文件、Shell、HTTP 仍需人工审批。调用与最终答案混合输出时要求只重发待执行调用，不能在修正时跳过实际读取直接声称结果。
+- 当前对模型的工具结果仍采用内部文本观察协议，不自动发送复杂原生 tools schemas。网关已正确分离思考时正文继续流式显示；Kimi 未定通道的原始内容会先缓冲，直到识别边界（纯文本回退在响应结束时输出），避免把思考错当正文。
+- 格式适配不等于模型推理/服务可用性保证；服务空正文、截断和超时仍会明确报错，不能伪造读取成功。
+
+浏览器、r-agent 宿主和 Shell 沙箱的 localhost 不天然共享。Shell 始终无网络，网页通过需人工审批的 `http_get` 访问。
+默认允许回环地址、`*.zhejianglab.org` 和 `zhejianglab.org`；其他域名/IP 用配置白名单明确指定：
+
+```sh
+# 显式列表会覆盖默认域名列表；回环地址始终允许
+r-agent --http-allow-host '*.zhejianglab.org,docs.example.com'
+# 也可通过 MASS_HTTP_ALLOW_HOST 设置逗号分隔的列表
+```
+
+```text
+用 http_get 访问 http://nhwoodpecker.zhejianglab.org/，报告状态码并介绍页面。
+```
+
+HTTP 预检在 3 秒内解析 DNS，审批面板展示完整 URL、实际协议、端口及 IP，批准后锁定解析结果进行请求，并保留 Host/SNI。仅支持无 URL 用户凭据的 HTTP(S) GET；不使用代理，不附带 API 密钥/Cookie，不自动把 HTTP 改为 HTTPS。未指定、组播、广播、链路本地目标拒绝访问。
+
+请求超时 10 秒、正文上限 32 KiB。重定向返回 Location、解析后的目标和白名单判断，不自动跟随；HTML 返回 `script_urls` 作为动态页面线索，也不自动抓取。模型需要读取脚本或跟进重定向时必须再发起明确请求并再次审批。这不是完整浏览器，不执行 JavaScript。
+
+可选 `web_search` 工具（Claude Code 式客户端执行）：模型发起自然语言查询，客户端请求自建 SearXNG 元搜索引擎，结果作为工具观测返回，**免审批自动执行**：
+
+```sh
+r-agent --web-search http://127.0.0.1:8080   # 或环境变量 MASS_WEB_SEARCH_URL
+docker run -d -p 8080:8080 searxng/searxng
+```
+
+实例须在 settings.yml 的 `search.formats` 中加入 `json`（未开启时返回 403）。只取 `results` 前 5 条与 `answers` 前 2 条并逐字段裁剪；查询经 DNS 预检锁定地址、无代理、不跟随重定向、10 秒超时、32 KiB 上限；仅查询词受模型控制，端点与 `/search` 路径固定。搜索结果是不可信数据；抓取结果链接正文仍需 `http_get` 走审批。
+
+未显式配置时，启动会探测 `R_AGENT_WEB_SEARCH_PROBE`（默认 http://127.0.0.1:8080），实例可用则自动启用并打印一行状态；探测失败静默保持关闭。显式 `--web-search` 跳过探测。
+
+已对用户提供的 `nhwoodpecker.zhejianglab.org` 验证 Agent 审批后通过宿主 HTTP 访问 `10.15.19.135:80` 返回 200，并获得脚本线索；不能仅凭域名判断内网/公网。
+
+## TUI 操作
+
+| 操作 | 行为 |
+| --- | --- |
+| Enter | 空闲时启动任务；执行期间提交 steer，调整当前任务 |
+| `/` | 输入框为空时打开命令列表：↑↓ 选择、Enter 确认、Esc 关闭；带参数的命令填入前缀 |
+| `/steer 要求` | 执行期间显式 steer，与直接输入要求等效 |
+| `/next 任务` | 执行期间将独立任务排队，当前任务结束后开始 |
+| `/nodes` | 查看节点优先级、健康状态与冷却倒计时（共用用量面板） |
+| `/model` | 刷新并打开模型列表，↑↓ 选择、Enter 确认、Esc 关闭；生成期间不能切换 |
+| `/read 路径` | 显式将文件完整附加到本轮请求，带空格路径用引号包裹 |
+| `/clear` | 空闲时清空会话上下文，保留输入历史 |
+| `/trace` | 开启/关闭 trace 记录到当前目录 r-agent-trace.jsonl，下次任务起生效 |
+| `/usage`、`/context` | 查看上下文与实际 token 用量详情；Esc 返回，方向键/滚轮滚动 |
+| `/quit`、`/exit`、Ctrl+D | 退出并恢复终端 |
+| Ctrl+C | 执行期间先停止任务；空闲时 2 秒内连按两次退出，其他按键取消退出确认 |
+| Esc | 停止任务并清除待执行队列；保留真实工具执行记录，不回滚已发生的变更 |
+| Ctrl+R | 显示或隐藏实时思考内容 |
+| ↑ / ↓ | 浏览本次会话已发送输入；回到最新位置时恢复未发送草稿 |
+| Ctrl+A / Home、Ctrl+E / End | 移到输入开头、末尾；End 同时恢复对话跟随 |
+| Ctrl+K、Ctrl+U | 删除光标至行尾、清空输入 |
+| ← / →、Backspace | 移动光标、向前删除字符，支持中文 |
+| 滚轮 / Shift+↑↓ / PgUp / PgDn | 滚动回答，上翻后保持阅读位置，不随流式输出移动 |
+| End | 回到最新内容并恢复跟随 |
+
+输入框有旋转状态指示。支持中文和粘贴，多行粘贴合并为空格。对话与输入历史仅保存在内存，退出即清空。别名 `/context`、`/nodes`、`/exit` 仅可手输，不列入命令列表。
+
+## 上下文与实际用量
+
+TUI 输入框上方显示当前请求消息 JSON 的大小/客户端 512 KiB 预算、消息条数、输出 token 预算，以及单次、本轮和会话累计 usage。终端较矮时简化为一行，可用 `/usage` 或 `/context` 打开详情面板。
+
+- token 数来自服务 SSE `usage`，支持 prompt/input、completion/output、total、reasoning 和缓存命中字段，不使用字符数估计。
+- 思考通常包含在输出内，缓存命中包含在输入内，累计时不会重复相加。同一次请求的重复/分段 usage 更新只替换快照，不重复累加。
+- 未提供的字段显示“未知”；真实 0 显示 0。缺失或未完成的累计显示 `≥`，表示目前已知下界；不会把中断请求当成零消耗。
+- 当前上下文的消息 JSON 字节数不是模型 token 窗口，512 KiB 百分比仅为客户端消息预算。服务的单次 prompt tokens 是实际处理的输入量，累计输入则包含多轮重复发送的历史。
+- 模型窗口默认未知。可用 `--context-window-tokens` 配置已确认的当前模型上限，详情面板标记为“配置上限”；切换模型后清除该配置，避免沿用其他模型的窗口。
+- `/clear` 清空上下文但保留当前进程的会话用量；重启后归零。审批弹出会关闭用量详情，确保操作预览不被遮挡。
+- 默认请求 `stream_options.include_usage=true`。若服务明确报错不支持该字段，会仅移除此选项重试一次；其他错误不触发此兼容重试。也可用 `--no-stream-usage` 禁止请求用量，不影响已有字段的接收。
+- 服务只在结束时提供 usage 的场景，用量会在结束时更新，不会用输出字符数伪造实时 token 计数。CLI 同样在 stderr 输出请求上下文与实际 usage。
+
+内部 MaaS 已实测返回输入 619、输出 12（其中思考 7）、总计 631；缓存未报告时明确显示未知。用量数值不等于计费金额，当前未配置价格或货币估算。
+
+## 外层调度与内层 Agent 循环
+
+外层 TUI 始终处理输入、steer、取消和审批。内层依次执行：模型决策 → 解析/参数校验 → 权限检查 → 工具执行 → 回传真实结果 → 再次决策。
+
+- 每次最多 1 个工具调用；允许不调用工具直接结束。当前优先使用文本 JSON 工具协议，接收端兼容单调用 DSML、Kimi XTML、021 标签及原生流式调用，统一经过校验。
+- `parser.rs` 支持 Markdown JSON 代码块、少量外围解释，以及识别字符串/转义的括号匹配。普通讲解中提及 `tool_call`、`type:final` 或括号，不会被当成工具调用；文档标题、较长说明及明确标为示例的对象按最终说明处理。多个调用、调用数组、额外字段、错误参数和未知工具均拒绝执行。
+- 协议或参数错误会把具体报错作为系统提示回传，最多 2 次自我修正（初次尝试 + 两次修正）。文件不存在等真实工具错误作为工具观察回传，不伪装成功。
+- 工具请求必须完整接收并校验后才可能执行；SSE 断流、`length`/`content_filter` 截断不会触发工具。空正文与生成截断不会消耗 JSON 修正次数，也不会作为空 assistant 记录写回模型。
+- 生成恢复会在请求副本中节选较早的大文件观察，明确标记省略内容，并保留最近一次工具观察和完整原始会话；不会凭节选伪造代码事实。请求仅包含一个开头 system 消息，客户端格式反馈合入其中并用 user 消息续接，兼容对消息顺序较严格的内部模型。
+- 进度显示具体文件与读取行范围，每次工具完成只留一条记录。恢复失败时显示正文/思考字节数、finish_reason、服务提供的 token 用量和请求大小；未提供的数据明确标注未知。
+- steer 会丢弃未完成的生成，废弃尚未执行的调用和待确认操作，带新指令重新决策。工具执行期间的中断会记录结果不确定、可能已有部分变更，后续需核实。
+- 工具调用和真实返回以独立历史消息保存，不能用最终回答替代工具历史。用户取消后仍保留已经完成的观察。任务结束瞬间接受到的输入交接给外层队列，不静默丢弃。
+- 模型流、状态、审批按 `run_id` 隔离；审批令牌仅对当前运行、当前操作生效。
+
+工具请求格式（由模型生成，用户不必手写）：
+
+```json
+{"type":"tool_call","name":"read_file","arguments":{"path":"src/main.rs","start_line":1,"end_line":100}}
+```
+
+最终回答通常直接流式输出自然语言；需要展示 JSON 示例时可用 `{"type":"final","content":"回答内容"}`，客户端解包展示。工具 JSON 会缓冲至校验完成；模型若违反协议先输出解释，这些解释可能短暂显示，TUI 在确定为工具调用时会清除预览。
+
+## 工具与权限
+
+| 工具 | 参数与行为 |
+| --- | --- |
+| `read_file` | `path`、`start_line`（默认 1）、`end_line`（默认再读 200 行）；返回行号和 `next_line` |
+| `list_dir` | `path`（默认 `.`）；返回名称和类型，不递归展开所有内容 |
+| `grep_search` | `pattern`、`path`（默认 `.`）；Rust 正则搜索，返回路径、行号、匹配行 |
+| `web_search` | `query`；经 `--web-search` 配置的 SearXNG 查询公开网页，免审批，返回至多 5 条标题/URL/摘要与至多 2 条即时答案 |
+| `write_file` | `path`、完整 `content`；先展示全部旧/新内容的 Diff，等待 `[y/N]` |
+| `http_get` | `url`；白名单内 HTTP(S) GET，DNS 预检后审批，返回 HTTP 状态、IP、类型、正文、重定向和脚本线索 |
+| `execute_shell` | `command`；先展示准确命令、工作目录、隔离范围，等待 `[y/N]` |
+
+只读工具无需逐次确认，进度在界面显示。默认读写范围为 `--workspace`（默认当前目录）；`--read-root` 可重复增加只读范围。用户明确输入的、存在的外部文件路径仅授予该文件的只读权限，不授予其父目录权限。普通自然语言中的路径由模型主动调用 `read_file`，不再自动读取整份文件。
+
+文件路径经规范化和范围校验，写入仅限工作区，禁止通过工具修改 `.git` 元数据。写入时使用目录文件描述符和 `O_NOFOLLOW` 防止符号链接将操作导向外部路径；审批后重新检查原文件快照，变化时拒绝覆盖；通过同目录临时文件原子替换。
+
+TUI 审批使用独立深色底白字双线面板，明确展示工具、目标、尚未执行状态，以及完整命令/HTTP 请求或红绿 Diff。详情从顶部开始，↑↓、PgUp/PgDn、滚轮独立滚动，Home/End 到详情开头/末尾；批准/默认拒绝提示固定在面板底部，不随详情滚走。
+
+TUI 审批时输入 `y` 后 Enter 才执行；`N` 或空 Enter 拒绝；其他文字视为 steer，旧预览失效。CLI 在非交互输入下自动拒绝高危操作；交互终端可以输入 `[y/N]`。模型的“用户已同意”不构成授权。
+
+Shell 使用 Linux `/usr/bin/bwrap` 隔离：仅工作区可写，`.git` 只读，不挂载宿主 home，清空环境变量，无网络，设置执行时间及资源限制。Shell 的变更无法提前准确生成 Diff，审批展示命令和可影响范围，而不伪造预执行 Diff。缺少 Bubblewrap 或内核禁止命名空间时，工具报告失败，**不会退回无沙箱宿主 Shell**。当前开发环境的命名空间创建受到限制，已验证该拒绝路径。
+
+## 预算与限制
+
+- `--connect-timeout` 默认 10 秒；`--idle-timeout` 默认 120 秒，等待响应头或相邻网络块的间隔，每次收到数据重置。
+- `--max-tokens` 默认 8192，显式给出每次生成预算（包含思考），避免依赖服务端未知默认值。空正文或 `length` 截断最多独立恢复 2 次，预算逐步增加至 32768（不降低用户指定的更高预算）。
+- `--max-steps` 默认 32，包含格式修正和生成恢复；`--run-timeout` 默认 600 秒，包含思考、工具和等待审批。
+- 连续相同工具/参数最多执行 3 次；下一次会停止。每次 steer 重置该检测，整个任务仍受总步骤/时间约束。
+- 上下文按序列化 JSON 字节粗略限制为 512 KiB，尚无 token 计数或自动压缩。超限请缩小读取范围或 `/clear`。
+- `read_file` 当前只支持 UTF-8 普通文件，每次最多 1000 行、32 KiB 文本，文件扫描预算 16 MiB；不是无限制文件加载器。
+- `grep_search` 每次扫描最多约 2000 个条目、16 MiB 文件总量，跳过符号链接、`.git`、`target`、`node_modules`，单文件最多 1 MiB，最多 200 条匹配；截断会标记。
+- `write_file` 原/新文件各最多 256 KiB，保证预览完整。显式 `/read` 附件仍限制单文件 256 KiB、总计 512 KiB、最多 8 个文件。
+- Shell 最多 30 秒，输出各最多 32 KiB。不支持交互命令；取消或超时不代表副作用被撤销。
+- 暂不包含多节点熔断/故障转移、持久会话、自动上下文摘要或跨进程会话隔离。
+
+## 验证
+
+```sh
+cargo test --locked
+cargo clippy --all-targets -- -D warnings
+cargo build --locked
+python3 tests/tui_smoke.py
+python3 tests/agent_smoke.py
+python3 tests/mimo_smoke.py
+python3 tests/deepseek_smoke.py
+```
+
+Python 测试使用本地模拟 SSE 服务，无需真实模型或密钥。TUI 测试若安装 `pyte`，额外校验滚动后的屏幕内容。Agent 测试覆盖串行只读调用、宽容解析、两次修正上限、多调用拒绝、审批/默认拒绝、审批后文件变化、steer、后续队列、取消记录、超时和沙箱失败时不回退。内部 `DeepSeek-V4-Flash` 已实测通过“主动 read_file → 工具结果 → 再次决策回答”。
+
+### 本次内部模型实测范围（2026-11-18）
+
+六个模型均完成过基础回答测试，未出现已知控制标记泄漏。这不代表所有工具任务已稳定：
+
+| 模型 | 单文件工具闭环实测 |
+| --- | --- |
+| DeepSeek-V4-Flash / DeepSeek-V4.1-Flash | 实际 read_file 后回答，通过 |
+| GLM-5.3 | 实际 read_file 后回答，通过 |
+| 021SFM-236B-Thinking | 补上已观察到的工具标签格式后，实际 read_file 并回答 cli::run，通过 |
+| Kimi-K3 | 基础回答及工具调用已验证；部分工具任务在等待服务响应头时超时，尚不能认定端到端稳定 |
+| 021SFM-236B-Instruct | 仍出现调用与最终答案混杂、跳过读取的倾向；客户端会阻断而不是假称执行成功，尚不能认定工具遵循稳定 |
+
+测试中的 60/90/120 秒上限用于暴露失败；正常运行仍默认 `--run-timeout 600`。协议兼容不能消除模型能力或 MaaS 服务延迟。详细 trace 能区分连接/等待响应头、已开始流式接收、通道解析、实际工具执行等阶段；不要把所有失败都归为 JSON 解析错误。
+
+鼠标默认由 TUI 处理：在对话区按住左键拖选，选区高亮并冻结当前显示，松开后通过 OSC52 请求终端复制；Ctrl+C 可再次复制选区，其他按键或滚轮解除选择。终端需要允许 OSC52 剪贴板写入。F2 或 /mouse 可切换为终端原生鼠标模式。
+
+需要终端右键菜单复制或选择输入框时，按 F2 进入原生复制模式：界面暂停刷新、关闭鼠标捕获，可拖选任意可见文字并右键复制。F2 或 Esc 返回交互；复制模式下任务仍在后台运行，其他按键不提交输入或审批。
+
+
+## Xiaomi MiMo
+
+官方文档：https://mimo.mi.com/docs/zh-CN/quick-start/summary/first-api-call
+
+```sh
+export MIMO_API_KEY="你的 MiMo API Key"
+r-agent --provider mimo
+r-agent --provider mimo --model mimo-v2.6-flash '介绍一下这个项目'
+```
+
+默认按量 API 地址为 https://api.xiaomimimo.com/v1，模型 mimo-v2.6-pro。采用 api-key 请求头与 max_completion_tokens，沿用 SSE、用量统计、单步工具协议、审批及模型熔断。/model 优先查询 /models；该接口返回404/405时展示配置模型及文档列出的 pro/flash 文本模型，不代表账号已获授权。
+
+可通过 MIMO_MODEL、MIMO_BASE_URL、MIMO_FALLBACK_MODELS 配置默认值；--model、--base-url、--fallback-model 参数优先。MIMO_API_KEY 或 --mimo-api-key 提供密钥，也支持显式 --api-key。选择 mimo 时忽略 MASS_* 环境变量，防止跨服务沿用内部密钥和模型配置。保持默认 maas 则使用原 MASS_* 配置。
+
+Token Plan 用户按官方文档使用专属地址和凭据，例如 MIMO_BASE_URL=https://token-plan-cn.xiaomimimo.com/v1。当前接入文本 Chat Completions，不包括语音和图片上传。
+
+/model 菜单同时展示 MaaS、MiMo、DeepSeek 三个服务的模型（MiMo · / DeepSeek · 前缀区分来源）；选中后切换服务地址、独立凭据及连接池。切到 MiMo 需预先设置 MIMO_API_KEY，切到 DeepSeek 需 DEEPSEEK_API_KEY；可随时切回缓存的其他服务模型。
+
+## DeepSeek
+
+官方文档：https://api-docs.deepseek.com/
+
+```sh
+export DEEPSEEK_API_KEY="你的 DeepSeek API Key"
+r-agent --provider deepseek
+r-agent --provider deepseek --model deepseek-reasoner --show-reasoning '介绍一下这个项目'
+```
+
+默认 API 地址为 https://api.deepseek.com，不提供 DEEPSEEK_BASE_URL（指向其他兼容服务请显式 --base-url）；默认模型 deepseek-chat，可选 deepseek-reasoner。采用 Bearer 鉴权与 max_tokens，沿用 SSE、用量统计、单步工具协议、审批及模型熔断。
+
+DEEPSEEK_API_KEY 或 --deepseek-api-key 提供密钥。选择 deepseek 时忽略 MASS_* 与 MIMO_* 环境变量，防止跨服务沿用内部密钥和模型配置。deepseek-reasoner 的思考经 delta.reasoning_content 流式接收，配 --show-reasoning 显示在标准错误；其严格 JSON 遵循偏弱，工具调用格式由客户端宽容解析与两次修正兜底，接入后建议先跑只读工具任务验证。
+
+### 工具操作恢复与补偿
+
+副作用工具执行前，r-agent 会在工作区 `.r-agent/operations.jsonl` 持久化操作意图；执行结束后持久化结果。启动时对未完成的 `write_file` 按文件内容对账，其他工具的结果保持未知，不会自动重试。该日志包含写入文件的前后完整内容，权限为 `0600`，请按敏感数据保管。工作区 `.r-agent/` 已加入 `.gitignore`。
+
+- `r-agent --workspace DIR --operations`：列出操作 ID、状态、工具和目标。
+- `r-agent --workspace DIR --reconcile-operation ID`：按文件内容确认未知的 `write_file` 操作结果。
+- `r-agent --workspace DIR --resolve-operation ID succeeded`：人工确认外部操作已经成功；也可用 `not_applied` 确认没有产生副作用。仅用于无法自动对账的操作。
+- `r-agent --workspace DIR --compensate-operation ID`：补偿一个已经成功的 `write_file`，恢复原文件内容，或删除该操作新建的文件。补偿有固定 ID `compensate:ID`，崩溃后先对账同一个补偿操作，再决定是否重放。
+
+Shell 命令可能修改多个文件或执行任意程序，无法从引擎通用地推断结果或自动补偿。对此类操作，先对账并人工确认结果。HTTP 工具当前只有 GET；它也不具备远端幂等协议。不能把本地操作日志解释成外部服务的 exactly-once 保证。
+
+### Plan 与 Autopilot（TUI）
+
+输入 `/plan 任务描述` 让当前模型只生成计划，不执行工具。r-agent 会校验计划的节点和依赖是否构成 DAG，显示节点、依赖和可选模型，并把计划保存到工作区 `.r-agent/plan.json`。计划在下次启动 TUI 时仍可使用；输入新的 `/plan` 会替换它。
+
+检查计划后输入 `/autopilot 模型1,模型2`。模型名称可从 `/model` 列表复制；不同提供方用完整名称，例如 `MiMo · mimo-v2.6-pro,DeepSeek · deepseek-chat`。每个节点分配一个所选模型，互不依赖的节点最多同时运行所选模型数个；依赖节点等待前置节点成功，失败节点的后续节点不会启动。每个节点拥有独立对话，使用已完成依赖的结果作为输入。写文件、Shell 和 HTTP 的审批仍逐项出现在 TUI；输入 `y` 批准当前一项，`n` 拒绝。Esc 可停止执行。并发节点共享工作区，文件写入会按各工具的原文件检查拒绝覆盖发生变化的内容。
+
+Autopilot 将节点进度写到 `.r-agent/autopilot.json`。如果有节点启动过，再次对同一计划输入 `/autopilot` 会停止，防止整图重复执行。核实节点结果和 `.r-agent/operations.jsonl` 后，使用 `/plan` 为剩余工作建立新计划。

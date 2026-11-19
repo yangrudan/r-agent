@@ -640,7 +640,8 @@ impl App {
     }
 
     fn submit(&mut self) -> bool {
-        let input = self.input.trim().to_owned();
+        let trimmed = self.input.trim();
+        let input = if trimmed.starts_with('│') { trimmed.trim_start_matches('│').trim_start().to_owned() } else { trimmed.to_owned() };
         if let Some(approval) = &self.approval {
             if input.is_empty() || matches!(input.to_ascii_lowercase().as_str(), "y" | "n") {
                 if let Some(node) = self.active_auto_approval.take() {
@@ -1297,6 +1298,20 @@ mod tests {
         let config = Config::parse_from(["r-agent"]);
         let (tx, _) = mpsc::unbounded_channel();
         App::new(config, tx)
+    }
+
+    #[tokio::test]
+    async fn pasted_autopilot_command_uses_saved_plan() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app();
+        app.config.workspace = dir.path().to_path_buf();
+        app.models = vec!["DeepSeek-V4.1-Flash".into(), "DeepSeek-V4-Flash".into()];
+        app.plan = Some(crate::workflow::Plan { goal: "demo".into(), nodes: vec![crate::workflow::Node { id: "n1".into(), task: "read docs".into(), depends_on: vec![] }] });
+        app.input = "│/autopilot  DeepSeek-V4.1-Flash, DeepSeek-V4-Flash".into();
+        assert!(!app.submit());
+        assert!(app.workflow_active, "必须进入 DAG 调度，而不是普通聊天");
+        assert!(app.turns.last().unwrap().prompt.starts_with("Autopilot："));
+        app.generation.take().unwrap().abort();
     }
 
     fn screen_text(terminal: &Terminal<TestBackend>) -> String {
