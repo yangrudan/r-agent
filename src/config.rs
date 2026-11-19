@@ -56,6 +56,8 @@ pub struct Config {
     /// 可选 Bearer 密钥（建议使用环境变量）
     #[arg(long, env = "MASS_API_KEY", hide_env_values = true)]
     pub api_key: Option<String>,
+    #[arg(skip)]
+    pub autopilot: bool,
     /// 将 reasoning_content 实时显示在标准错误中
     #[arg(long)]
     pub show_reasoning: bool,

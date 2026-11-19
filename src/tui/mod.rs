@@ -492,8 +492,13 @@ impl App {
             Update::AutoEvent(id, node, event) if id == self.request_id => {
                 match event {
                     AgentEvent::Approval { token, tool, target, preview } => {
-                        self.auto_approvals.push_back((node, token, tool, target, preview));
-                        self.show_next_auto_approval();
+                        if requires_manual_approval(&tool, &preview) {
+                            self.auto_approvals.push_back((node, token, tool, target, preview));
+                            self.show_next_auto_approval();
+                        } else if let Some(control) = self.auto_controls.get(&node) {
+                            let _ = control.send(Control::Approve { token, allow: true });
+                            self.status = format!("节点 {node}：已自动批准 {tool} {target}");
+                        }
                     }
                     AgentEvent::Status(text) => self.status = format!("节点 {node}：{text}"),
                     _ => {}
@@ -1300,6 +1305,34 @@ mod tests {
         App::new(config, tx)
     }
 
+    #[test]
+    fn autopilot_approves_regular_tools_and_prompts_for_rm() {
+        let mut app = app();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        app.update(Update::AutoControl(app.request_id, "n1".into(), tx));
+        app.update(Update::AutoEvent(app.request_id, "n1".into(), AgentEvent::Approval {
+            token: 1, tool: "execute_shell".into(), target: "workspace".into(), preview: "Shell 命令：python demo.py".into(),
+        }));
+        assert!(matches!(rx.try_recv(), Ok(Control::Approve { token: 1, allow: true })));
+        assert!(app.approval.is_none());
+        app.update(Update::AutoEvent(app.request_id, "n1".into(), AgentEvent::Approval {
+            token: 2, tool: "execute_shell".into(), target: "workspace".into(), preview: "Shell 命令：rm -rf output".into(),
+        }));
+        assert!(rx.try_recv().is_err());
+        assert_eq!(app.approval.as_ref().unwrap().token, 2);
+    }
+
+    #[test]
+    fn autopilot_only_prompts_for_deletion_commands() {
+        for command in ["rm -rf build", "rmdir tmp", "find . -delete", "python -c 'os.remove(\"x\")'", "git clean -fd"] {
+            assert!(requires_manual_approval("execute_shell", command), "{command}");
+        }
+        for command in ["python demo.py", "cargo build", "mkdir output", "cp a b"] {
+            assert!(!requires_manual_approval("execute_shell", command), "{command}");
+        }
+        assert!(!requires_manual_approval("write_file", "rm -rf build"));
+    }
+
     #[tokio::test]
     async fn pasted_autopilot_command_uses_saved_plan() {
         let dir = tempfile::tempdir().unwrap();
@@ -1914,6 +1947,12 @@ mod tests {
     }
 }
 
+fn requires_manual_approval(tool: &str, preview: &str) -> bool {
+    if tool != "execute_shell" { return false; }
+    static DELETION: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    DELETION.get_or_init(|| regex::Regex::new(r"(?i)(?:^|[^a-z0-9_])(?:rm|rmdir|unlink|shred)(?:$|[^a-z0-9_])|(?:^|\s)-delete(?:\s|$)|os\.(?:remove|unlink|rmdir)|shutil\.rmtree|(?:remove_file|remove_dir|rmSync|unlinkSync)\s*\(|git\s+clean\b").unwrap()).is_match(preview)
+}
+
 async fn run_autopilot(plan: crate::workflow::Plan, configs: Vec<Config>, tx: mpsc::UnboundedSender<Update>, run_id: u64) {
     use std::collections::{HashMap, HashSet};
     let root = configs[0].workspace.clone();
@@ -1933,7 +1972,7 @@ async fn run_autopilot(plan: crate::workflow::Plan, configs: Vec<Config>, tx: mp
             }
             if !node.depends_on.iter().all(|dep| done.get(dep).is_some_and(|r| r.is_ok())) { continue; }
             if running.len() >= configs.len() { break; }
-            let config = configs[next_model % configs.len()].clone(); next_model += 1;
+            let mut config = configs[next_model % configs.len()].clone(); config.autopilot = true; next_model += 1;
             let node_id = node.id.clone();
             let deps = node.depends_on.iter().filter_map(|dep| done.get(dep).and_then(|r| r.as_ref().ok()).map(|r| format!("{dep}: {r}"))).collect::<Vec<_>>().join("\n");
             let prompt = format!("目标：{}\n当前 DAG 节点 {}：{}\n已完成依赖结果：\n{}\n只完成当前节点；不要执行其他节点的工作。", plan.goal, node.id, node.task, deps);

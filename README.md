@@ -28,3 +28,8 @@ TUI 顶部常驻暖橙色小柯基形象，旁边显示当前模型与状态；�
 
 
 ![TUI 截图](docs/tui.png)
+## Plan 与 Autopilot
+
+在 TUI 中输入 `/plan 任务描述`，r-agent 会生成并展示 DAG 计划，不会执行工具。计划保存到工作区 `.r-agent/plan.json`。检查计划后，输入 `/autopilot 模型1,模型2`，模型名称从 `/model` 列表选择；无依赖的节点最多并发运行所选模型数个。
+
+Autopilot 自动批准一般工具调用。Shell 命令涉及 `rm`、`rmdir`、`unlink`、`shred`、`find -delete` 等删除操作时，仍需在 TUI 中输入 `y` 批准或 `n` 拒绝。Esc 可停止工作流。节点进度保存到 `.r-agent/autopilot.json`；中断后同一计划不会直接重跑，先核实节点结果与操作日志，再用 `/plan` 规划剩余工作。
