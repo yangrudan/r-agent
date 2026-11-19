@@ -79,6 +79,18 @@ pub struct Config {
     /// 指定回放 request_id；默认选择 trace 中最后一次模型请求
     #[arg(long, requires = "replay")]
     pub replay_request: Option<String>,
+    /// 查看持久化工具操作状态并退出
+    #[arg(long)]
+    pub operations: bool,
+    /// 对账一个结果未知的 write_file 操作
+    #[arg(long)]
+    pub reconcile_operation: Option<String>,
+    /// 人工确认操作结果：ID: succeeded 或 not_applied
+    #[arg(long, num_args = 2, value_names = ["ID", "STATE"])]
+    pub resolve_operation: Vec<String>,
+    /// 补偿已成功的 write_file 操作（恢复原文件内容）
+    #[arg(long)]
+    pub compensate_operation: Option<String>,
     /// Agent 工作目录；写操作仅限该目录
     #[arg(long, default_value = ".")]
     pub workspace: std::path::PathBuf,

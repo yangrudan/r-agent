@@ -41,6 +41,9 @@ pub async fn run() -> Result<()> {
     let matches = Config::command().get_matches();
     let mut config = Config::from_arg_matches(&matches)?;
     config.initialize(&matches);
+    if config.operations || config.reconcile_operation.is_some() || !config.resolve_operation.is_empty() || config.compensate_operation.is_some() {
+        return crate::operation::command(&config).await;
+    }
     if config.replay.is_some() {
         return crate::replay::run(&config).await;
     }

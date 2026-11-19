@@ -418,6 +418,15 @@ pub async fn run(
                 sandbox.grant_prompt(user_part);
             }
         }
+        let journal = crate::operation::Journal::open(&sandbox.root)?;
+        for mut entry in journal.unresolved()? {
+            if entry.tool == "write_file" {
+                if let Ok(checked) = journal.reconcile_write(&entry.id, &sandbox.root) { entry = checked; }
+            }
+            if matches!(entry.state.as_str(), "unknown" | "in_flight" | "compensating") {
+                emit(Event::Status(format!("未确认的操作 {}：{} {}。请先核实外部结果；不会自动重试", entry.id, entry.tool, entry.target)));
+            }
+        }
         add_user(prompt, &mut sandbox, &mut history).await?;
         checkpoint(&history, &mut emit);
         inner(
@@ -874,6 +883,21 @@ async fn inner(
                         }
                         emit(Event::Phase("工具执行"));
                         emit(Event::Status(format!("工具 {label} · 执行中")));
+                        let journal = crate::operation::Journal::open(&sandbox.root)?;
+                        if !matches!(plan, tools::Plan::Read(_) | tools::Plan::WebSearch { .. }) {
+                            let unresolved = journal.unresolved()?;
+                            if let Some(pending) = unresolved.first() {
+                                bail!("存在未确认操作 {}（{}）：请先 --reconcile-operation 或 --resolve-operation，暂不执行新的副作用工具", pending.id, pending.tool);
+                            }
+                        }
+                        let operation_id = format!("{}-{}-{}", std::process::id(), step, std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_nanos());
+                        let (before, after, existed) = match &plan {
+                            tools::Plan::Write { before, content, .. } => (before.as_ref().map(|b| String::from_utf8_lossy(b).into_owned()), Some(content.clone()), before.is_some()),
+                            _ => (None, None, false),
+                        };
+                        let side_effect = matches!(plan, tools::Plan::Write { .. } | tools::Plan::Shell { .. });
+                        let operation = crate::operation::Entry { id: operation_id, tool: call.name.clone(), target: plan.approval_target(), state: "in_flight".into(), detail: None, before, after, existed, parent: None };
+                        journal.append(&operation)?;
                         *active = Some((response.clone(), call.name.clone()));
                         let is_shell = plan.is_shell();
                         let waited = {
@@ -891,6 +915,7 @@ async fn inner(
                             }
                         }; // Dropping the execution future kills an in-flight sandboxed shell.
                         *active = None;
+                        journal.append(&crate::operation::Entry { state: if matches!(&waited, Wait::Done(Ok(_))) { "succeeded" } else if side_effect { "unknown" } else { "failed" }.into(), ..operation })?;
                         match waited {
                             Wait::Done(result) => {
                                 if is_shell {

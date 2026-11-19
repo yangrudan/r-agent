@@ -289,3 +289,14 @@ r-agent --provider deepseek --model deepseek-reasoner --show-reasoning '介绍�
 默认 API 地址为 https://api.deepseek.com，不提供 DEEPSEEK_BASE_URL（指向其他兼容服务请显式 --base-url）；默认模型 deepseek-chat，可选 deepseek-reasoner。采用 Bearer 鉴权与 max_tokens，沿用 SSE、用量统计、单步工具协议、审批及模型熔断。
 
 DEEPSEEK_API_KEY 或 --deepseek-api-key 提供密钥。选择 deepseek 时忽略 MASS_* 与 MIMO_* 环境变量，防止跨服务沿用内部密钥和模型配置。deepseek-reasoner 的思考经 delta.reasoning_content 流式接收，配 --show-reasoning 显示在标准错误；其严格 JSON 遵循偏弱，工具调用格式由客户端宽容解析与两次修正兜底，接入后建议先跑只读工具任务验证。
+
+### 工具操作恢复与补偿
+
+副作用工具执行前，r-agent 会在工作区 `.r-agent/operations.jsonl` 持久化操作意图；执行结束后持久化结果。启动时对未完成的 `write_file` 按文件内容对账，其他工具的结果保持未知，不会自动重试。该日志包含写入文件的前后完整内容，权限为 `0600`，请按敏感数据保管。工作区 `.r-agent/` 已加入 `.gitignore`。
+
+- `r-agent --workspace DIR --operations`：列出操作 ID、状态、工具和目标。
+- `r-agent --workspace DIR --reconcile-operation ID`：按文件内容确认未知的 `write_file` 操作结果。
+- `r-agent --workspace DIR --resolve-operation ID succeeded`：人工确认外部操作已经成功；也可用 `not_applied` 确认没有产生副作用。仅用于无法自动对账的操作。
+- `r-agent --workspace DIR --compensate-operation ID`：补偿一个已经成功的 `write_file`，恢复原文件内容，或删除该操作新建的文件。补偿有固定 ID `compensate:ID`，崩溃后先对账同一个补偿操作，再决定是否重放。
+
+Shell 命令可能修改多个文件或执行任意程序，无法从引擎通用地推断结果或自动补偿。对此类操作，先对账并人工确认结果。HTTP 工具当前只有 GET；它也不具备远端幂等协议。不能把本地操作日志解释成外部服务的 exactly-once 保证。

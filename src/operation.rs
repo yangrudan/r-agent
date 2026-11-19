@@ -1,0 +1,153 @@
+use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
+use std::{collections::BTreeMap, fs::{self, File, OpenOptions}, io::{BufRead, BufReader, Read, Seek, SeekFrom, Write}, os::unix::fs::OpenOptionsExt, path::{Path, PathBuf}};
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Entry {
+    pub id: String,
+    pub tool: String,
+    pub target: String,
+    pub state: String,
+    pub detail: Option<String>,
+    #[serde(default)] pub before: Option<String>,
+    #[serde(default)] pub after: Option<String>,
+    #[serde(default)] pub existed: bool,
+    #[serde(default)] pub parent: Option<String>,
+}
+
+pub struct Journal { path: PathBuf }
+impl Journal {
+    pub fn open(root: &Path) -> Result<Self> {
+        let dir = root.join(".r-agent");
+        fs::create_dir_all(&dir)?;
+        Ok(Self { path: dir.join("operations.jsonl") })
+    }
+    pub fn append(&self, entry: &Entry) -> Result<()> {
+        let mut file = OpenOptions::new().create(true).read(true).write(true).mode(0o600).open(&self.path)?;
+        let lock = unsafe { libc::flock(std::os::fd::AsRawFd::as_raw_fd(&file), libc::LOCK_EX) };
+        if lock != 0 { return Err(std::io::Error::last_os_error().into()); }
+        // A crash may leave a torn final JSON row. It was never acknowledged; discard it.
+        let length = file.metadata()?.len();
+        if length > 0 {
+            let mut tail = [0u8; 1];
+            file.seek(SeekFrom::End(-1))?;
+            file.read_exact(&mut tail)?;
+            if tail[0] != b'\n' {
+                let mut bytes = Vec::new();
+                file.seek(SeekFrom::Start(0))?;
+                file.read_to_end(&mut bytes)?;
+                let keep = bytes.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+                file.set_len(keep as u64)?;
+            }
+        }
+        file.seek(SeekFrom::End(0))?;
+        serde_json::to_writer(&mut file, entry)?;
+        file.write_all(b"\n")?;
+        file.sync_all().context("同步操作日志失败")
+    }
+    pub fn entries(&self) -> Result<BTreeMap<String, Entry>> {
+        let file = match File::open(&self.path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+            Err(error) => return Err(error.into()),
+        };
+        let lock = unsafe { libc::flock(std::os::fd::AsRawFd::as_raw_fd(&file), libc::LOCK_SH) };
+        if lock != 0 { return Err(std::io::Error::last_os_error().into()); }
+        let mut current = BTreeMap::new();
+        for line in BufReader::new(file).lines() {
+            let line = line?;
+            if let Ok(entry) = serde_json::from_str::<Entry>(&line) { current.insert(entry.id.clone(), entry); }
+        }
+        Ok(current)
+    }
+    pub fn unresolved(&self) -> Result<Vec<Entry>> {
+        Ok(self.entries()?.into_values().filter(|e| matches!(e.tool.as_str(), "write_file" | "execute_shell") && matches!(e.state.as_str(), "in_flight" | "unknown" | "compensating")).collect())
+    }
+    pub fn update(&self, id: &str, state: &str, detail: Option<String>) -> Result<Entry> {
+        let mut entry = self.entries()?.remove(id).context("操作 ID 不存在")?;
+        entry.state = state.into(); entry.detail = detail;
+        self.append(&entry)?; Ok(entry)
+    }
+    pub fn reconcile_write(&self, id: &str, root: &Path) -> Result<Entry> {
+        let entry = self.entries()?.remove(id).context("操作 ID 不存在")?;
+        if entry.tool != "write_file" || !matches!(entry.state.as_str(), "in_flight" | "unknown" | "compensating") { bail!("操作状态不允许自动对账"); }
+        let path = Path::new(&entry.target);
+        let parent = path.parent().context("路径无父目录")?.canonicalize()?;
+        if !parent.starts_with(root.canonicalize()?) || path.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) { bail!("路径已变化，需人工对账"); }
+        let current = fs::read(path).ok();
+        let expected = entry.after.as_ref().map(|s| s.as_bytes());
+        let prior = entry.before.as_ref().map(|s| s.as_bytes());
+        let state = if current.as_deref() == expected { "succeeded" }
+            else if current.as_deref() == prior && entry.existed || current.is_none() && !entry.existed { "not_applied" }
+            else { "unknown" };
+        self.update(id, state, Some("按目标文件内容对账".into()))
+    }
+}
+
+pub async fn command(config: &crate::config::Config) -> Result<()> {
+    let root = config.workspace.canonicalize()?;
+    let journal = Journal::open(&root)?;
+    if let Some(id) = &config.reconcile_operation {
+        let entry = journal.reconcile_write(id, &root)?;
+        println!("{} {} {}", entry.id, entry.tool, entry.state);
+        return Ok(());
+    }
+    if !config.resolve_operation.is_empty() {
+        let id = &config.resolve_operation[0];
+        let state = &config.resolve_operation[1];
+        if !matches!(state.as_str(), "succeeded" | "not_applied") { bail!("仅允许 succeeded 或 not_applied"); }
+        let prior = journal.entries()?.remove(id).context("操作 ID 不存在")?;
+        if !matches!(prior.state.as_str(), "unknown" | "in_flight") { bail!("仅允许处理未确认的操作"); }
+        let entry = journal.update(id, state, Some("人工确认外部结果".into()))?;
+        println!("{} {} {}", entry.id, entry.tool, entry.state);
+        return Ok(());
+    }
+    if let Some(id) = &config.compensate_operation {
+        let entry = journal.entries()?.remove(id).context("操作 ID 不存在")?;
+        if entry.tool != "write_file" || entry.state != "succeeded" || entry.parent.is_some() { bail!("只支持补偿已确认成功的 write_file 正向操作"); }
+        let before = entry.before.as_ref();
+        let after = entry.after.as_ref().context("缺少原操作内容")?;
+        let path = Path::new(&entry.target);
+        if !path.starts_with(&root) { bail!("路径超出工作区"); }
+        if fs::read(path)? != after.as_bytes() { bail!("文件已变化，拒绝补偿覆盖"); }
+        let compensation_id = format!("compensate:{id}");
+        let existing = journal.entries()?.remove(&compensation_id);
+        if existing.as_ref().is_some_and(|e| e.state == "succeeded") { println!("{} succeeded", compensation_id); return Ok(()); }
+        if existing.as_ref().is_some_and(|e| e.state == "unknown" || e.state == "in_flight") { bail!("补偿结果未知，先用 --reconcile-operation {} 对账", compensation_id); }
+        let compensation = Entry { id: compensation_id.clone(), tool: "write_file".into(), target: entry.target.clone(), state: "in_flight".into(), detail: None, before: Some(after.clone()), after: before.cloned(), existed: true, parent: Some(id.clone()) };
+        journal.append(&compensation)?;
+        let sandbox = crate::tools::Sandbox::new(config)?;
+        let result = if let Some(before) = before {
+            let call = crate::parser::ToolCall { kind: "tool_call".into(), name: "write_file".into(), arguments: serde_json::json!({"path":entry.target,"content":before}) };
+            async { let plan = crate::tools::prepare(&sandbox, &call)?; crate::tools::execute(plan, &sandbox).await }.await.map(|_| ())
+        } else { crate::tools::compensate_created_file(&sandbox, path, after.as_bytes()) };
+        journal.append(&Entry { state: if result.is_ok() { "succeeded" } else { "unknown" }.into(), detail: result.as_ref().err().map(ToString::to_string), ..compensation })?;
+        result?;
+        println!("{} succeeded", compensation_id);
+        return Ok(());
+    }
+    for entry in journal.entries()?.into_values() { println!("{}\t{}\t{}\t{}", entry.id, entry.state, entry.tool, entry.target); }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn recovers_atomic_write_and_torn_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = Journal::open(dir.path()).unwrap();
+        let path = dir.path().join("example.txt");
+        fs::write(&path, "before").unwrap();
+        let entry = Entry { id: "run:step:1".into(), tool: "write_file".into(), target: path.display().to_string(), state: "in_flight".into(), detail: None, before: Some("before".into()), after: Some("after".into()), existed: true, parent: None };
+        journal.append(&entry).unwrap();
+        assert_eq!(journal.reconcile_write(&entry.id, dir.path()).unwrap().state, "not_applied");
+        journal.append(&Entry { state: "in_flight".into(), ..entry.clone() }).unwrap();
+        fs::write(&path, "after").unwrap();
+        assert_eq!(journal.reconcile_write(&entry.id, dir.path()).unwrap().state, "succeeded");
+        let mut file = OpenOptions::new().append(true).open(&journal.path).unwrap();
+        file.write_all(b"{broken").unwrap();
+        journal.append(&Entry { id: "next".into(), ..entry }).unwrap();
+        assert!(journal.entries().unwrap().contains_key("next"));
+    }
+}
