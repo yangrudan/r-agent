@@ -3,10 +3,25 @@ use clap::{Parser, ValueEnum};
 use reqwest::Url;
 use std::time::Duration;
 
-#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub enum Provider {
     Maas,
     Mimo,
+    /// 官方 api.deepseek.com；必须显式命名为 deepseek
+    ///（clap 默认把 DeepSeek kebab-case 成 deep-seek，会破坏 CLI 与测试）
+    #[value(name = "deepseek")]
+    DeepSeek,
+}
+
+impl Provider {
+    /// 选择器前缀与提示文案使用的提供方名称
+    pub fn label(self) -> &'static str {
+        match self {
+            Provider::Maas => "MaaS",
+            Provider::Mimo => "MiMo",
+            Provider::DeepSeek => "DeepSeek",
+        }
+    }
 }
 
 /// 向内部模型发送一次 Prompt，并立即打印流式回复。
@@ -19,6 +34,9 @@ pub struct Config {
     /// MiMo 凭据，与内部 MaaS 密钥分离
     #[arg(long, env = "MIMO_API_KEY", hide_env_values = true)]
     pub mimo_api_key: Option<String>,
+    /// DeepSeek 凭据，与内部 MaaS/MiMo 密钥分离
+    #[arg(long, env = "DEEPSEEK_API_KEY", hide_env_values = true)]
+    pub deepseek_api_key: Option<String>,
 
     /// OpenAI 兼容 API 根地址，如 http://host:port/v1；也接受完整 completions 地址
     #[arg(
@@ -96,8 +114,8 @@ pub struct Config {
 
 impl Config {
     pub fn initialize(&mut self, matches: &clap::ArgMatches) {
+        use clap::parser::ValueSource;
         if self.provider == Provider::Mimo {
-            use clap::parser::ValueSource;
             if matches.value_source("base_url") != Some(ValueSource::CommandLine) {
                 self.base_url = std::env::var("MIMO_BASE_URL")
                     .unwrap_or_else(|_| "https://api.xiaomimimo.com/v1".into());
@@ -113,6 +131,21 @@ impl Config {
                     .ok()
                     .map(|s| s.split(',').map(str::to_owned).collect())
                     .unwrap_or_default();
+            }
+        } else if self.provider == Provider::DeepSeek {
+            // 固定官方端点，不提供 DEEPSEEK_BASE_URL；--base-url 仍可指向测试 mock。
+            // 非命令行来源一律覆盖，阻断 MASS_*/MIMO_* 泄漏。
+            if matches.value_source("base_url") != Some(ValueSource::CommandLine) {
+                self.base_url = "https://api.deepseek.com".into();
+            }
+            if matches.value_source("model") != Some(ValueSource::CommandLine) {
+                self.model = "deepseek-chat".into();
+            }
+            if matches.value_source("api_key") != Some(ValueSource::CommandLine) {
+                self.api_key = self.deepseek_api_key.clone();
+            }
+            if matches.value_source("fallback_models") != Some(ValueSource::CommandLine) {
+                self.fallback_models.clear();
             }
         }
     }
@@ -195,6 +228,7 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::{CommandFactory, FromArgMatches};
 
     #[test]
     fn models_url_supports_base_and_full_completion_url() {
@@ -213,5 +247,116 @@ mod tests {
                 "http://localhost/maas/v1/models"
             );
         }
+    }
+
+    #[test]
+    fn provider_cli_token_is_deepseek() {
+        // 钉死 CLI token：DeepSeek 变体必须能被 --provider deepseek 识别，
+        // 且 kebab-case 产物 deep-seek 不得泄漏（会直接终止测试进程）。
+        for token in ["maas", "mimo", "deepseek"] {
+            assert!(
+                Config::command()
+                    .try_get_matches_from(["r-agent", "--provider", token])
+                    .is_ok(),
+                "--provider {token} 必须可解析"
+            );
+        }
+        assert!(
+            Config::command()
+                .try_get_matches_from(["r-agent", "--provider", "deep-seek"])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn deepseek_initialize_applies_official_defaults_and_isolates_mass_env() {
+        // 即使测试进程环境里存在 MASS_BASE_URL/MASS_MODEL/MASS_FALLBACK_MODELS，
+        // 非命令行来源也会被官方默认覆盖——此断言即环境隔离本身。
+        let matches = Config::command()
+            .try_get_matches_from(["r-agent", "--provider", "deepseek"])
+            .unwrap();
+        let mut config = Config::from_arg_matches(&matches).unwrap();
+        config.initialize(&matches);
+        assert_eq!(config.base_url, "https://api.deepseek.com");
+        assert_eq!(config.model, "deepseek-chat");
+        assert!(config.fallback_models.is_empty());
+        assert_eq!(config.api_key, config.deepseek_api_key);
+    }
+
+    #[test]
+    fn deepseek_cli_overrides_win() {
+        let matches = Config::command()
+            .try_get_matches_from([
+                "r-agent",
+                "--provider",
+                "deepseek",
+                "--base-url",
+                "http://127.0.0.1:9/v1",
+                "--model",
+                "deepseek-reasoner",
+                "--fallback-models",
+                "deepseek-chat",
+            ])
+            .unwrap();
+        let mut config = Config::from_arg_matches(&matches).unwrap();
+        config.initialize(&matches);
+        assert_eq!(config.base_url, "http://127.0.0.1:9/v1");
+        assert_eq!(config.model, "deepseek-reasoner");
+        assert_eq!(config.fallback_models, vec!["deepseek-chat".to_owned()]);
+    }
+
+    #[test]
+    fn deepseek_api_key_maps_into_api_key() {
+        let matches = Config::command()
+            .try_get_matches_from([
+                "r-agent",
+                "--provider",
+                "deepseek",
+                "--deepseek-api-key",
+                "ds-test",
+            ])
+            .unwrap();
+        let mut config = Config::from_arg_matches(&matches).unwrap();
+        config.initialize(&matches);
+        assert_eq!(config.api_key.as_deref(), Some("ds-test"));
+    }
+
+    #[test]
+    fn deepseek_auth_uses_bearer_and_mimo_stays_api_key_header() {
+        let auth_headers = |args: &[&str]| {
+            let matches = Config::command().try_get_matches_from(args).unwrap();
+            let mut config = Config::from_arg_matches(&matches).unwrap();
+            config.initialize(&matches);
+            let request = config
+                .authenticate(reqwest::Client::new().get("http://localhost/"))
+                .build()
+                .unwrap();
+            let header = |name: &str| {
+                request
+                    .headers()
+                    .get(name)
+                    .and_then(|value| value.to_str().ok())
+                    .map(str::to_owned)
+            };
+            (header("authorization"), header("api-key"))
+        };
+        let (authorization, api_key) = auth_headers(&[
+            "r-agent",
+            "--provider",
+            "deepseek",
+            "--deepseek-api-key",
+            "ds-test",
+        ]);
+        assert_eq!(authorization.as_deref(), Some("Bearer ds-test"));
+        assert!(api_key.is_none());
+        let (authorization, api_key) = auth_headers(&[
+            "r-agent",
+            "--provider",
+            "mimo",
+            "--mimo-api-key",
+            "mimo-test",
+        ]);
+        assert_eq!(api_key.as_deref(), Some("mimo-test"));
+        assert!(authorization.is_none());
     }
 }

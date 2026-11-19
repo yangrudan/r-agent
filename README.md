@@ -221,6 +221,8 @@ cargo clippy --all-targets -- -D warnings
 cargo build --locked
 python3 tests/tui_smoke.py
 python3 tests/agent_smoke.py
+python3 tests/mimo_smoke.py
+python3 tests/deepseek_smoke.py
 ```
 
 Python 测试使用本地模拟 SSE 服务，无需真实模型或密钥。TUI 测试若安装 `pyte`，额外校验滚动后的屏幕内容。Agent 测试覆盖串行只读调用、宽容解析、两次修正上限、多调用拒绝、审批/默认拒绝、审批后文件变化、steer、后续队列、取消记录、超时和沙箱失败时不回退。内部 `DeepSeek-V4-Flash` 已实测通过“主动 read_file → 工具结果 → 再次决策回答”。
@@ -260,4 +262,18 @@ r-agent --provider mimo --model mimo-v2.6-flash '介绍一下这个项目'
 
 Token Plan 用户按官方文档使用专属地址和凭据，例如 MIMO_BASE_URL=https://token-plan-cn.xiaomimimo.com/v1。当前接入文本 Chat Completions，不包括语音和图片上传。
 
-/model 菜单同时展示当前服务模型和 MiMo 文本模型（MiMo · 前缀）；选中后切换服务地址、独立凭据及连接池。需预先设置 MIMO_API_KEY；可切回缓存的 MaaS 模型。
+/model 菜单同时展示 MaaS、MiMo、DeepSeek 三个服务的模型（MiMo · / DeepSeek · 前缀区分来源）；选中后切换服务地址、独立凭据及连接池。切到 MiMo 需预先设置 MIMO_API_KEY，切到 DeepSeek 需 DEEPSEEK_API_KEY；可随时切回缓存的其他服务模型。
+
+## DeepSeek
+
+官方文档：https://api-docs.deepseek.com/
+
+```sh
+export DEEPSEEK_API_KEY="你的 DeepSeek API Key"
+r-agent --provider deepseek
+r-agent --provider deepseek --model deepseek-reasoner --show-reasoning '介绍一下这个项目'
+```
+
+默认 API 地址为 https://api.deepseek.com，不提供 DEEPSEEK_BASE_URL（指向其他兼容服务请显式 --base-url）；默认模型 deepseek-chat，可选 deepseek-reasoner。采用 Bearer 鉴权与 max_tokens，沿用 SSE、用量统计、单步工具协议、审批及模型熔断。
+
+DEEPSEEK_API_KEY 或 --deepseek-api-key 提供密钥。选择 deepseek 时忽略 MASS_* 与 MIMO_* 环境变量，防止跨服务沿用内部密钥和模型配置。deepseek-reasoner 的思考经 delta.reasoning_content 流式接收，配 --show-reasoning 显示在标准错误；其严格 JSON 遵循偏弱，工具调用格式由客户端宽容解析与两次修正兜底，接入后建议先跑只读工具任务验证。

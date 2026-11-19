@@ -192,7 +192,7 @@ impl ModelPool {
                     json!({"model":model,"endpoint":url.as_str()}),
                 );
             }
-            notify(format!("MaaS 模型 {model} · {url}"))?;
+            notify(format!("{} 模型 {model} · {url}", config.provider.label()))?;
             let mut body = payload.cloned().map(|mut body| {
                 body["model"] = json!(model);
                 if config.provider == crate::config::Provider::Mimo {

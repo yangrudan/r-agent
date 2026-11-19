@@ -54,6 +54,7 @@ struct App {
     config: Config,
     maas_profile: Config,
     mimo_profile: Config,
+    deepseek_profile: Config,
     maas_models: Vec<String>,
     mouse_capture: bool,
     copy_draw_pending: bool,
@@ -114,15 +115,20 @@ impl App {
         let mimo_matches = Config::command().get_matches_from(["r-agent", "--provider", "mimo"]);
         let mut mimo_profile = Config::from_arg_matches(&mimo_matches).unwrap();
         mimo_profile.initialize(&mimo_matches);
-        if config.provider == crate::config::Provider::Maas {
-            maas_profile = config.clone();
-        } else {
-            mimo_profile = config.clone();
+        let deepseek_matches =
+            Config::command().get_matches_from(["r-agent", "--provider", "deepseek"]);
+        let mut deepseek_profile = Config::from_arg_matches(&deepseek_matches).unwrap();
+        deepseek_profile.initialize(&deepseek_matches);
+        match config.provider {
+            crate::config::Provider::Maas => maas_profile = config.clone(),
+            crate::config::Provider::Mimo => mimo_profile = config.clone(),
+            crate::config::Provider::DeepSeek => deepseek_profile = config.clone(),
         }
         let maas_models = vec![maas_profile.model.clone()];
         Self {
             maas_profile,
             mimo_profile,
+            deepseek_profile,
             maas_models,
             config,
             mouse_capture: true,
@@ -334,8 +340,12 @@ impl App {
                             self.maas_models = models.clone();
                             self.models = models;
                         } else {
-                            self.models =
-                                models.into_iter().map(|m| format!("MiMo · {m}")).collect();
+                            // 拉取条目用当前 provider 标签加前缀；保持在列表前部。
+                            let label = self.config.provider.label();
+                            self.models = models
+                                .into_iter()
+                                .map(|m| format!("{label} · {m}"))
+                                .collect();
                         }
                         self.merge_provider_models();
                         if let Some(state) = &mut self.picker {
@@ -736,17 +746,21 @@ impl App {
     }
 
     fn merge_provider_models(&mut self) {
-        for id in [
-            &self.mimo_profile.model.clone(),
-            &"mimo-v2.6-pro".to_owned(),
-            &"mimo-v2.6-flash".to_owned(),
+        // 注入条目一律追加在拉取条目之后（tui_smoke 依赖列表前部的顺序不变量）。
+        for (label, id) in [
+            ("MiMo", self.mimo_profile.model.clone()),
+            ("MiMo", "mimo-v2.6-pro".to_owned()),
+            ("MiMo", "mimo-v2.6-flash".to_owned()),
+            ("DeepSeek", self.deepseek_profile.model.clone()),
+            ("DeepSeek", "deepseek-chat".to_owned()),
+            ("DeepSeek", "deepseek-reasoner".to_owned()),
         ] {
-            let entry = format!("MiMo · {id}");
+            let entry = format!("{label} · {id}");
             if !self.models.contains(&entry) {
                 self.models.push(entry);
             }
         }
-        if self.config.provider == crate::config::Provider::Mimo {
+        if self.config.provider != crate::config::Provider::Maas {
             for id in &self.maas_models {
                 let entry = format!("MaaS · {id}");
                 if !self.models.contains(&entry) {
@@ -763,6 +777,8 @@ impl App {
                     (crate::config::Provider::Mimo, id.to_owned())
                 } else if let Some(id) = selected.strip_prefix("MaaS · ") {
                     (crate::config::Provider::Maas, id.to_owned())
+                } else if let Some(id) = selected.strip_prefix("DeepSeek · ") {
+                    (crate::config::Provider::DeepSeek, id.to_owned())
                 } else {
                     (self.config.provider, selected)
                 };
@@ -777,15 +793,23 @@ impl App {
                         self.status = "请先设置 MIMO_API_KEY 并重启，再选择 MiMo 模型".into();
                         return;
                     }
-                    if self.config.provider == crate::config::Provider::Maas {
-                        self.maas_profile = self.config.clone();
-                    } else {
-                        self.mimo_profile = self.config.clone();
+                    if provider == crate::config::Provider::DeepSeek
+                        && self.deepseek_profile.api_key.is_none()
+                    {
+                        self.status = "请先设置 DEEPSEEK_API_KEY 并重启，再选择 DeepSeek 模型".into();
+                        return;
                     }
-                    let profile = if provider == crate::config::Provider::Mimo {
-                        &self.mimo_profile
-                    } else {
-                        &self.maas_profile
+                    match self.config.provider {
+                        crate::config::Provider::Maas => self.maas_profile = self.config.clone(),
+                        crate::config::Provider::Mimo => self.mimo_profile = self.config.clone(),
+                        crate::config::Provider::DeepSeek => {
+                            self.deepseek_profile = self.config.clone();
+                        }
+                    }
+                    let profile = match provider {
+                        crate::config::Provider::Maas => &self.maas_profile,
+                        crate::config::Provider::Mimo => &self.mimo_profile,
+                        crate::config::Provider::DeepSeek => &self.deepseek_profile,
                     };
                     self.config.provider = provider;
                     self.config.base_url = profile.base_url.clone();
@@ -853,11 +877,10 @@ async fn event_loop(
         .expect("启动终端输入线程失败");
     loop {
         let first = if app.generation.is_some() {
-            // 生成中按 spinner 帧率（100ms/帧）定时唤醒换帧。
-            match tokio::time::timeout(Duration::from_millis(100), rx.recv()).await {
-                Ok(update) => update,
-                Err(_) => None,
-            }
+            // 生成中按 spinner 帧率（100ms/帧）定时唤醒换帧；超时仅用于换帧。
+            tokio::time::timeout(Duration::from_millis(100), rx.recv())
+                .await
+                .unwrap_or_default()
         } else {
             rx.recv().await
         };
@@ -1377,5 +1400,121 @@ mod tests {
             terminal.draw(|f| app.draw(f)).unwrap();
             app.picker = None;
         }
+    }
+
+    #[test]
+    fn merge_provider_models_lists_all_three_providers() {
+        let mut app = app();
+        app.config.provider = crate::config::Provider::Maas;
+        app.models.clear();
+        app.merge_provider_models();
+        assert!(app.models.iter().any(|m| m.starts_with("MiMo · ")));
+        assert!(app.models.iter().any(|m| m == "DeepSeek · deepseek-chat"));
+        assert!(app
+            .models
+            .iter()
+            .any(|m| m == "DeepSeek · deepseek-reasoner"));
+        // MaaS 激活时不注入 MaaS 前缀条目（拉取条目已是裸 id）
+        assert!(!app.models.iter().any(|m| m.starts_with("MaaS · ")));
+        // 离开 MaaS 后才注入已知的 MaaS 条目
+        app.config.provider = crate::config::Provider::Mimo;
+        app.merge_provider_models();
+        assert!(app.models.iter().any(|m| m.starts_with("MaaS · ")));
+    }
+
+    #[test]
+    fn merge_provider_models_appends_prefixed_entries_after_active_models() {
+        // tui_smoke 顺序不变量：拉取条目留在列表前部，注入条目只能追加。
+        let mut app = app();
+        app.models = vec!["First".into(), "Second".into()];
+        app.merge_provider_models();
+        assert_eq!(app.models[0], "First");
+        assert_eq!(app.models[1], "Second");
+        assert!(app.models.len() > 2);
+        assert!(app.models[2..].iter().all(|m| m.contains(" · ")));
+    }
+
+    #[test]
+    fn select_model_switches_to_deepseek_with_key_and_guards_without() {
+        let mut app = app();
+        app.config.provider = crate::config::Provider::Maas;
+        app.deepseek_profile.api_key = None;
+        app.models = vec!["DeepSeek · deepseek-reasoner".into()];
+        let mut state = ListState::default();
+        state.select(Some(0));
+        app.picker = Some(state);
+        app.select_model();
+        assert!(app.status.contains("DEEPSEEK_API_KEY"));
+        assert_eq!(app.config.provider, crate::config::Provider::Maas);
+        assert!(app.picker.is_some());
+
+        app.deepseek_profile.api_key = Some("ds-key".into());
+        app.select_model();
+        assert_eq!(app.config.provider, crate::config::Provider::DeepSeek);
+        assert_eq!(app.config.model, "deepseek-reasoner");
+        assert_eq!(app.config.api_key.as_deref(), Some("ds-key"));
+        assert!(app.picker.is_none());
+    }
+
+    #[test]
+    fn select_model_three_way_stash_round_trip() {
+        fn pick(app: &mut App, index: usize) {
+            let mut state = ListState::default();
+            state.select(Some(index));
+            app.picker = Some(state);
+            app.select_model();
+        }
+        let mut app = app();
+        app.config.provider = crate::config::Provider::Maas;
+        app.config.base_url = "http://maas.example".into();
+        app.config.api_key = Some("maas-key".into());
+        app.config.model = "maas-model".into();
+        app.deepseek_profile.base_url = "https://ds.example".into();
+        app.deepseek_profile.api_key = Some("ds-key".into());
+        app.mimo_profile.base_url = "https://mimo.example".into();
+        app.mimo_profile.api_key = Some("mimo-key".into());
+        app.models = vec![
+            "MaaS · maas-model".into(),
+            "DeepSeek · deepseek-chat".into(),
+            "MiMo · mimo-v2.6-pro".into(),
+        ];
+
+        // MaaS → DeepSeek：stash MaaS 槽位，载入 DeepSeek 槽位
+        pick(&mut app, 1);
+        assert_eq!(app.config.provider, crate::config::Provider::DeepSeek);
+        assert_eq!(app.config.base_url, "https://ds.example");
+        assert_eq!(app.config.api_key.as_deref(), Some("ds-key"));
+        assert_eq!(app.maas_profile.base_url, "http://maas.example");
+        assert_eq!(app.maas_profile.api_key.as_deref(), Some("maas-key"));
+
+        // DeepSeek → MiMo：切换前改动的 DeepSeek 状态必须被 stash 捕获
+        app.config.api_key = Some("ds-key-2".into());
+        pick(&mut app, 2);
+        assert_eq!(app.config.provider, crate::config::Provider::Mimo);
+        assert_eq!(app.config.base_url, "https://mimo.example");
+        assert_eq!(app.config.api_key.as_deref(), Some("mimo-key"));
+        assert_eq!(app.deepseek_profile.api_key.as_deref(), Some("ds-key-2"));
+
+        // MiMo → MaaS：回到最初槽位
+        pick(&mut app, 0);
+        assert_eq!(app.config.provider, crate::config::Provider::Maas);
+        assert_eq!(app.config.base_url, "http://maas.example");
+        assert_eq!(app.config.api_key.as_deref(), Some("maas-key"));
+    }
+
+    #[test]
+    fn update_models_prefixes_fetched_ids_with_active_provider() {
+        let mut deepseek_app = app();
+        deepseek_app.config.provider = crate::config::Provider::DeepSeek;
+        deepseek_app.update(Update::Models(Ok(vec!["alpha".into(), "beta".into()])));
+        assert_eq!(deepseek_app.models[0], "DeepSeek · alpha");
+        assert_eq!(deepseek_app.models[1], "DeepSeek · beta");
+
+        let mut maas_app = app();
+        maas_app.config.provider = crate::config::Provider::Maas;
+        maas_app.update(Update::Models(Ok(vec!["alpha".into(), "beta".into()])));
+        assert_eq!(maas_app.models[0], "alpha");
+        assert_eq!(maas_app.models[1], "beta");
+        assert_eq!(maas_app.maas_models, vec!["alpha".to_owned(), "beta".to_owned()]);
     }
 }

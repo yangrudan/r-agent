@@ -265,9 +265,10 @@ impl App {
         self.draw_brand(frame, header);
         let mut lines = vec![];
         if self.turns.is_empty() {
-            lines.push(Line::from(
-                "欢迎使用内部 MaaS。输入消息后按 Enter 发送；执行中继续输入可 steer。",
-            ));
+            lines.push(Line::from(format!(
+                "欢迎使用 {}。输入消息后按 Enter 发送；执行中继续输入可 steer。",
+                self.config.provider.label()
+            )));
             lines.push(Line::from(
                 "输入 /model 打开模型选择；Ctrl+C 连按两次退出。",
             ));

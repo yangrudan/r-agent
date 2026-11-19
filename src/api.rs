@@ -622,8 +622,7 @@ mod tests {
             &[r#"{"choices":[{"index":0,"delta":{"content":"断流"}}]}"#],
         )
         .await
-        .err()
-        .expect("断流必须报错");
+        .expect_err("断流必须报错");
         assert!(error.to_string().contains("未收到 [DONE]"), "{error:#}");
     }
 
