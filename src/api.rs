@@ -532,3 +532,306 @@ fn publish(
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser as _;
+
+    fn observation() -> StreamTrace {
+        let now = std::time::Instant::now();
+        StreamTrace {
+            trace: None,
+            started: now,
+            last: now,
+            phase: "test",
+            finished: false,
+            events: 0,
+            raw_bytes: 0,
+            reasoning_bytes: 0,
+            sample: String::new(),
+            wire: Vec::new(),
+            capture_truncated: false,
+            first_event_ms: None,
+            first_content_ms: None,
+            first_reasoning_ms: None,
+        }
+    }
+
+    async fn decode_chunks(
+        model: &str,
+        chunks: Vec<Vec<u8>>,
+    ) -> Result<(StreamReport, Vec<Delta>)> {
+        let mut config = Config::parse_from(["r-agent"]);
+        config.model = model.to_owned();
+        let mut deltas = Vec::new();
+        let report = decode_stream(
+            &config,
+            futures_util::stream::iter(chunks.into_iter().map(Ok)),
+            |delta| {
+                deltas.push(delta);
+                Ok(())
+            },
+            observation(),
+        )
+        .await?;
+        Ok((report, deltas))
+    }
+
+    async fn decode(model: &str, payloads: &[&str]) -> Result<(StreamReport, Vec<Delta>)> {
+        let chunks = payloads
+            .iter()
+            .map(|p| format!("data: {p}\n\n").into_bytes())
+            .collect();
+        decode_chunks(model, chunks).await
+    }
+
+    fn contents(deltas: &[Delta]) -> Vec<String> {
+        deltas
+            .iter()
+            .filter_map(|d| match d {
+                Delta::Content(text) => Some(text.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn content_deltas_and_finish_reason_are_reported() {
+        let (report, deltas) = decode(
+            "DeepSeek-V4-Flash",
+            &[
+                r#"{"choices":[{"index":0,"delta":{"content":"你好"}}]}"#,
+                r#"{"choices":[{"index":0,"delta":{"content":"，世界"},"finish_reason":"stop"}]}"#,
+                "[DONE]",
+            ],
+        )
+        .await
+        .unwrap();
+        assert_eq!(contents(&deltas), ["你好", "，世界"]);
+        assert_eq!(report.content_bytes, "你好，世界".len());
+        assert_eq!(report.finish_reason.as_deref(), Some("stop"));
+        assert!(report.protocol_error.is_none());
+        assert!(!report.truncated());
+    }
+
+    #[tokio::test]
+    async fn missing_done_marks_the_stream_broken() {
+        let error = decode(
+            "DeepSeek-V4-Flash",
+            &[r#"{"choices":[{"index":0,"delta":{"content":"断流"}}]}"#],
+        )
+        .await
+        .err()
+        .expect("断流必须报错");
+        assert!(error.to_string().contains("未收到 [DONE]"), "{error:#}");
+    }
+
+    #[tokio::test]
+    async fn reasoning_paths_are_normalized() {
+        let (report, deltas) = decode(
+            "Kimi-K3",
+            &[
+                r#"{"choices":[{"index":0,"delta":{"reasoning_content":"推理一"}}]}"#,
+                r#"{"choices":[{"index":0,"delta":{"reasoning":"推理二"}}]}"#,
+                r#"{"choices":[{"index":0,"delta":{"content":"答案"}}]}"#,
+                "[DONE]",
+            ],
+        )
+        .await
+        .unwrap();
+        let reasoning: Vec<String> = deltas
+            .iter()
+            .filter_map(|d| match d {
+                Delta::Reasoning(text) => Some(text.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(reasoning, ["推理一", "推理二"]);
+        assert_eq!(contents(&deltas), ["答案"]);
+        assert_eq!(report.reasoning_bytes, "推理一推理二".len());
+    }
+
+    #[tokio::test]
+    async fn native_tool_calls_reassemble_fragments() {
+        let (report, _) = decode(
+            "DeepSeek-V4-Flash",
+            &[
+                r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"read_","arguments":"{\"path\":"}}]}}]}"#,
+                r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":"file","arguments":"\"a\"}"}}]}}]}"#,
+                "[DONE]",
+            ],
+        )
+        .await
+        .unwrap();
+        let call = report.tool_call.expect("应拼出单调用");
+        assert_eq!(call.name, "read_file");
+        assert_eq!(call.arguments, json!({"path": "a"}));
+        assert!(report.protocol_error.is_none());
+    }
+
+    #[tokio::test]
+    async fn native_parallel_calls_are_rejected() {
+        let (report, _) = decode(
+            "DeepSeek-V4-Flash",
+            &[
+                r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"read_file","arguments":"{}"}},{"index":1,"id":"b","function":{"name":"list_dir","arguments":"{}"}}]}}]}"#,
+                "[DONE]",
+            ],
+        )
+        .await
+        .unwrap();
+        assert!(report.tool_call.is_none());
+        assert!(
+            report
+                .protocol_error
+                .as_deref()
+                .is_some_and(|e| e.contains("并行")),
+            "{:?}",
+            report.protocol_error
+        );
+    }
+
+    #[tokio::test]
+    async fn mixing_native_and_channel_calls_is_rejected() {
+        let (report, _) = decode(
+            "Kimi-K3",
+            &[
+                r#"{"choices":[{"index":0,"delta":{"content":"<|open|>tools<|sep|><|open|>call tool=\"read_file\" index=\"1\"<|sep|><|open|>argument key=\"path\" type=\"string\"<|sep|>a<|close|>argument<|sep|><|close|>call<|sep|><|close|>tools<|sep|>"}}]}"#,
+                r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"list_dir","arguments":"{}"}}]}}]}"#,
+                "[DONE]",
+            ],
+        )
+        .await
+        .unwrap();
+        assert!(
+            report
+                .protocol_error
+                .as_deref()
+                .is_some_and(|e| e.contains("混合")),
+            "{:?}",
+            report.protocol_error
+        );
+    }
+
+    #[tokio::test]
+    async fn usage_complete_requires_usage_after_generation() {
+        let usage = r#"{"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}"#;
+        let (late, deltas) = decode(
+            "DeepSeek-V4-Flash",
+            &[
+                r#"{"choices":[{"index":0,"delta":{"content":"hi"}}]}"#,
+                usage,
+                "[DONE]",
+            ],
+        )
+        .await
+        .unwrap();
+        assert!(late.usage_complete);
+        assert_eq!(late.completion_tokens, Some(5));
+        assert!(matches!(
+            deltas.last(),
+            Some(Delta::Usage {
+                finished: true,
+                complete: true,
+                ..
+            })
+        ));
+
+        let (early, deltas) = decode(
+            "DeepSeek-V4-Flash",
+            &[
+                usage,
+                r#"{"choices":[{"index":0,"delta":{"content":"hi"}}]}"#,
+                "[DONE]",
+            ],
+        )
+        .await
+        .unwrap();
+        assert!(!early.usage_complete);
+        assert!(matches!(
+            deltas.last(),
+            Some(Delta::Usage {
+                finished: true,
+                complete: false,
+                ..
+            })
+        ));
+    }
+
+    #[tokio::test]
+    async fn refusal_error_and_content_filter_bail() {
+        for (payload, expect) in [
+            (
+                r#"{"error":{"message":"炸了"}}"#,
+                "模型返回错误",
+            ),
+            (
+                r#"{"choices":[{"index":0,"delta":{"refusal":"我拒绝"}}]}"#,
+                "模型拒绝输出",
+            ),
+            (
+                r#"{"choices":[{"index":0,"delta":{"content":"x"},"finish_reason":"content_filter"}]}"#,
+                "模型输出被过滤",
+            ),
+        ] {
+            let error = decode("DeepSeek-V4-Flash", &[payload, "[DONE]"])
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("应报错：{payload}"));
+            assert!(error.to_string().contains(expect), "{error:#}");
+        }
+    }
+
+    #[tokio::test]
+    async fn non_streaming_shapes_fall_back_when_no_delta_content() {
+        let (report, deltas) = decode(
+            "DeepSeek-V4-Flash",
+            &[
+                r#"{"choices":[{"message":{"content":"全文内容"}}]}"#,
+                "[DONE]",
+            ],
+        )
+        .await
+        .unwrap();
+        assert_eq!(contents(&deltas), ["全文内容"]);
+        assert_eq!(report.content_bytes, "全文内容".len());
+
+        let (_, deltas) = decode("DeepSeek-V4-Flash", &[r#"{"choices":[{"text":"直出文本"}]}"#, "[DONE]"])
+            .await
+            .unwrap();
+        assert_eq!(contents(&deltas), ["直出文本"]);
+    }
+
+    /// 同一 SSE 字节流按不同网络块切分，解码结果必须一致。
+    #[tokio::test]
+    async fn byte_splitting_never_changes_the_decoding() {
+        let payloads = [
+            r#"{"choices":[{"index":0,"delta":{"reasoning_content":"想"}}]}"#,
+            r#"{"choices":[{"index":0,"delta":{"content":"你好"},"finish_reason":"stop"}]}"#,
+            r#"{"usage":{"prompt_tokens":3,"completion_tokens":2}}"#,
+            "[DONE]",
+        ];
+        let wire: Vec<u8> = payloads
+            .iter()
+            .flat_map(|p| format!("data: {p}\n\n").into_bytes())
+            .collect();
+        let whole = decode_chunks("DeepSeek-V4-Flash", vec![wire.clone()])
+            .await
+            .unwrap();
+        let per_byte = decode_chunks(
+            "DeepSeek-V4-Flash",
+            wire.iter().map(|b| vec![*b]).collect(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            format!("{:?}", whole.1),
+            format!("{:?}", per_byte.1),
+            "delta 序列不一致"
+        );
+        assert_eq!(whole.0.content_bytes, per_byte.0.content_bytes);
+        assert_eq!(whole.0.finish_reason, per_byte.0.finish_reason);
+        assert_eq!(whole.0.usage_complete, per_byte.0.usage_complete);
+    }
+}

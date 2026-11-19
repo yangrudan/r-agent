@@ -475,4 +475,116 @@ mod tests {
         decoder.finish().unwrap();
         assert_eq!(decoder.tool.unwrap().arguments["path"], "src/main.rs");
     }
+
+    fn feed(decoder: &mut Decoder, text: &str, content: &mut String, thought: &mut String) {
+        for part in decoder.push(text).unwrap() {
+            match part {
+                Piece::Content(s) => content.push_str(&s),
+                Piece::Reasoning(s) => thought.push_str(&s),
+            }
+        }
+    }
+
+    fn decode_parts(model: &str, parts: &[&str]) -> (String, String, String) {
+        let mut decoder = Decoder::new(model);
+        let mut content = String::new();
+        let mut thought = String::new();
+        for part in parts {
+            feed(&mut decoder, part, &mut content, &mut thought);
+        }
+        for part in decoder.finish().unwrap() {
+            match part {
+                Piece::Content(s) => content.push_str(&s),
+                Piece::Reasoning(s) => thought.push_str(&s),
+            }
+        }
+        let tool = serde_json::to_string(&decoder.tool).unwrap();
+        (content, thought, tool)
+    }
+
+    /// 同一条流无论怎么切分网络块，归一化输出必须一致（分块不变量）。
+    #[test]
+    fn chunking_never_changes_decoder_output() {
+        let sources = [
+            "内部思考<|close|>think<|sep|><|open|>response<|sep|>最终回答<|close|>response<|sep|><|close|>message<|sep|><|end_of_msg|>",
+            "解释 <think> 标签 </think> 混排",
+            "<|open|>response<|sep|>{\"type\":\"tool_call\",\"name\":\"write_file\",\"arguments\":{\"path\":\"a\",\"content\":\"<|open|>response<|sep|>literal\"}}<|close|>response<|sep|>",
+            "<|open|>tools<|sep|><|open|>call tool=\"read_file\" index=\"1\"<|sep|><|open|>argument key=\"path\" type=\"string\"<|sep|>src/中 文件.rs<|close|>argument<|sep|><|close|>call<|sep|><|close|>tools<|sep|>",
+            "普通回答与字面量 {\"a\":\"<|open|>response<|sep|>\"} 混排",
+        ];
+        for source in sources {
+            let whole = decode_parts("Kimi-K3", &[source]);
+            let per_char: Vec<String> = source.chars().map(|c| c.to_string()).collect();
+            let per_char: Vec<&str> = per_char.iter().map(String::as_str).collect();
+            assert_eq!(
+                whole,
+                decode_parts("Kimi-K3", &per_char),
+                "per-char 切分不一致：{source:?}"
+            );
+            let mut rng: u64 = 0x1234_5678_9ABC_DEF0;
+            for _ in 0..4 {
+                let mut parts: Vec<&str> = Vec::new();
+                let mut rest = source;
+                while !rest.is_empty() {
+                    rng ^= rng << 13;
+                    rng ^= rng >> 7;
+                    rng ^= rng << 17;
+                    let mut end = ((rng as usize) % 7 + 1).min(rest.len());
+                    while !rest.is_char_boundary(end) {
+                        end += 1;
+                    }
+                    parts.push(&rest[..end]);
+                    rest = &rest[end..];
+                }
+                assert_eq!(
+                    whole,
+                    decode_parts("Kimi-K3", &parts),
+                    "随机切分不一致：{source:?}"
+                );
+            }
+        }
+    }
+
+    /// 通道未闭合意味着调用/思考不完整，finish 必须拒绝而不是放行。
+    #[test]
+    fn unclosed_tool_or_think_channel_is_rejected() {
+        for source in [
+            "<|open|>tools<|sep|><|open|>call tool=\"read_file\" index=\"1\"<|sep|>",
+            "内部思考<|close|>think<|sep|><|open|>think<|sep|>又开了一段没闭合",
+        ] {
+            let mut decoder = Decoder::new("Kimi-K3");
+            decoder.push(source).unwrap();
+            assert!(decoder.finish().is_err(), "{source:?}");
+        }
+    }
+
+    #[test]
+    fn native_rejects_id_changes_and_invalid_finish() {
+        let mut call = NativeCall::default();
+        call.push(&json!([{"index":0,"id":"a","function":{"name":"read_file","arguments":"{}"}}]))
+            .unwrap();
+        assert!(call
+            .push(&json!([{"index":0,"id":"b","function":{"arguments":"{}"}}]))
+            .is_err());
+
+        let mut missing_name = NativeCall::default();
+        missing_name
+            .push(&json!([{"index":0,"function":{"arguments":"{}"}}]))
+            .unwrap();
+        assert!(missing_name.finish().is_err());
+
+        let mut non_object = NativeCall::default();
+        non_object
+            .push(&json!([{"index":0,"function":{"name":"read_file","arguments":"[1,2]"}}]))
+            .unwrap();
+        assert!(non_object.finish().is_err());
+
+        let mut broken = NativeCall::default();
+        broken
+            .push(&json!([{"index":0,"function":{"name":"read_file","arguments":"{\"path\":"}}]))
+            .unwrap();
+        assert!(broken.finish().is_err());
+
+        assert!(NativeCall::default().finish().unwrap().is_none());
+    }
 }

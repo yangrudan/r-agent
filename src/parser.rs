@@ -437,4 +437,103 @@ mod tests {
             assert!(parse(input).is_err(), "{input}");
         }
     }
+
+    /// Deterministic xorshift fuzz（零依赖、固定种子可重放）：
+    /// parse 在任意文本上不得 panic，且返回的工具调用必须带对象型 arguments。
+    #[test]
+    fn fuzz_parse_never_panics_and_keeps_call_shape() {
+        let seeds: [&str; 16] = [
+            "",
+            "{}",
+            "```json\n{\"type\":\"tool_call\",\"name\":\"read_file\",\"arguments\":{\"path\":\"a\"}}\n```",
+            "{\"type\":\"final\",\"content\":\"你好\"}",
+            "{\"name\":\"read_file\",\"arguments\":{\"path\":\"a\"}}",
+            "<tool_call>read_file: {\"path\":\"a\"}",
+            "<tool_call>{\"function\":{\"name\":\"list_dir\",\"arguments\":{}}}</tool_call>",
+            "<tool_call>list_dir>{\"path\":\".\"}</tool_call>",
+            "<｜DSML｜ calls><｜DSML｜ invoke name=\"read_file\"><｜DSML｜ parameter name=\"path\" string=\"true\">a</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>",
+            "先说明。\n{\"type\":\"tool_call\",\"name\":\"list_dir\",\"arguments\":{}}\n再说一句。",
+            "{\"a\":\"}\",\"b\":\"{\\\"\"}",
+            "[{\"type\":\"tool_call\",\"name\":\"a\",\"arguments\":{}}]",
+            "{\"type\":\"tool_call\",\"name\":\"a\",\"arguments\":{}}{\"type\":\"tool_call\"}",
+            "思考 ``` 不闭合 {\"type\":",
+            "emoji 🐕 和中文 {\"type\":\"tool_call\"",
+            "<think>推理</think><｜DSML｜ calls>x",
+        ];
+        let pieces: [&str; 22] = [
+            "{",
+            "}",
+            "[",
+            "]",
+            "\"",
+            "\\",
+            "`",
+            "\n",
+            "\t",
+            " ",
+            "{\"type\":\"tool_call\"",
+            "{\"type\":\"final\"",
+            "\"arguments\":",
+            "<tool_call>",
+            "</tool_call>",
+            "<｜DSML｜",
+            "calls>",
+            "</｜DSML｜ parameter>",
+            "example:",
+            "示例：",
+            "#",
+            "中",
+        ];
+        let mut rng: u64 = 0x243F_6A88_85A3_08D3;
+        let mut next = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        for round in 0..20_000u64 {
+            let mut text = String::new();
+            if next() % 2 == 0 {
+                for _ in 0..(next() % 12) {
+                    text.push_str(pieces[(next() as usize) % pieces.len()]);
+                }
+            } else {
+                let mut chars: Vec<char> =
+                    seeds[(next() as usize) % seeds.len()].chars().collect();
+                for _ in 0..(next() % 4 + 1) {
+                    let idx = if chars.is_empty() {
+                        0
+                    } else {
+                        (next() as usize) % (chars.len() + 1)
+                    };
+                    match next() % 3 {
+                        0 if !chars.is_empty() => {
+                            let at = idx.min(chars.len() - 1);
+                            chars.remove(at);
+                        }
+                        1 => {
+                            let at = idx.min(chars.len());
+                            for ch in pieces[(next() as usize) % pieces.len()].chars() {
+                                chars.insert(at, ch);
+                            }
+                        }
+                        _ if !chars.is_empty() => {
+                            let at = idx.min(chars.len() - 1);
+                            let other = (next() as usize) % chars.len();
+                            chars.swap(at, other);
+                        }
+                        _ => {}
+                    }
+                }
+                text = chars.into_iter().collect();
+            }
+            match parse(&text) {
+                Ok(Action::Tool(call)) => assert!(
+                    call.arguments.is_object(),
+                    "round {round}: arguments 必须是对象，输入 {text:?}"
+                ),
+                Ok(Action::Final(_)) | Err(_) => {}
+            }
+        }
+    }
 }
