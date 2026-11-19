@@ -93,6 +93,9 @@ pub struct Config {
         default_value = "*.zhejianglab.org,zhejianglab.org"
     )]
     pub http_allow_host: Vec<String>,
+    /// SearXNG 实例根地址；设置后启用自动执行的 web_search 工具
+    #[arg(long, env = "MASS_WEB_SEARCH_URL")]
+    pub web_search: Option<String>,
     /// 单次模型生成 token 预算（包含推理模型的思考，避免服务端默认预算过小）
     #[arg(long, default_value = "8192", value_parser = clap::value_parser!(u64).range(256..=65536))]
     pub max_tokens: u64,

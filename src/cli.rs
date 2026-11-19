@@ -44,6 +44,16 @@ pub async fn run() -> Result<()> {
     if config.replay.is_some() {
         return crate::replay::run(&config).await;
     }
+    if config.web_search.is_none() {
+        let candidate = std::env::var("R_AGENT_WEB_SEARCH_PROBE")
+            .unwrap_or_else(|_| "http://127.0.0.1:8080".into());
+        if !candidate.is_empty() {
+            if let Some(url) = crate::tools::detect_web_search(&candidate).await {
+                eprintln!("web_search 已自动启用：{url}");
+                config.web_search = Some(url);
+            }
+        }
+    }
     config.model_pool()?;
     let Some(prompt) = config.prompt.clone() else {
         return crate::tui::run(config).await;

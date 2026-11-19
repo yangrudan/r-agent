@@ -113,6 +113,17 @@ HTTP 预检在 3 秒内解析 DNS，审批面板展示完整 URL、实际协议�
 
 请求超时 10 秒、正文上限 32 KiB。重定向返回 Location、解析后的目标和白名单判断，不自动跟随；HTML 返回 `script_urls` 作为动态页面线索，也不自动抓取。模型需要读取脚本或跟进重定向时必须再发起明确请求并再次审批。这不是完整浏览器，不执行 JavaScript。
 
+可选 `web_search` 工具（Claude Code 式客户端执行）：模型发起自然语言查询，客户端请求自建 SearXNG 元搜索引擎，结果作为工具观测返回，**免审批自动执行**：
+
+```sh
+r-agent --web-search http://127.0.0.1:8080   # 或环境变量 MASS_WEB_SEARCH_URL
+docker run -d -p 8080:8080 searxng/searxng
+```
+
+实例须在 settings.yml 的 `search.formats` 中加入 `json`（未开启时返回 403）。只取 `results` 前 5 条与 `answers` 前 2 条并逐字段裁剪；查询经 DNS 预检锁定地址、无代理、不跟随重定向、10 秒超时、32 KiB 上限；仅查询词受模型控制，端点与 `/search` 路径固定。搜索结果是不可信数据；抓取结果链接正文仍需 `http_get` 走审批。
+
+未显式配置时，启动会探测 `R_AGENT_WEB_SEARCH_PROBE`（默认 http://127.0.0.1:8080），实例可用则自动启用并打印一行状态；探测失败静默保持关闭。显式 `--web-search` 跳过探测。
+
 已对用户提供的 `nhwoodpecker.zhejianglab.org` 验证 Agent 审批后通过宿主 HTTP 访问 `10.15.19.135:80` 返回 200，并获得脚本线索；不能仅凭域名判断内网/公网。
 
 ## TUI 操作
@@ -186,6 +197,7 @@ TUI 输入框上方显示当前请求消息 JSON 的大小/客户端 512 KiB 预
 | `read_file` | `path`、`start_line`（默认 1）、`end_line`（默认再读 200 行）；返回行号和 `next_line` |
 | `list_dir` | `path`（默认 `.`）；返回名称和类型，不递归展开所有内容 |
 | `grep_search` | `pattern`、`path`（默认 `.`）；Rust 正则搜索，返回路径、行号、匹配行 |
+| `web_search` | `query`；经 `--web-search` 配置的 SearXNG 查询公开网页，免审批，返回至多 5 条标题/URL/摘要与至多 2 条即时答案 |
 | `write_file` | `path`、完整 `content`；先展示全部旧/新内容的 Diff，等待 `[y/N]` |
 | `http_get` | `url`；白名单内 HTTP(S) GET，DNS 预检后审批，返回 HTTP 状态、IP、类型、正文、重定向和脚本线索 |
 | `execute_shell` | `command`；先展示准确命令、工作目录、隔离范围，等待 `[y/N]` |

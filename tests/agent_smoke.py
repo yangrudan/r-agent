@@ -12,12 +12,15 @@ import tempfile
 import termios
 import threading
 import time
+import urllib.parse
 
 ROOT = Path(__file__).resolve().parents[1]
 BIN = str(ROOT / 'target/debug/r-agent')
 seen = []
 errors = []
 get_hits = []
+search_hits = []
+probe_hits = []
 lock = threading.Lock()
 
 
@@ -30,6 +33,28 @@ class Handler(http.server.BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
+        if urllib.parse.urlsplit(self.path).path == '/search':
+            query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            assert query.get('format') == ['json'], query
+            if query.get('q') == ['r-agent test']:
+                search_hits.append(self.path)
+            else:
+                probe_hits.append(self.path)
+            payload = {
+                'query': 'r-agent test',
+                'number_of_results': 7,
+                'results': [
+                    {'title': f'Result {i}', 'url': f'http://127.0.0.1:{self.server.server_port}/page?i={i}',
+                     'content': f'snippet {i}', 'engine': 'mock'} for i in range(7)
+                ],
+                'answers': ['answer one', 'answer two', 'answer three'],
+                'unresponsive_engines': [],
+            }
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json')
+            self.end_headers()
+            self.wfile.write(json.dumps(payload).encode())
+            return
         if self.path in ('/page','/redirect'):
             get_hits.append(self.path)
             self.send_response(302 if self.path == '/redirect' else 200)
@@ -148,6 +173,24 @@ class Handler(http.server.BaseHTTPRequestHandler):
                         assert result['data']['status'] == (302 if case == 'HTTP_REDIRECT' else 200), result
                         assert result['data']['body'] == 'LOCAL_PAGE_OK'
                     answer = 'HTTP_RESULT'
+            elif case == 'WEB_SEARCH':
+                system_text = next(m['content'] for m in messages if m['role'] == 'system')
+                enabled = 'web_search:' in system_text
+                if not results:
+                    answer = tool('web_search', query='r-agent test')
+                else:
+                    result = results[-1]['result']
+                    if enabled:
+                        assert result['ok'] is True, result
+                        data = result['data']
+                        assert data['query'] == 'r-agent test', data
+                        assert len(data['results']) == 5 and len(data['answers']) == 2, data
+                        assert data['number_of_results'] == 7, data
+                        answer = 'WEB_SEARCH_OK'
+                    else:
+                        assert result['ok'] is False, result
+                        assert '未配置' in result['error'], result
+                        answer = 'WEB_SEARCH_DISABLED'
             elif case == 'BATCH':
                 answer = tool('write_file', path='bad.txt', content='bad') + tool('read_file', path='sample.txt')
             elif case == 'INCOMPLETE':
@@ -260,6 +303,8 @@ class Tui:
 server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
 server.daemon_threads = True
 threading.Thread(target=server.serve_forever, daemon=True).start()
+# 全部用例的启动探测都指向 mock，不触达本机真实 SearXNG。
+os.environ['R_AGENT_WEB_SEARCH_PROBE'] = f'http://127.0.0.1:{server.server_port}'
 try:
     with tempfile.TemporaryDirectory(prefix='r-agent-integration-') as directory:
         root = Path(directory)
@@ -315,6 +360,28 @@ try:
         before = len(get_hits)
         assert cli('HTTP_DENY').returncode == 0
         assert len(get_hits) == before
+        searches_before = len(search_hits)
+        searched = cli('WEB_SEARCH', '--web-search', f'http://127.0.0.1:{server.server_port}')
+        assert searched.returncode == 0 and 'WEB_SEARCH_OK' in searched.stdout, searched
+        assert '[y/N]' not in searched.stderr and '默认拒绝' not in searched.stderr, searched
+        assert len(search_hits) == searches_before + 1
+        detected = cli('WEB_SEARCH')
+        assert detected.returncode == 0 and 'WEB_SEARCH_OK' in detected.stdout, detected
+        assert '已自动启用' in detected.stderr, detected
+        assert len(search_hits) == searches_before + 2 and len(probe_hits) >= 1
+        disabled_before = len(search_hits)
+        os.environ['R_AGENT_WEB_SEARCH_PROBE'] = 'http://127.0.0.1:1'
+        try:
+            disabled = cli('WEB_SEARCH')
+        finally:
+            os.environ['R_AGENT_WEB_SEARCH_PROBE'] = f'http://127.0.0.1:{server.server_port}'
+        assert disabled.returncode == 0 and 'WEB_SEARCH_DISABLED' in disabled.stdout, disabled
+        assert '已自动启用' not in disabled.stderr, disabled
+        assert len(search_hits) == disabled_before
+        search_requests = [b for b in seen if b['messages'][1]['content'].startswith('WEB_SEARCH')]
+        assert any('web_search:' in b['messages'][0]['content'] for b in search_requests)
+        assert any('web_search:' not in b['messages'][0]['content'] for b in search_requests)
+        print('PASS: web_search auto-detects SearXNG at startup, explicit flag wins, disabled when unreachable, no approval prompt')
         # Correlation and spans remain valid across requests, tools and completion.
         assert all('step_id' in row and 'elapsed_ms' in row for row in lines)
         requests = [row for row in lines if row['event']=='model_request']

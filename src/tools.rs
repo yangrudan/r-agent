@@ -21,6 +21,7 @@ const FILE_LIMIT: u64 = 256 * 1024;
 pub struct Sandbox {
     pub root: PathBuf,
     pub http_hosts: Vec<String>,
+    pub web_search: Option<reqwest::Url>,
     read_roots: Vec<PathBuf>,
     explicit_files: Vec<PathBuf>,
     root_dir: std::sync::Arc<File>,
@@ -41,9 +42,25 @@ impl Sandbox {
         for host in &config.http_allow_host {
             validate_host_pattern(host)?;
         }
+        // 规范化 SearXNG 基地址：仅保留 scheme/host/port，路径固定为 /search，
+        // 查询串由 prepare 在服务端拼接（模型只提供 query）。
+        let web_search = match config.web_search.as_deref().map(basic_http_url).transpose() {
+            Ok(Some(mut url)) => {
+                url.set_query(None);
+                url.set_fragment(None);
+                url.path_segments_mut()
+                    .map_err(|_| anyhow::anyhow!("--web-search URL 无法作为基地址"))?
+                    .pop_if_empty()
+                    .push("search");
+                Some(url)
+            }
+            Ok(None) => None,
+            Err(error) => return Err(error).context("--web-search 无效"),
+        };
         Ok(Self {
             root,
             http_hosts: config.http_allow_host.clone(),
+            web_search,
             root_dir,
             read_roots,
             explicit_files: Vec::new(),
@@ -145,6 +162,12 @@ struct HttpArgs {
     url: String,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SearchArgs {
+    query: String,
+}
+
 #[derive(Debug)]
 pub enum Plan {
     Read(Value),
@@ -165,11 +188,17 @@ pub enum Plan {
         command: String,
         preview: String,
     },
+    /// 只读、免审批：preview 为 None 即落入自动执行路径。
+    WebSearch {
+        query: String,
+        url: reqwest::Url,
+        addresses: Vec<std::net::SocketAddr>,
+    },
 }
 impl Plan {
     pub fn preview(&self) -> Option<&str> {
         match self {
-            Self::Read(_) => None,
+            Self::Read(_) | Self::WebSearch { .. } => None,
             Self::Write { preview, .. }
             | Self::Shell { preview, .. }
             | Self::Http { preview, .. } => Some(preview),
@@ -180,7 +209,7 @@ impl Plan {
             Self::Write { path, .. } => path.display().to_string(),
             Self::Shell { root, .. } => format!("工作目录 {}", root.display()),
             Self::Http { url, .. } => url.to_string(),
-            Self::Read(_) => String::new(),
+            Self::Read(_) | Self::WebSearch { .. } => String::new(),
         }
     }
     pub fn is_shell(&self) -> bool {
@@ -209,7 +238,22 @@ pub fn validate(call: &ToolCall) -> Result<()> {
         "execute_shell" => {
             let _: ShellArgs = serde_json::from_value(call.arguments.clone())?;
         }
+        "web_search" => {
+            let args: SearchArgs = serde_json::from_value(call.arguments.clone())?;
+            validate_search_query(&args.query)?;
+        }
         _ => bail!("未知工具 {}", call.name),
+    }
+    Ok(())
+}
+
+fn validate_search_query(query: &str) -> Result<()> {
+    let query = query.trim();
+    if query.is_empty() {
+        bail!("web_search 查询不能为空");
+    }
+    if query.chars().count() > 500 {
+        bail!("web_search 查询过长（最多 500 字符）");
     }
     Ok(())
 }
@@ -224,6 +268,24 @@ pub fn prepare(sandbox: &Sandbox, call: &ToolCall) -> Result<Plan> {
                 addresses: Vec::new(),
                 allowed_hosts: sandbox.http_hosts.clone(),
                 preview: String::new(),
+            })
+        }
+        "web_search" => {
+            let args: SearchArgs = serde_json::from_value(call.arguments.clone())?;
+            let query = args.query.trim().to_owned();
+            validate_search_query(&query)?;
+            let template = sandbox
+                .web_search
+                .as_ref()
+                .context("web_search 未配置：启动时加 --web-search http://host:port")?;
+            let mut url = template.clone();
+            url.query_pairs_mut()
+                .append_pair("q", &query)
+                .append_pair("format", "json");
+            Ok(Plan::WebSearch {
+                query,
+                url,
+                addresses: Vec::new(),
             })
         }
         "read_file" => {
@@ -409,7 +471,7 @@ pub fn prepare(sandbox: &Sandbox, call: &ToolCall) -> Result<Plan> {
             })
         }
         _ => bail!(
-            "未知工具：{}；可用 read_file、list_dir、grep_search、write_file、execute_shell",
+            "未知工具：{}；可用 read_file、list_dir、grep_search、web_search、write_file、execute_shell",
             call.name
         ),
     }
@@ -468,6 +530,14 @@ pub async fn execute(plan: Plan, sandbox: &Sandbox) -> Result<Value> {
             allowed_hosts,
             ..
         } => http_get(url, addresses, &allowed_hosts).await,
+        Plan::WebSearch {
+            query,
+            url,
+            addresses,
+        } => {
+            let response = http_get(url, addresses, &[]).await?;
+            parse_web_search(&query, response)
+        }
         Plan::Write {
             path,
             before,
@@ -483,6 +553,58 @@ pub async fn execute(plan: Plan, sandbox: &Sandbox) -> Result<Value> {
         }
         Plan::Shell { root, command, .. } => shell(&root, &command).await,
     }
+}
+
+/// SearXNG JSON 响应解析：前 5 条结果 + 前 2 条 answers，逐字段裁剪。
+/// 截断先于解析判定；错误不回显原始正文/HTML。
+fn parse_web_search(query: &str, response: Value) -> Result<Value> {
+    let status = response
+        .get("status")
+        .and_then(Value::as_u64)
+        .unwrap_or_default();
+    if status != 200 {
+        bail!("SearXNG 返回 HTTP {status}");
+    }
+    if response.get("truncated").and_then(Value::as_bool) == Some(true) {
+        bail!("搜索结果超过 32 KiB 被截断，请缩小查询范围");
+    }
+    let body = response
+        .get("body")
+        .and_then(Value::as_str)
+        .context("SearXNG 响应缺少正文")?;
+    let parsed: Value =
+        serde_json::from_str(body).map_err(|_| anyhow::anyhow!("SearXNG 响应不是 JSON"))?;
+    let clip = |text: &str, max: usize| text.chars().take(max).collect::<String>();
+    let mut results = Vec::new();
+    for entry in parsed
+        .get("results")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .take(5)
+    {
+        results.push(json!({
+            "title": entry.get("title").and_then(Value::as_str).map(|s| clip(s, 300)).unwrap_or_default(),
+            "url": entry.get("url").and_then(Value::as_str).map(|s| clip(s, 2048)).unwrap_or_default(),
+            "content": entry.get("content").and_then(Value::as_str).map(|s| clip(s, 1000)).unwrap_or_default(),
+            "engine": entry.get("engine").and_then(Value::as_str).map(|s| clip(s, 100)).unwrap_or_default(),
+        }));
+    }
+    let answers: Vec<String> = parsed
+        .get("answers")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .take(2)
+        .filter_map(|a| a.as_str().map(|s| clip(s, 1000)))
+        .collect();
+    Ok(json!({
+        "query": query,
+        "number_of_results": parsed.get("number_of_results").and_then(Value::as_u64).unwrap_or_default(),
+        "results": results,
+        "answers": answers,
+        "status": 200,
+    }))
 }
 
 // Walk directories by descriptor with O_NOFOLLOW; rename in the same pinned directory.
@@ -612,50 +734,90 @@ fn loopback_url(raw: &str) -> Result<reqwest::Url> {
 
 /// DNS is bounded and completed before approval. Execution pins these exact addresses.
 pub async fn preflight(mut plan: Plan, trace: Option<crate::trace::Trace>) -> Result<Plan> {
-    if let Plan::Http {
-        url,
-        addresses,
-        preview,
-        ..
-    } = &mut plan
-    {
-        let host = url
-            .host_str()
-            .context("HTTP 缺少主机名")?
-            .trim_matches(['[', ']']);
-        let port = url.port_or_known_default().context("HTTP 缺少端口")?;
-        let started = std::time::Instant::now();
-        let resolved = tokio::time::timeout(
-            std::time::Duration::from_secs(3),
-            tokio::net::lookup_host((host, port)),
-        )
-        .await
-        .context("DNS 解析超过 3 秒")?
-        .with_context(|| format!("DNS 解析 {host} 失败"))?;
-        for address in resolved.take(16) {
-            if !safe_ip(address.ip()) {
-                bail!(
-                    "DNS 目标 {} 是未指定、组播或链路本地地址，拒绝访问",
-                    address.ip()
-                );
-            }
-            if !addresses.contains(&address) {
-                addresses.push(address);
-            }
+    let is_http = matches!(&plan, Plan::Http { .. });
+    let (url, addresses) = match &mut plan {
+        Plan::Http {
+            url, addresses, ..
+        } => (url, addresses),
+        Plan::WebSearch {
+            url, addresses, ..
+        } => (url, addresses),
+        _ => return Ok(plan),
+    };
+    let host = url
+        .host_str()
+        .context("HTTP 缺少主机名")?
+        .trim_matches(['[', ']'])
+        .to_owned();
+    let port = url.port_or_known_default().context("HTTP 缺少端口")?;
+    let scheme = url.scheme().to_owned();
+    let started = std::time::Instant::now();
+    let resolved = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        tokio::net::lookup_host((host.as_str(), port)),
+    )
+    .await
+    .context("DNS 解析超过 3 秒")?
+    .with_context(|| format!("DNS 解析 {host} 失败"))?;
+    for address in resolved.take(16) {
+        if !safe_ip(address.ip()) {
+            bail!(
+                "DNS 目标 {} 是未指定、组播或链路本地地址，拒绝访问",
+                address.ip()
+            );
         }
-        if addresses.is_empty() {
-            bail!("DNS 未返回可用地址");
-        }
-        let ips = addresses
-            .iter()
-            .map(|a| a.ip().to_string())
-            .collect::<Vec<_>>();
-        *preview=format!("HTTP GET 待审批\nGET {url}\n主机：{host}    端口：{port}    协议：{}\nDNS/IP：{}\n网络：r-agent 宿主；执行时锁定上述地址。\n不自动升级 HTTPS，不跟随重定向，不使用代理，不附带 API 密钥或 Cookie。\n超时 10 秒，正文上限 32 KiB。Shell 沙箱网络保持隔离。",url.scheme(),ips.join(", "));
-        if let Some(trace) = trace {
-            trace.log("http_dns",json!({"host":host,"port":port,"addresses":ips,"elapsed_ms":started.elapsed().as_millis()}));
+        if !addresses.contains(&address) {
+            addresses.push(address);
         }
     }
+    if addresses.is_empty() {
+        bail!("DNS 未返回可用地址");
+    }
+    let ips = addresses
+        .iter()
+        .map(|a| a.ip().to_string())
+        .collect::<Vec<_>>();
+    if is_http {
+        let display = url.to_string();
+        let Plan::Http { preview, .. } = &mut plan else {
+            unreachable!()
+        };
+        *preview=format!("HTTP GET 待审批\nGET {display}\n主机：{host}    端口：{port}    协议：{scheme}\nDNS/IP：{}\n网络：r-agent 宿主；执行时锁定上述地址。\n不自动升级 HTTPS，不跟随重定向，不使用代理，不附带 API 密钥或 Cookie。\n超时 10 秒，正文上限 32 KiB。Shell 沙箱网络保持隔离。",ips.join(", "));
+    }
+    if let Some(trace) = trace.as_ref() {
+        let mut data = json!({"host":host,"port":port,"addresses":ips,"elapsed_ms":started.elapsed().as_millis()});
+        if !is_http {
+            data["tool"] = json!("web_search");
+        }
+        trace.log("http_dns", data);
+    }
     Ok(plan)
+}
+
+/// 启动期尽力探测：GET {candidate}/search?q=r-agent-probe&format=json，
+/// 200 且为含 results 数组的 JSON 视为可用；任何失败静默返回 None。
+pub async fn detect_web_search(candidate: &str) -> Option<String> {
+    let mut url = basic_http_url(candidate).ok()?;
+    url.set_query(None);
+    url.path_segments_mut().ok()?.pop_if_empty().push("search");
+    url.query_pairs_mut()
+        .append_pair("q", "r-agent-probe")
+        .append_pair("format", "json");
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(std::time::Duration::from_secs(2))
+        .timeout(std::time::Duration::from_secs(3))
+        .build()
+        .ok()?;
+    let response = client.get(url).send().await.ok()?;
+    if response.status() != reqwest::StatusCode::OK {
+        return None;
+    }
+    let body = response.text().await.ok()?;
+    let parsed: Value = serde_json::from_str(&body).ok()?;
+    parsed.get("results").and_then(Value::as_array)?;
+    Some(candidate.to_owned())
 }
 
 
@@ -724,6 +886,215 @@ mod tests {
             .unwrap()
             .ends_with("/app.js"));
         server.await.unwrap();
+    }
+
+    fn search_sandbox(root: &Path, base: &str) -> Sandbox {
+        let config = Config::parse_from([
+            "r-agent",
+            "--workspace",
+            root.to_str().unwrap(),
+            "--web-search",
+            base,
+        ]);
+        Sandbox::new(&config).unwrap()
+    }
+
+    #[test]
+    fn web_search_prepare_pins_endpoint_and_blocks_query_injection() {
+        let root = tempfile::tempdir().unwrap();
+        let sandbox = search_sandbox(root.path(), "http://127.0.0.1:8888");
+        let plan = prepare(
+            &sandbox,
+            &call("web_search", json!({"query": "x&format=html#frag"})),
+        )
+        .unwrap();
+        assert!(plan.preview().is_none());
+        let Plan::WebSearch { url, addresses, .. } = plan else {
+            panic!("web_search 应产生 WebSearch 计划");
+        };
+        assert_eq!(
+            url.as_str(),
+            "http://127.0.0.1:8888/search?q=x%26format%3Dhtml%23frag&format=json"
+        );
+        assert!(addresses.is_empty());
+    }
+
+    #[test]
+    fn web_search_requires_configuration_and_valid_args() {
+        let root = tempfile::tempdir().unwrap();
+        let sandbox = sandbox(root.path());
+        let error = prepare(&sandbox, &call("web_search", json!({"query": "hi"})))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("未配置"), "{error}");
+        for arguments in [
+            json!({}),
+            json!({"query": ""}),
+            json!({"query": "   "}),
+            json!({"query": "x".repeat(501)}),
+            json!({"query": "x", "extra": 1}),
+        ] {
+            assert!(validate(&call("web_search", arguments)).is_err());
+        }
+        assert!(validate(&call("web_search", json!({"query": "正常查询"}))).is_ok());
+    }
+
+    #[test]
+    fn web_search_base_url_rejects_credentials_and_bad_urls() {
+        let root = tempfile::tempdir().unwrap();
+        for base in [
+            "http://user:pass@127.0.0.1:8888",
+            "ftp://127.0.0.1:8888",
+            "not a url",
+        ] {
+            let config = Config::parse_from([
+                "r-agent",
+                "--workspace",
+                root.path().to_str().unwrap(),
+                "--web-search",
+                base,
+            ]);
+            assert!(Sandbox::new(&config).is_err(), "{base} 应被拒绝");
+        }
+    }
+
+    #[tokio::test]
+    async fn web_search_execute_parses_and_caps_results() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = vec![0; 4096];
+            let count = stream.read(&mut request).await.unwrap();
+            let text = String::from_utf8_lossy(&request[..count]);
+            let line = text.lines().next().unwrap_or_default().to_owned();
+            assert!(line.starts_with("GET /search?q="), "{line}");
+            assert!(line.contains("format=json"), "{line}");
+            let body = json!({
+                "number_of_results": 7,
+                "results": (0..7).map(|i| json!({
+                    "title": format!("t{i}"),
+                    "url": format!("http://example.invalid/{i}"),
+                    "content": format!("c{i}"),
+                    "engine": "mock",
+                })).collect::<Vec<_>>(),
+                "answers": ["a1", "a2", "a3"],
+            })
+            .to_string();
+            let response = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            stream.write_all(response.as_bytes()).await.unwrap();
+        });
+        let root = tempfile::tempdir().unwrap();
+        let sandbox = search_sandbox(
+            root.path(),
+            &format!("http://127.0.0.1:{}", address.port()),
+        );
+        let plan = prepare(
+            &sandbox,
+            &call("web_search", json!({"query": "r-agent test"})),
+        )
+        .unwrap();
+        assert!(plan.preview().is_none());
+        let plan = preflight(plan, None).await.unwrap();
+        let value = execute(plan, &sandbox).await.unwrap();
+        assert_eq!(value["query"], "r-agent test");
+        assert_eq!(value["number_of_results"], 7);
+        assert_eq!(value["results"].as_array().unwrap().len(), 5);
+        assert_eq!(value["answers"].as_array().unwrap().len(), 2);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn web_search_execute_reports_failures_without_echoing_bodies() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let truncated_body = format!("{{\"filler\":\"{}\"}}", "a".repeat(33 * 1024));
+        for (raw, expected) in [
+            (
+                "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n".to_owned(),
+                "HTTP 403",
+            ),
+            (
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n<html>MARK</html>".to_owned(),
+                "不是 JSON",
+            ),
+            (
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{no".to_owned(),
+                "不是 JSON",
+            ),
+            (
+                format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{truncated_body}"),
+                "截断",
+            ),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = vec![0; 4096];
+                let _ = stream.read(&mut request).await;
+                stream.write_all(raw.as_bytes()).await.unwrap();
+                stream.shutdown().await.ok();
+            });
+            let root = tempfile::tempdir().unwrap();
+            let sandbox = search_sandbox(
+                root.path(),
+                &format!("http://127.0.0.1:{}", address.port()),
+            );
+            let plan = prepare(&sandbox, &call("web_search", json!({"query": "q"}))).unwrap();
+            let plan = preflight(plan, None).await.unwrap();
+            let error = execute(plan, &sandbox).await.unwrap_err().to_string();
+            assert!(error.contains(expected), "{error}");
+            assert!(!error.contains("MARK"), "{error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn web_search_probe_accepts_only_healthy_json_instances() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = vec![0; 4096];
+            let count = stream.read(&mut request).await.unwrap();
+            let text = String::from_utf8_lossy(&request[..count]);
+            let line = text.lines().next().unwrap_or_default().to_owned();
+            assert!(
+                line.starts_with("GET /search?q=r-agent-probe&format=json"),
+                "{line}"
+            );
+            let body = r#"{"results":[]}"#;
+            let response = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            stream.write_all(response.as_bytes()).await.unwrap();
+        });
+        let candidate = format!("http://127.0.0.1:{}", address.port());
+        assert_eq!(
+            detect_web_search(&candidate).await.as_deref(),
+            Some(candidate.as_str())
+        );
+        server.await.unwrap();
+
+        for raw in [
+            "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n<html>",
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{no",
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{\"results\":\"not-array\"}",
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = vec![0; 4096];
+                let _ = stream.read(&mut request).await;
+                stream.write_all(raw.as_bytes()).await.unwrap();
+            });
+            let candidate = format!("http://127.0.0.1:{}", address.port());
+            assert!(detect_web_search(&candidate).await.is_none());
+        }
+        assert!(detect_web_search("http://127.0.0.1:1").await.is_none());
+        assert!(detect_web_search("http://user:pass@127.0.0.1:8080").await.is_none());
+        assert!(detect_web_search("not a url").await.is_none());
     }
 
     #[test]
