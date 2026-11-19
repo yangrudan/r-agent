@@ -146,7 +146,7 @@ TUI 输入框上方显示当前请求消息 JSON 的大小/客户端 512 KiB 预
 
 - 每次最多 1 个工具调用；允许不调用工具直接结束。当前优先使用文本 JSON 工具协议，接收端兼容单调用 DSML、Kimi XTML、021 标签及原生流式调用，统一经过校验。
 - `parser.rs` 支持 Markdown JSON 代码块、少量外围解释，以及识别字符串/转义的括号匹配。普通讲解中提及 `tool_call`、`type:final` 或括号，不会被当成工具调用；文档标题、较长说明及明确标为示例的对象按最终说明处理。多个调用、调用数组、额外字段、错误参数和未知工具均拒绝执行。
-- 协议或参数错误会把具体报错作为系统提示回传，最多 2 次自我修正（初次尝试 + 两次修正）。文件不存在等真实工具错误作为工具观察回传，不伪装成功。
+- 协议或参数错误会把具体报错作为系统提示回传，最多 3 次自我修正（初次尝试 + 三次修正）。文件不存在等真实工具错误作为工具观察回传，不伪装成功。
 - 工具请求必须完整接收并校验后才可能执行；SSE 断流、`length`/`content_filter` 截断不会触发工具。空正文与生成截断不会消耗 JSON 修正次数，也不会作为空 assistant 记录写回模型。
 - 生成恢复会在请求副本中节选较早的大文件观察，明确标记省略内容，并保留最近一次工具观察和完整原始会话；不会凭节选伪造代码事实。请求仅包含一个开头 system 消息，客户端格式反馈合入其中并用 user 消息续接，兼容对消息顺序较严格的内部模型。
 - 进度显示具体文件与读取行范围，每次工具完成只留一条记录。恢复失败时显示正文/思考字节数、finish_reason、服务提供的 token 用量和请求大小；未提供的数据明确标注未知。
@@ -209,7 +209,7 @@ python3 tests/mimo_smoke.py
 python3 tests/deepseek_smoke.py
 ```
 
-Python 测试使用本地模拟 SSE 服务，无需真实模型或密钥。TUI 测试若安装 `pyte`，额外校验滚动后的屏幕内容。Agent 测试覆盖串行只读调用、宽容解析、两次修正上限、多调用拒绝、审批/默认拒绝、审批后文件变化、steer、后续队列、取消记录、超时和沙箱失败时不回退。内部 `DeepSeek-V4-Flash` 已实测通过“主动 read_file → 工具结果 → 再次决策回答”。
+Python 测试使用本地模拟 SSE 服务，无需真实模型或密钥。TUI 测试若安装 `pyte`，额外校验滚动后的屏幕内容。Agent 测试覆盖串行只读调用、宽容解析、三次修正上限、多调用拒绝、审批/默认拒绝、审批后文件变化、steer、后续队列、取消记录、超时和沙箱失败时不回退。内部 `DeepSeek-V4-Flash` 已实测通过“主动 read_file → 工具结果 → 再次决策回答”。
 
 ### 本次内部模型实测范围（2026-11-18）
 
@@ -260,7 +260,7 @@ r-agent --provider deepseek --model deepseek-reasoner --show-reasoning '介绍�
 
 默认 API 地址为 https://api.deepseek.com，不提供 DEEPSEEK_BASE_URL（指向其他兼容服务请显式 --base-url）；默认模型 deepseek-chat，可选 deepseek-reasoner。采用 Bearer 鉴权与 max_tokens，沿用 SSE、用量统计、单步工具协议、审批及模型熔断。
 
-DEEPSEEK_API_KEY 或 --deepseek-api-key 提供密钥。选择 deepseek 时忽略 MASS_* 与 MIMO_* 环境变量，防止跨服务沿用内部密钥和模型配置。deepseek-reasoner 的思考经 delta.reasoning_content 流式接收，配 --show-reasoning 显示在标准错误；其严格 JSON 遵循偏弱，工具调用格式由客户端宽容解析与两次修正兜底，接入后建议先跑只读工具任务验证。
+DEEPSEEK_API_KEY 或 --deepseek-api-key 提供密钥。选择 deepseek 时忽略 MASS_* 与 MIMO_* 环境变量，防止跨服务沿用内部密钥和模型配置。deepseek-reasoner 的思考经 delta.reasoning_content 流式接收，配 --show-reasoning 显示在标准错误；其严格 JSON 遵循偏弱，工具调用格式由客户端宽容解析与三次修正兜底，接入后建议先跑只读工具任务验证。
 
 ### 工具操作恢复与补偿
 
@@ -273,20 +273,14 @@ DEEPSEEK_API_KEY 或 --deepseek-api-key 提供密钥。选择 deepseek 时忽略
 
 Shell 命令可能修改多个文件或执行任意程序，无法从引擎通用地推断结果或自动补偿。对此类操作，先对账并人工确认结果。HTTP 工具当前只有 GET；它也不具备远端幂等协议。不能把本地操作日志解释成外部服务的 exactly-once 保证。
 
-### Plan 与 Autopilot（TUI）
-
-输入 `/plan 任务描述` 让当前模型只生成计划，不执行工具。r-agent 会校验计划的节点和依赖是否构成 DAG，显示节点、依赖和可选模型，并把计划保存到工作区 `.r-agent/plan.json`。计划在下次启动 TUI 时仍可使用；输入新的 `/plan` 会替换它。
-
-检查计划后输入 `/autopilot 模型1,模型2`。模型名称可从 `/model` 列表复制；不同提供方用完整名称，例如 `MiMo · mimo-v2.6-pro,DeepSeek · deepseek-chat`。每个节点分配一个所选模型，互不依赖的节点最多同时运行所选模型数个；依赖节点等待前置节点成功，失败节点的后续节点不会启动。每个节点拥有独立对话，使用已完成依赖的结果作为输入。写文件、Shell 和 HTTP 的审批仍逐项出现在 TUI；输入 `y` 批准当前一项，`n` 拒绝。Esc 可停止执行。并发节点共享工作区，文件写入会按各工具的原文件检查拒绝覆盖发生变化的内容。
-
-Autopilot 将节点进度写到 `.r-agent/autopilot.json`。如果有节点启动过，再次对同一计划输入 `/autopilot` 会停止，防止整图重复执行。核实节点结果和 `.r-agent/operations.jsonl` 后，使用 `/plan` 为剩余工作建立新计划。
-
-TUI 在宽终端采用青色标题栏、左侧像素柯基与运行状态、右侧终端输出的双栏布局；窄窗口自动收为单栏。像素柯基素材保存在 `assets/corgi-coder.png`，终端使用随项目内置的半格彩色版本。
-
 ## Plan 与 Autopilot
 
-在 TUI 中输入 `/plan 任务描述`，r-agent 会生成并展示 DAG 计划，不会执行工具。计划保存到工作区 `.r-agent/plan.json`。计划生成后会建议两个可用的 MaaS 模型。按 Enter 或输入 `y` 接受并启动；按 Tab 或输入 `n` 打开多选列表，用 ↑↓ 移动、Space 勾选、Enter 启动。也可以手动输入 `/autopilot 模型1,模型2`；无依赖的节点最多并发运行所选模型数个。
+在 TUI 中输入 `/plan 任务描述`，r-agent 会生成并展示 DAG 计划，不会执行工具；计划节点和依赖需通过 DAG 校验，计划保存到工作区 `.r-agent/plan.json`，下次启动仍可使用。计划生成后会建议两个可用的 MaaS 模型。按 Enter 或输入 `y` 接受并启动；按 Tab 或输入 `n` 打开多选列表，用 ↑↓ 移动、Space 勾选、Enter 启动。也可以手动输入 `/autopilot 模型1,模型2`，跨提供方使用 `/model` 显示的完整名称，例如 `MiMo · mimo-v2.6-pro,DeepSeek · deepseek-chat`。每个节点使用独立对话并接收已完成依赖的结果；无依赖的节点最多并发运行所选模型数个，前置节点失败时后续节点不会启动。并发节点共享工作区，文件写入按原文件状态检查，拒绝覆盖并发变化。
 
 Autopilot 自动批准一般工具调用。Shell 命令涉及 `rm`、`rmdir`、`unlink`、`shred`、`find -delete` 等删除操作时，仍需在 TUI 中输入 `y` 批准或 `n` 拒绝。Esc 会通知运行中的节点停止，并保存进度。没有副作用调用的失败节点等待 1 秒后最多自动重试一次；每个节点沿用 `--max-steps` 决策上限（默认 32），最多 8 次 Shell 调用；完全相同的工具调用连续重复超过 3 次会停止；写文件或 Shell 调用后失败的节点标为 `needs_review`，不会自动重跑。节点进度保存在 `.r-agent/autopilot.json`。停止后可用 `/autopilot resume 模型1,模型2` 恢复安全节点；如果存在 `needs_review` 或崩溃时仍为 `running` 的节点，先核实结果与操作日志，再用 `/plan` 规划剩余工作。
 
 旧版 `autopilot.json` 没有记录节点是否存在副作用，新版不会从这类记录自动恢复。先核实工具操作和目标文件，再新建只包含剩余工作的计划。
+
+## TUI 视觉布局
+
+宽终端采用青色标题栏、左侧大幅彩色像素柯基和运行状态、右侧终端输出的双栏布局；窄窗口自动收为单栏。柯基素材保存在 `assets/corgi-coder.png`，终端绘制使用项目内置的半格彩色版本。模型选择、审批和用量面板应保持文字可读、操作可见。

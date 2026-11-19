@@ -29,12 +29,50 @@ enum Update {
     Agent(u64, AgentEvent),
     Finished(u64, Outcome),
     Models(Result<Vec<String>, String>),
+    Monitor(Result<Vec<MonitorModel>, String>),
     Terminal(Event),
     Planned(u64, Result<crate::workflow::Plan, String>),
     AutoControl(u64, String, mpsc::UnboundedSender<Control>),
     AutoEvent(u64, String, AgentEvent),
     AutoNodeDone(u64, String, String, Option<String>),
     AutoDone(u64),
+}
+
+#[derive(Clone, Debug)]
+struct MonitorModel {
+    name: String,
+    availability: f64,
+    latency_ms: f64,
+}
+
+async fn fetch_monitor() -> Result<Vec<MonitorModel>> {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs() as libc::time_t;
+    let format_time = |value: libc::time_t| {
+        let mut local = std::mem::MaybeUninit::<libc::tm>::uninit();
+        let mut output = [0u8; 20];
+        // localtime_r and strftime write only into these local buffers.
+        unsafe {
+            libc::localtime_r(&value, local.as_mut_ptr());
+            let local = local.assume_init();
+            libc::strftime(output.as_mut_ptr().cast(), output.len(), c"%Y-%m-%d %H:%M:%S".as_ptr(), &local);
+        }
+        String::from_utf8_lossy(&output[..19]).into_owned()
+    };
+    let period = [format_time(now - 86_400), format_time(now)];
+    let response = reqwest::Client::new()
+        .post("http://tool.nanhu.zhejianglab.org/model-monitor/api/probe-metrics/metrics")
+        .timeout(Duration::from_secs(8))
+        .json(&serde_json::json!({"provider":"maas","period":period}))
+        .send().await?
+        .error_for_status()?
+        .json::<serde_json::Value>().await?;
+    if response["success"] != true { bail!("监控接口返回失败"); }
+    let metrics = response["data"]["metrics"].as_array().ok_or_else(|| anyhow::anyhow!("监控数据格式不正确"))?;
+    Ok(metrics.iter().filter_map(|item| Some(MonitorModel {
+        name: item["model"].as_str()?.to_owned(),
+        availability: item["availbility"].as_f64()?,
+        latency_ms: item["avgLatency"].as_f64()?,
+    })).collect())
 }
 
 struct PendingApproval {
@@ -84,6 +122,9 @@ struct App {
     mimo_profile: Config,
     deepseek_profile: Config,
     maas_models: Vec<String>,
+    monitor_models: Vec<MonitorModel>,
+    monitor_error: Option<String>,
+    monitor_task: Option<JoinHandle<()>>,
     mouse_capture: bool,
     copy_draw_pending: bool,
     selection: Option<(Position, Position)>,
@@ -141,6 +182,7 @@ impl Drop for App {
         if let Some(job) = self.model_task.take() {
             job.abort();
         }
+        if let Some(job) = self.monitor_task.take() { job.abort(); }
     }
 }
 
@@ -169,6 +211,9 @@ impl App {
             mimo_profile,
             deepseek_profile,
             maas_models,
+            monitor_models: Vec::new(),
+            monitor_error: None,
+            monitor_task: None,
             config,
             mouse_capture: true,
             copy_draw_pending: false,
@@ -380,6 +425,10 @@ impl App {
 
     fn update(&mut self, update: Update) {
         match update {
+            Update::Monitor(result) => match result {
+                Ok(models) => { self.monitor_models = models; self.monitor_error = None; }
+                Err(error) => self.monitor_error = Some(error),
+            },
             Update::Models(result) => {
                 self.loading_models = false;
                 self.model_task = None;
@@ -1161,6 +1210,14 @@ pub async fn run(config: Config) -> Result<()> {
     let (tx, mut rx) = mpsc::unbounded_channel();
     let mut app = App::new(config, tx);
     app.load_models();
+    let monitor_tx = app.tx.clone();
+    app.monitor_task = Some(tokio::spawn(async move {
+        loop {
+            let result = fetch_monitor().await.map_err(|error| format!("{error:#}"));
+            if monitor_tx.send(Update::Monitor(result)).is_err() { break; }
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        }
+    }));
     event_loop(&mut terminal, &mut app, &mut rx).await
 }
 
@@ -1560,12 +1617,17 @@ mod tests {
     #[test]
     fn showcase_layout_renders_pixel_corgi_and_terminal() {
         let mut app = app();
+        app.monitor_models = vec![MonitorModel { name: "DeepSeek-V4-Flash".into(), availability: 99.3, latency_ms: 185.0 }];
         let mut terminal = Terminal::new(TestBackend::new(120, 35)).unwrap();
         terminal.draw(|frame| app.draw(frame)).unwrap();
         let screen = screen_text(&terminal);
         assert!(screen.contains("KORGI / R-AGENT"));
         assert!(screen.contains("PROJECT STATUS"));
         assert!(screen.contains("TERMINAL OUTPUT"));
+        assert!(screen.contains("MaaS · 近24小时"));
+        assert!(screen.contains("DeepSeek-V4-Flash"));
+        assert!(screen.contains("KORGI DEV TERMINAL"));
+        assert!(screen.find("TERMINAL OUTPUT").unwrap() < screen.find("PROJECT STATUS").unwrap());
         let buffer = terminal.backend().buffer();
         let mut sprite_cells = 0;
         let mut rows = Vec::new();
@@ -1582,7 +1644,7 @@ mod tests {
                 }
             }
         }
-        assert!(sprite_cells > 100, "大屏模式应显示彩色像素柯基");
+        assert!(sprite_cells > 40, "大屏模式应显示缩小后的彩色像素柯基");
         if std::env::var_os("R_AGENT_VISUAL_PREVIEW").is_some() {
             std::fs::write("/tmp/r-agent-tui-preview.json", serde_json::to_vec(&rows).unwrap()).unwrap();
         }
