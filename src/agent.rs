@@ -886,7 +886,7 @@ async fn inner(
                         let journal = crate::operation::Journal::open(&sandbox.root)?;
                         if !matches!(plan, tools::Plan::Read(_) | tools::Plan::WebSearch { .. }) {
                             let unresolved = journal.unresolved()?;
-                            if let Some(pending) = unresolved.first() {
+                            if let Some(pending) = unresolved.iter().find(|e| e.state == "unknown" || !e.id.starts_with(&format!("{}-", std::process::id()))) {
                                 bail!("存在未确认操作 {}（{}）：请先 --reconcile-operation 或 --resolve-operation，暂不执行新的副作用工具", pending.id, pending.tool);
                             }
                         }

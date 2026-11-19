@@ -300,3 +300,11 @@ DEEPSEEK_API_KEY 或 --deepseek-api-key 提供密钥。选择 deepseek 时忽略
 - `r-agent --workspace DIR --compensate-operation ID`：补偿一个已经成功的 `write_file`，恢复原文件内容，或删除该操作新建的文件。补偿有固定 ID `compensate:ID`，崩溃后先对账同一个补偿操作，再决定是否重放。
 
 Shell 命令可能修改多个文件或执行任意程序，无法从引擎通用地推断结果或自动补偿。对此类操作，先对账并人工确认结果。HTTP 工具当前只有 GET；它也不具备远端幂等协议。不能把本地操作日志解释成外部服务的 exactly-once 保证。
+
+### Plan 与 Autopilot（TUI）
+
+输入 `/plan 任务描述` 让当前模型只生成计划，不执行工具。r-agent 会校验计划的节点和依赖是否构成 DAG，显示节点、依赖和可选模型，并把计划保存到工作区 `.r-agent/plan.json`。计划在下次启动 TUI 时仍可使用；输入新的 `/plan` 会替换它。
+
+检查计划后输入 `/autopilot 模型1,模型2`。模型名称可从 `/model` 列表复制；不同提供方用完整名称，例如 `MiMo · mimo-v2.6-pro,DeepSeek · deepseek-chat`。每个节点分配一个所选模型，互不依赖的节点最多同时运行所选模型数个；依赖节点等待前置节点成功，失败节点的后续节点不会启动。每个节点拥有独立对话，使用已完成依赖的结果作为输入。写文件、Shell 和 HTTP 的审批仍逐项出现在 TUI；输入 `y` 批准当前一项，`n` 拒绝。Esc 可停止执行。并发节点共享工作区，文件写入会按各工具的原文件检查拒绝覆盖发生变化的内容。
+
+Autopilot 将节点进度写到 `.r-agent/autopilot.json`。如果有节点启动过，再次对同一计划输入 `/autopilot` 会停止，防止整图重复执行。核实节点结果和 `.r-agent/operations.jsonl` 后，使用 `/plan` 为剩余工作建立新计划。

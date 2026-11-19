@@ -30,6 +30,11 @@ enum Update {
     Finished(u64, Outcome),
     Models(Result<Vec<String>, String>),
     Terminal(Event),
+    Planned(u64, Result<crate::workflow::Plan, String>),
+    AutoControl(u64, String, mpsc::UnboundedSender<Control>),
+    AutoEvent(u64, String, AgentEvent),
+    AutoNodeDone(u64, String, String, Option<String>),
+    AutoDone(u64),
 }
 
 struct PendingApproval {
@@ -67,6 +72,8 @@ const COMMANDS: &[&str] = &[
     "/next",
     "/mouse",
     "/trace",
+    "/plan",
+    "/autopilot",
     "/quit",
 ];
 
@@ -114,6 +121,12 @@ struct App {
     request_id: u64,
     exit_armed_at: Option<Instant>,
     model_task: Option<JoinHandle<()>>,
+    plan: Option<crate::workflow::Plan>,
+    auto_controls: std::collections::HashMap<String, mpsc::UnboundedSender<Control>>,
+    auto_approvals: std::collections::VecDeque<(String, u64, String, String, String)>,
+    active_auto_approval: Option<String>,
+    workflow_active: bool,
+    planning_active: bool,
 }
 
 impl Drop for App {
@@ -146,6 +159,7 @@ impl App {
             crate::config::Provider::DeepSeek => deepseek_profile = config.clone(),
         }
         let maas_models = vec![maas_profile.model.clone()];
+        let saved_plan = crate::workflow::Plan::load(&config.workspace).ok().flatten();
         Self {
             maas_profile,
             mimo_profile,
@@ -190,6 +204,12 @@ impl App {
             request_id: 0,
             exit_armed_at: None,
             model_task: None,
+            plan: saved_plan,
+            auto_controls: std::collections::HashMap::new(),
+            auto_approvals: std::collections::VecDeque::new(),
+            active_auto_approval: None,
+            workflow_active: false,
+            planning_active: false,
         }
     }
 
@@ -468,6 +488,49 @@ impl App {
                     AgentEvent::ApprovalClosed => self.approval = None,
                 }
             }
+            Update::AutoControl(id, node, control) if id == self.request_id => { self.auto_controls.insert(node, control); }
+            Update::AutoEvent(id, node, event) if id == self.request_id => {
+                match event {
+                    AgentEvent::Approval { token, tool, target, preview } => {
+                        self.auto_approvals.push_back((node, token, tool, target, preview));
+                        self.show_next_auto_approval();
+                    }
+                    AgentEvent::Status(text) => self.status = format!("节点 {node}：{text}"),
+                    _ => {}
+                }
+            }
+            Update::AutoNodeDone(id, node, answer, error) if id == self.request_id => {
+                self.auto_controls.remove(&node);
+                self.auto_approvals.retain(|(pending, _, _, _, _)| pending != &node);
+                if let Some(turn) = self.turns.last_mut() {
+                    turn.content.push_str(&format!("\n[{node}] {}\n", if let Some(error) = error { format!("失败：{error}") } else { answer }));
+                }
+            }
+            Update::AutoDone(id) if id == self.request_id => {
+                self.workflow_active = false;
+                self.generation = None; self.controls = None; self.auto_controls.clear();
+                self.auto_approvals.clear(); self.active_auto_approval = None; self.approval = None;
+                self.status = "Autopilot 已结束；节点结果见上方".into();
+            }
+            Update::Planned(id, result) if self.generation.is_some() && id == self.request_id => {
+                self.planning_active = false;
+                self.generation = None;
+                self.controls = None;
+                match result {
+                    Ok(plan) => {
+                        let save_error = plan.save(&self.config.workspace).err().map(|e| e.to_string());
+                        let choices = if self.models.is_empty() { self.config.model.clone() } else { self.models.join(", ") };
+                        let text = format!("{}\n可选模型：{}\n输入 /autopilot 模型1,模型2 开始。", plan.display(), choices);
+                        self.plan = Some(plan);
+                        if let Some(turn) = self.turns.last_mut() { turn.content = text; }
+                        self.status = save_error.map_or_else(|| "计划已生成；用 /autopilot 模型1,模型2 执行，或 /plan 新任务 重新规划".into(), |e| format!("计划已生成，但保存失败：{e}"));
+                    }
+                    Err(error) => {
+                        if let Some(turn) = self.turns.last_mut() { turn.note = error.clone(); }
+                        self.status = format!("计划生成失败：{error}");
+                    }
+                }
+            }
             Update::Finished(id, outcome) if self.generation.is_some() && id == self.request_id => {
                 self.generation = None;
                 self.phase = None;
@@ -580,6 +643,9 @@ impl App {
         let input = self.input.trim().to_owned();
         if let Some(approval) = &self.approval {
             if input.is_empty() || matches!(input.to_ascii_lowercase().as_str(), "y" | "n") {
+                if let Some(node) = self.active_auto_approval.take() {
+                    if let Some(tx) = self.auto_controls.get(&node) { let _ = tx.send(Control::Approve { token: approval.token, allow: input.eq_ignore_ascii_case("y") }); }
+                }
                 if let Some(tx) = &self.controls {
                     let _ = tx.send(Control::Approve {
                         token: approval.token,
@@ -601,6 +667,7 @@ impl App {
                     turn.note.push_str(&format!("{label}\n"));
                 }
                 self.approval = None;
+                self.show_next_auto_approval();
                 self.reset_input();
                 self.status = label;
                 return false;
@@ -611,6 +678,49 @@ impl App {
         }
         if input == "/quit" || input == "/exit" {
             return true;
+        }
+        if input == "/plan" { self.status = "用法：/plan 任务描述".into(); return false; }
+        if input == "/autopilot" { self.status = "用法：/autopilot 模型1,模型2；用 /model 查看可选模型".into(); return false; }
+        if let Some(models) = input.strip_prefix("/autopilot ") {
+            if self.generation.is_some() { self.status = "请等待当前任务结束".into(); return false; }
+            let Some(plan) = self.plan.clone() else { self.status = "请先用 /plan 任务描述 生成计划".into(); return false; };
+            let selections: Vec<_> = models.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
+            if selections.is_empty() { self.status = "请选择至少一个模型".into(); return false; }
+            let mut configs = Vec::new();
+            for selection in selections {
+                let Some(config) = self.config_for_model(selection) else { self.status = format!("模型 {selection} 不在可选列表；用 /model 查看"); return false; };
+                configs.push(config);
+            }
+            match crate::workflow::Progress::load(&self.config.workspace) {
+                Ok(Some(progress)) if serde_json::to_value(&progress.plan).ok() == serde_json::to_value(&plan).ok() && !progress.nodes.is_empty() => {
+                    self.status = "该计划已有执行记录；先核实节点结果和操作日志，再用 /plan 规划剩余工作".into(); return false;
+                }
+                Err(error) => { self.status = format!("读取 Autopilot 进度失败：{error}"); return false; }
+                _ => {}
+            }
+            self.remember_input(&input); self.reset_input();
+            self.turns.push(Turn { prompt: format!("Autopilot：{}", plan.goal), model: configs.iter().map(|c| c.model.as_str()).collect::<Vec<_>>().join(", "), ..Turn::default() });
+            self.request_id += 1; let id = self.request_id; let tx = self.tx.clone();
+            self.status = "Autopilot 正在按 DAG 执行".into();
+            self.workflow_active = true;
+            self.generation = Some(tokio::spawn(async move { run_autopilot(plan, configs, tx, id).await; }));
+            return false;
+        }
+        if let Some(task) = input.strip_prefix("/plan ") {
+            if self.generation.is_some() { self.status = "请等待当前任务结束".into(); return false; }
+            if task.trim().is_empty() { self.status = "用法：/plan 任务描述".into(); return false; }
+            self.plan = None;
+            self.remember_input(&input); self.reset_input();
+            self.turns.push(Turn { prompt: input.clone(), model: self.config.model.clone(), ..Turn::default() });
+            self.request_id += 1; let id = self.request_id;
+            let tx = self.tx.clone(); let config = self.config.clone(); let task = task.to_owned();
+            self.status = "正在生成 DAG 计划".into();
+            self.planning_active = true;
+            self.generation = Some(tokio::spawn(async move {
+                let result = crate::workflow::create(&config, &task).await.map_err(|e| format!("{e:#}"));
+                let _ = tx.send(Update::Planned(id, result));
+            }));
+            return false;
         }
         if input == "/model" {
             if self.approval.is_some() {
@@ -689,6 +799,8 @@ impl App {
             self.reset_input();
             self.turns.clear();
             self.history.clear();
+            self.plan = None;
+            let _ = std::fs::remove_file(self.config.workspace.join(".r-agent/plan.json"));
             self.request_id += 1; // New empty context; session usage remains in the ledger.
             self.context = None;
             self.stats_open = false;
@@ -707,6 +819,27 @@ impl App {
         self.reset_input();
         self.start(input);
         false
+    }
+
+    fn config_for_model(&self, selection: &str) -> Option<Config> {
+        let (provider, model) = if let Some(m) = selection.strip_prefix("MiMo · ") { (crate::config::Provider::Mimo, m) }
+            else if let Some(m) = selection.strip_prefix("DeepSeek · ") { (crate::config::Provider::DeepSeek, m) }
+            else if let Some(m) = selection.strip_prefix("MaaS · ") { (crate::config::Provider::Maas, m) }
+            else { (self.config.provider, selection) };
+        if !self.models.iter().any(|m| m == selection || m.ends_with(&format!(" · {selection}"))) && selection != self.config.model { return None; }
+        let mut config = match provider { crate::config::Provider::Maas => self.maas_profile.clone(), crate::config::Provider::Mimo => self.mimo_profile.clone(), crate::config::Provider::DeepSeek => self.deepseek_profile.clone() };
+        config.model = model.to_owned(); config.fallback_models.clear();
+        if provider != crate::config::Provider::Maas && config.api_key.is_none() { return None; }
+        Some(config)
+    }
+
+    fn show_next_auto_approval(&mut self) {
+        if self.approval.is_some() { return; }
+        if let Some((node, token, tool, target, preview)) = self.auto_approvals.pop_front() {
+            self.active_auto_approval = Some(node.clone());
+            self.approval = Some(PendingApproval { token, tool, target, preview, scroll: 0, max_scroll: 0 });
+            self.status = format!("节点 {node} 待审批 [y/N]");
+        }
     }
 
     fn remember_input(&mut self, input: &str) {
@@ -762,15 +895,23 @@ impl App {
     }
 
     fn cancel(&mut self) {
-        if self.generation.is_some() {
-            if let Some(tx) = &self.controls {
-                let _ = tx.send(Control::Cancel);
-            }
-            self.stopping = true;
+        if self.generation.is_none() { return; }
+        if self.workflow_active || self.planning_active {
+            if let Some(job) = self.generation.take() { job.abort(); }
+            self.workflow_active = false;
+            self.planning_active = false;
+            self.auto_controls.clear();
+            self.auto_approvals.clear();
+            self.active_auto_approval = None;
             self.approval = None;
-            self.queued.clear();
-            self.status = "正在停止；等待执行记录保存，不会回滚已经发生的变更".into();
+            self.status = "已停止；进行中的节点需要核实后再规划".into();
+            return;
         }
+        if let Some(tx) = &self.controls { let _ = tx.send(Control::Cancel); }
+        self.stopping = true;
+        self.approval = None;
+        self.queued.clear();
+        self.status = "正在停止；等待执行记录保存，不会回滚已经发生的变更".into();
     }
 
     fn merge_provider_models(&mut self) {
@@ -877,7 +1018,7 @@ impl App {
             return false;
         };
         match command {
-            "/read" | "/steer" | "/next" => {
+            "/read" | "/steer" | "/next" | "/plan" | "/autopilot" => {
                 self.picker = None;
                 self.reset_input();
                 self.insert_input(&format!("{command} "));
@@ -1756,4 +1897,65 @@ mod tests {
         assert!(cli.config.trace_file.is_none());
         assert!(cli.status.contains("已关闭"));
     }
+}
+
+async fn run_autopilot(plan: crate::workflow::Plan, configs: Vec<Config>, tx: mpsc::UnboundedSender<Update>, run_id: u64) {
+    use std::collections::{HashMap, HashSet};
+    let root = configs[0].workspace.clone();
+    let mut progress = crate::workflow::Progress { plan: plan.clone(), nodes: HashMap::new() };
+    if let Err(error) = progress.save(&root) { let _ = tx.send(Update::AutoNodeDone(run_id, "workflow".into(), String::new(), Some(format!("保存进度失败：{error}")))); let _ = tx.send(Update::AutoDone(run_id)); return; }
+    let mut done: HashMap<String, Result<String, String>> = HashMap::new();
+    let mut started = HashSet::new();
+    let mut running = tokio::task::JoinSet::new();
+    let mut next_model = 0usize;
+    while done.len() < plan.nodes.len() {
+        for node in &plan.nodes {
+            if started.contains(&node.id) || done.contains_key(&node.id) { continue; }
+            if node.depends_on.iter().any(|dep| done.get(dep).is_some_and(|r| r.is_err())) {
+                done.insert(node.id.clone(), Err("依赖节点失败".into()));
+                let _ = tx.send(Update::AutoNodeDone(run_id, node.id.clone(), String::new(), Some("依赖节点失败".into())));
+                continue;
+            }
+            if !node.depends_on.iter().all(|dep| done.get(dep).is_some_and(|r| r.is_ok())) { continue; }
+            if running.len() >= configs.len() { break; }
+            let config = configs[next_model % configs.len()].clone(); next_model += 1;
+            let node_id = node.id.clone();
+            let deps = node.depends_on.iter().filter_map(|dep| done.get(dep).and_then(|r| r.as_ref().ok()).map(|r| format!("{dep}: {r}"))).collect::<Vec<_>>().join("\n");
+            let prompt = format!("目标：{}\n当前 DAG 节点 {}：{}\n已完成依赖结果：\n{}\n只完成当前节点；不要执行其他节点的工作。", plan.goal, node.id, node.task, deps);
+            let task_tx = tx.clone(); let (control_tx, control_rx) = mpsc::unbounded_channel();
+            let _ = tx.send(Update::AutoControl(run_id, node_id.clone(), control_tx));
+            progress.nodes.insert(node_id.clone(), crate::workflow::NodeProgress { state: "running".into(), result: None, model: Some(config.model.clone()) });
+            if let Err(error) = progress.save(&root) { let _ = tx.send(Update::AutoNodeDone(run_id, node_id, String::new(), Some(format!("保存进度失败：{error}")))); let _ = tx.send(Update::AutoDone(run_id)); return; }
+            started.insert(node_id.clone());
+            running.spawn(async move {
+                let outcome = agent::run(config, Vec::new(), prompt, control_rx, |event| { let _ = task_tx.send(Update::AutoEvent(run_id, node_id.clone(), event)); }).await;
+                let answer = outcome.history.iter().rev().find_map(|message| if let Message::Assistant(text) = message { Some(text.clone()) } else { None }).unwrap_or_default();
+                let error = outcome.error.or_else(|| outcome.cancelled.then(|| "已取消".into()));
+                (node_id, answer, error)
+            });
+        }
+        if running.is_empty() {
+            for node in &plan.nodes {
+                if !done.contains_key(&node.id) {
+                    done.insert(node.id.clone(), Err("依赖未完成".into()));
+                    let _ = tx.send(Update::AutoNodeDone(run_id, node.id.clone(), String::new(), Some("依赖未完成".into())));
+                }
+            }
+            break;
+        }
+        match running.join_next().await {
+            Some(Ok((node, answer, error))) => {
+                let _ = tx.send(Update::AutoNodeDone(run_id, node.clone(), answer.clone(), error.clone()));
+                progress.nodes.insert(node.clone(), crate::workflow::NodeProgress { state: if error.is_some() { "failed" } else { "succeeded" }.into(), result: Some(error.clone().unwrap_or_else(|| answer.clone())), model: None });
+                if let Err(save_error) = progress.save(&root) { let _ = tx.send(Update::AutoNodeDone(run_id, "workflow".into(), String::new(), Some(format!("保存进度失败：{save_error}")))); break; }
+                done.insert(node, error.map_or(Ok(answer), Err));
+            }
+            Some(Err(error)) => {
+                let _ = tx.send(Update::AutoNodeDone(run_id, "worker".into(), String::new(), Some(error.to_string())));
+                break;
+            }
+            None => break,
+        }
+    }
+    let _ = tx.send(Update::AutoDone(run_id));
 }

@@ -14,6 +14,7 @@ mod tools;
 mod trace;
 mod tui;
 mod usage;
+mod workflow;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
