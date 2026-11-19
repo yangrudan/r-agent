@@ -1452,6 +1452,16 @@ mod tests {
     }
 
     #[test]
+    fn autopilot_does_not_count_install_instructions_as_a_completed_run() {
+        let answer = "在能联网的环境里安装依赖后运行即可自检：\n预期输出 Hello。\n✅ 测试通过。\n如果你希望，我可以增加 fallback。";
+        assert!(incomplete_autopilot_result("运行 LangGraph demo", answer, &[]).is_some());
+        assert!(incomplete_autopilot_result("设计 demo", "AUTOPILOT_BLOCKED: 缺少依赖", &[]).is_some());
+        let history = vec![Message::tool_result("execute_shell", crate::message::ToolOutcome::Success(json!({"exit_code":0,"stdout":"ok"})))];
+        assert!(incomplete_autopilot_result("运行 LangGraph demo", "实际运行并验证：成功", &history).is_none());
+        assert!(incomplete_autopilot_result("运行 LangGraph demo", "预期输出如下，测试通过", &[]).is_some());
+    }
+
+    #[test]
     fn autopilot_approves_regular_tools_and_prompts_for_rm() {
         let mut app = app();
         let (tx, mut rx) = mpsc::unbounded_channel();
@@ -2178,6 +2188,26 @@ mod tests {
     }
 }
 
+fn incomplete_autopilot_result(task: &str, answer: &str, history: &[Message]) -> Option<String> {
+    let text = answer.trim();
+    if let Some(reason) = text.strip_prefix("AUTOPILOT_BLOCKED:") {
+        return Some(format!("节点受阻：{}", reason.trim()));
+    }
+    if ["若需要你确认", "需要你确认", "请确认取舍", "在能联网的环境里安装", "安装依赖后运行即可", "无法在当前环境运行"].iter().any(|phrase| text.contains(phrase)) {
+        return Some("节点只给出后续建议或待确认方案，尚未完成目标".into());
+    }
+    let has_successful_run = history.iter().any(|message| matches!(message,
+        Message::ToolResult { name, outcome: crate::message::ToolOutcome::Success(data) }
+            if name == "execute_shell" && data["exit_code"].as_i64() == Some(0)
+    ));
+    let task = task.trim_start();
+    if ["运行", "执行", "测试", "验证"].iter().any(|prefix| task.starts_with(prefix))
+        && !has_successful_run && (text.contains("预期输出") || text.contains("运行即可") || text.contains("测试通过")) {
+        return Some("节点要求实际运行，但没有成功的 Shell 执行记录".into());
+    }
+    None
+}
+
 fn requires_manual_approval(tool: &str, preview: &str) -> bool {
     if tool != "execute_shell" { return false; }
     static DELETION: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
@@ -2261,11 +2291,17 @@ async fn run_autopilot(
                 let answer = outcome.history.iter().rev().find_map(|message| {
                     if let Message::Assistant(text) = message { Some(text.clone()) } else { None }
                 }).unwrap_or_default();
-                let error = outcome.error.or_else(|| outcome.cancelled.then(|| "已取消".into()));
+                let mut error = outcome.error.or_else(|| outcome.cancelled.then(|| "已取消".into()));
+                if error.is_none() {
+                    if let Some(task) = plan.nodes.iter().find(|candidate| candidate.id == node).map(|candidate| candidate.task.as_str()) {
+                        error = incomplete_autopilot_result(task, &answer, &outcome.history);
+                    }
+                }
                 let had_side_effect = outcome.history.iter().any(|message| matches!(message,
                     Message::ToolResult { name, .. } if name == "write_file" || name == "execute_shell"
                 ));
-                if error.is_some() && !*cancelled.borrow() && !had_side_effect && attempts.get(&node).copied().unwrap_or(0) < 2 {
+                let explicit_block = error.as_deref().is_some_and(|message| message.starts_with("节点受阻："));
+                if error.is_some() && !explicit_block && !*cancelled.borrow() && !had_side_effect && attempts.get(&node).copied().unwrap_or(0) < 2 {
                     started.remove(&node);
                     progress.nodes.insert(node.clone(), crate::workflow::NodeProgress { state: "retrying".into(), result: error, model: None });
                     if let Err(save_error) = progress.save(&root) {
@@ -2276,7 +2312,7 @@ async fn run_autopilot(
                     tokio::time::sleep(Duration::from_secs(1)).await;
                     continue;
                 }
-                let state = if error.is_some() && had_side_effect { "needs_review" } else if *cancelled.borrow() { "stopped" } else if error.is_some() { "failed" } else { "succeeded" };
+                let state = if error.is_some() && had_side_effect { "needs_review" } else if *cancelled.borrow() { "stopped" } else if explicit_block { "blocked" } else if error.is_some() { "failed" } else { "succeeded" };
                 let detail = error.clone().unwrap_or_else(|| answer.clone());
                 progress.nodes.insert(node.clone(), crate::workflow::NodeProgress { state: state.into(), result: Some(detail.clone()), model: None });
                 if let Err(save_error) = progress.save(&root) {

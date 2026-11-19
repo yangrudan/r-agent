@@ -320,7 +320,7 @@ try:
             result = cli(case)
             assert result.returncode == 0 and 'READ_OK' in result.stdout, (case, result)
         assert len([b for b in seen if b['messages'][1]['content'] == 'REPAIR']) == 3
-        for case, count in [('BATCH', 3), ('LOOP', 4)]:
+        for case, count in [('BATCH', 4), ('LOOP', 4)]:
             result = cli(case)
             assert result.returncode != 0, result
             assert len([b for b in seen if b['messages'][1]['content'] == case]) == count
