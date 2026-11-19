@@ -81,6 +81,10 @@ def send(text):
 
 try:
     pump(0.5)
+    send('/')
+    pump(0.3)
+    assert b'/steer' in output and b'/usage' in output, 'slash command popup was not displayed'
+    send('\x15')  # Ctrl+U resets input and closes the popup
     send('/model\r')
     assert b'Second' in output, 'live /models results were not displayed'
     send('\x1b[B')  # Down

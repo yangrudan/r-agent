@@ -68,7 +68,6 @@ impl App {
             ),
             "≥ 表示已知下界；中断、缺失用量均不记作 0。".into(),
             "上下文JSON字节不是token数，也不是模型窗口上限。".into(),
-            "/clear 清上下文但保留本进程实际用量，重启后清零。".into(),
         ]);
         let base = Style::new().fg(Color::White).bg(Color::Rgb(18, 18, 18));
         let block = Block::bordered()
@@ -269,9 +268,7 @@ impl App {
                 "欢迎使用 {}。输入消息后按 Enter 发送；执行中继续输入可 steer。",
                 self.config.provider.label()
             )));
-            lines.push(Line::from(
-                "输入 /model 打开模型选择；Ctrl+C 连按两次退出。",
-            ));
+            lines.push(Line::from("Ctrl+C 连按两次退出。"));
         }
         for turn in &self.turns {
             lines.push(Line::from("你".green().bold()));
@@ -376,7 +373,7 @@ impl App {
                             self.run_at.elapsed().as_secs_f64(), self.status)
                     } else { self.status.clone() }),
                 Line::from(
-                    "F2 原生拖选/右键复制 · /usage 用量 · /model 模型 · /clear 清空 · Ctrl+R 思考 · 滚轮/Shift+↑↓ 滚动 · Ctrl+C 连按两次退出",
+                    "F2 原生拖选/右键复制 · Ctrl+R 思考 · 滚轮/Shift+↑↓ 滚动 · Ctrl+C 连按两次退出",
                 )
                 .dark_gray(),
             ]),
@@ -391,7 +388,33 @@ impl App {
                 frame.area().bottom().saturating_sub(header.bottom()),
             );
             let width = area.width.min(66);
-            let height = area.height.min((self.models.len().max(1) + 4) as u16);
+            let (items, title): (Vec<ListItem>, &str) = match self.picker_kind {
+                PickerKind::Commands => (
+                    COMMANDS.iter().map(|c| ListItem::new(*c)).collect(),
+                    " 命令 · ↑↓ Enter · Esc 关闭 ",
+                ),
+                PickerKind::Models => (
+                    if self.models.is_empty() {
+                        vec![ListItem::new(if self.loading_models {
+                            "正在加载 …"
+                        } else {
+                            "加载失败，Esc 关闭后 /model 重试"
+                        })]
+                    } else {
+                        self.models
+                            .iter()
+                            .map(|m| {
+                                ListItem::new(format!(
+                                    "{} {m}",
+                                    if m == &self.config.model { "●" } else { " " }
+                                ))
+                            })
+                            .collect()
+                    },
+                    " 选择模型 · ↑↓ Enter · Esc 关闭 ",
+                ),
+            };
+            let height = area.height.min((items.len().max(1) + 4) as u16);
             let popup = Rect::new(
                 area.x + (area.width - width) / 2,
                 area.y + (area.height - height) / 2,
@@ -399,25 +422,8 @@ impl App {
                 height,
             );
             frame.render_widget(Clear, popup);
-            let items: Vec<ListItem> = if self.models.is_empty() {
-                vec![ListItem::new(if self.loading_models {
-                    "正在加载 …"
-                } else {
-                    "加载失败，Esc 关闭后 /model 重试"
-                })]
-            } else {
-                self.models
-                    .iter()
-                    .map(|m| {
-                        ListItem::new(format!(
-                            "{} {m}",
-                            if m == &self.config.model { "●" } else { " " }
-                        ))
-                    })
-                    .collect()
-            };
             let list = List::new(items)
-                .block(Block::bordered().title(" 选择模型 · ↑↓ Enter · Esc 关闭 "))
+                .block(Block::bordered().title(title))
                 .highlight_style(Style::new().bg(Color::DarkGray).fg(Color::Cyan))
                 .highlight_symbol("❯ ");
             frame.render_stateful_widget(list, popup, state);

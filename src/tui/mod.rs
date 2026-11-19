@@ -50,6 +50,26 @@ struct Turn {
     note: String,
 }
 
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+enum PickerKind {
+    #[default]
+    Models,
+    Commands,
+}
+
+/// 输入 / 弹出的命令列表；纯命令名，带参命令选中后填入前缀继续输入。
+const COMMANDS: &[&str] = &[
+    "/model",
+    "/usage",
+    "/clear",
+    "/read",
+    "/steer",
+    "/next",
+    "/mouse",
+    "/trace",
+    "/quit",
+];
+
 struct App {
     config: Config,
     maas_profile: Config,
@@ -79,6 +99,7 @@ struct App {
     history: Vec<Message>,
     models: Vec<String>,
     picker: Option<ListState>,
+    picker_kind: PickerKind,
     loading_models: bool,
     status: String,
     scroll_back: u16,
@@ -154,8 +175,9 @@ impl App {
             history: Vec::new(),
             models: Vec::new(),
             picker: None,
+            picker_kind: PickerKind::default(),
             loading_models: false,
-            status: "输入消息开始对话，/model 选择模型，/help 查看帮助".into(),
+            status: "输入消息开始对话，输入 / 查看全部命令".into(),
             scroll_back: 0,
             max_scroll: 0,
             chat_area: Rect::default(),
@@ -348,13 +370,17 @@ impl App {
                                 .collect();
                         }
                         self.merge_provider_models();
-                        if let Some(state) = &mut self.picker {
-                            state.select(Some(
-                                self.models
-                                    .iter()
-                                    .position(|m| m == &self.config.model)
-                                    .unwrap_or(0),
-                            ));
+                        // 只回填模型弹窗的选中项；命令弹窗的选中不能被打乱的
+                        // 启动期 /models 拉取劫持。
+                        if self.picker_kind == PickerKind::Models {
+                            if let Some(state) = &mut self.picker {
+                                state.select(Some(
+                                    self.models
+                                        .iter()
+                                        .position(|m| m == &self.config.model)
+                                        .unwrap_or(0),
+                                ));
+                            }
                         }
                         self.status = format!("已加载 {} 个模型", self.models.len());
                     }
@@ -600,6 +626,7 @@ impl App {
                     .position(|m| m == &self.config.model)
                     .unwrap_or(0),
             ));
+            self.picker_kind = PickerKind::Models;
             self.picker = Some(state);
             self.load_models();
             return false;
@@ -624,11 +651,6 @@ impl App {
         if input == "/mouse" {
             self.toggle_mouse();
             self.reset_input();
-            return false;
-        }
-        if input == "/help" {
-            self.reset_input();
-            self.status = "F2 鼠标模式 · /mouse 切换 · /nodes 模型健康 · /usage 上下文与用量 · /steer 文本 调整任务 · /next 文本 排队 · /read 路径 读取文件 · /model 选模型 · /clear 清空对话 · /quit 退出 · Ctrl+R 思考 · 滚轮/Shift+↑↓ 滚动 · Esc 停止".into();
             return false;
         }
         if self.generation.is_some() {
@@ -672,7 +694,7 @@ impl App {
             && !input.starts_with("/read ")
             && input.chars().skip(1).all(|c| c.is_ascii_alphabetic())
         {
-            self.status = "未知命令，输入 /help 查看帮助".into();
+            self.status = "未知命令，输入 / 查看命令列表".into();
             return false;
         }
         self.remember_input(&input);
@@ -830,6 +852,40 @@ impl App {
         }
     }
 
+    fn picker_len(&self) -> usize {
+        match self.picker_kind {
+            PickerKind::Models => self.models.len(),
+            PickerKind::Commands => COMMANDS.len(),
+        }
+    }
+
+    /// 命令弹窗 Enter：带参命令把前缀填入输入框继续输入，
+    /// 其余命令直接走 submit() 的全部分发与守卫；返回是否退出。
+    fn select_command(&mut self) -> bool {
+        let Some(index) = self.picker.as_ref().and_then(ListState::selected) else {
+            self.picker = None;
+            return false;
+        };
+        let Some(command) = COMMANDS.get(index).copied() else {
+            self.picker = None;
+            return false;
+        };
+        match command {
+            "/read" | "/steer" | "/next" => {
+                self.picker = None;
+                self.reset_input();
+                self.insert_input(&format!("{command} "));
+                false
+            }
+            _ => {
+                self.picker = None;
+                self.input = command.to_owned();
+                self.cursor = self.input.len();
+                self.submit()
+            }
+        }
+    }
+
 }
 
 fn terminal_text(text: &str) -> String {
@@ -942,7 +998,10 @@ fn terminal_event(app: &mut App, event: Event) -> Result<bool> {
                             KeyCode::Char('r') => {
                                 app.config.show_reasoning = !app.config.show_reasoning
                             }
-                            KeyCode::Char('u') => app.reset_input(),
+                            KeyCode::Char('u') => {
+                                app.picker = None;
+                                app.reset_input();
+                            }
                             KeyCode::Char('a') if app.picker.is_none() => app.cursor = 0,
                             KeyCode::Char('e') if app.picker.is_none() => {
                                 app.cursor = app.input.len()
@@ -953,17 +1012,33 @@ fn terminal_event(app: &mut App, event: Event) -> Result<bool> {
                     } else if app.picker.is_some() {
                         match key.code {
                             KeyCode::Esc => app.picker = None,
-                            KeyCode::Up | KeyCode::Down if !app.models.is_empty() => {
+                            KeyCode::Backspace if app.picker_kind == PickerKind::Commands => {
+                                // 一次按键删掉 "/" 并关闭命令弹窗。
+                                app.picker = None;
+                                app.backspace();
+                            }
+                            KeyCode::Up | KeyCode::Down if app.picker_len() > 0 => {
+                                let len = app.picker_len();
                                 let state = app.picker.as_mut().unwrap();
                                 let current = state.selected().unwrap_or(0);
-                                let len = app.models.len();
                                 state.select(Some(if key.code == KeyCode::Down {
                                     (current + 1) % len
                                 } else {
                                     (current + len - 1) % len
                                 }));
                             }
+                            KeyCode::Enter if app.picker_kind == PickerKind::Commands => {
+                                if app.select_command() {
+                                    return Ok(true);
+                                }
+                            }
                             KeyCode::Enter => app.select_model(),
+                            KeyCode::Char(ch) if app.picker_kind == PickerKind::Commands => {
+                                // 落穿：其他字符关闭命令弹窗并按普通输入处理，
+                                // 保证手打 /model、/read 等仍然可用。
+                                app.picker = None;
+                                app.insert_input(&ch.to_string());
+                            }
                             _ => {}
                         }
                     } else {
@@ -996,6 +1071,16 @@ fn terminal_event(app: &mut App, event: Event) -> Result<bool> {
                             }
                             KeyCode::Home => app.cursor = 0,
                             KeyCode::Backspace => app.backspace(),
+                            KeyCode::Char('/')
+                                if app.input.is_empty() && app.approval.is_none() =>
+                            {
+                                // 空输入框键入 / 打开命令列表；Esc 后留 "/" 仍可手打。
+                                app.insert_input("/");
+                                let mut state = ListState::default();
+                                state.select(Some(0));
+                                app.picker = Some(state);
+                                app.picker_kind = PickerKind::Commands;
+                            }
                             KeyCode::Char(ch) => app.insert_input(&ch.to_string()),
                             KeyCode::PageUp => app.scroll_chat(10),
                             KeyCode::PageDown => app.scroll_chat(-10),
@@ -1400,6 +1485,10 @@ mod tests {
             terminal.draw(|f| app.draw(f)).unwrap();
             app.picker = None;
         }
+        app.picker_kind = PickerKind::Commands;
+        app.picker = Some(ListState::default());
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|f| app.draw(f)).unwrap();
     }
 
     #[test]
@@ -1516,5 +1605,124 @@ mod tests {
         assert_eq!(maas_app.models[0], "alpha");
         assert_eq!(maas_app.models[1], "beta");
         assert_eq!(maas_app.maas_models, vec!["alpha".to_owned(), "beta".to_owned()]);
+    }
+
+    fn key(ch: char) -> Event {
+        Event::Key(crossterm::event::KeyEvent::new(
+            KeyCode::Char(ch),
+            KeyModifiers::NONE,
+        ))
+    }
+
+    fn arrow(code: KeyCode) -> Event {
+        Event::Key(crossterm::event::KeyEvent::new(code, KeyModifiers::NONE))
+    }
+
+    #[test]
+    fn slash_opens_command_picker_only_when_idle_and_empty() {
+        let mut idle = app();
+        assert!(!terminal_event(&mut idle, key('/')).unwrap());
+        assert_eq!(idle.input, "/");
+        assert!(idle.picker.is_some());
+        assert_eq!(idle.picker_kind, PickerKind::Commands);
+        assert_eq!(idle.picker.as_ref().unwrap().selected(), Some(0));
+
+        // 非空输入不触发，按普通字符插入
+        let mut filled = app();
+        filled.input = "hello".into();
+        filled.cursor = 5;
+        terminal_event(&mut filled, key('/')).unwrap();
+        assert!(filled.picker.is_none());
+        assert_eq!(filled.input, "hello/");
+
+        // 审批待定时不触发
+        let mut awaiting = app();
+        awaiting.approval = Some(PendingApproval {
+            token: 1,
+            tool: "write_file".into(),
+            target: "x".into(),
+            preview: String::new(),
+            scroll: 0,
+            max_scroll: 0,
+        });
+        terminal_event(&mut awaiting, key('/')).unwrap();
+        assert!(awaiting.picker.is_none());
+        assert_eq!(awaiting.input, "/");
+    }
+
+    #[test]
+    fn typing_chars_closes_command_picker_and_continues_input() {
+        // 模拟 tui_smoke 按字符发送 /model\r：字符必须落穿继续输入。
+        let mut app = app();
+        for ch in ['/', 'm', 'o', 'd', 'e', 'l'] {
+            terminal_event(&mut app, key(ch)).unwrap();
+        }
+        assert!(app.picker.is_none());
+        assert_eq!(app.input, "/model");
+    }
+
+    #[test]
+    fn command_picker_enter_fills_argument_prefix() {
+        for (downs, prefix) in [(3, "/read "), (4, "/steer "), (5, "/next ")] {
+            let mut app = app();
+            terminal_event(&mut app, key('/')).unwrap();
+            for _ in 0..downs {
+                terminal_event(&mut app, arrow(KeyCode::Down)).unwrap();
+            }
+            terminal_event(&mut app, arrow(KeyCode::Enter)).unwrap();
+            assert!(app.picker.is_none());
+            assert_eq!(app.input, prefix);
+            assert_eq!(app.cursor, prefix.len());
+        }
+    }
+
+    #[test]
+    fn command_picker_immediate_clear_executes() {
+        let mut app = app();
+        app.turns.push(Turn {
+            prompt: "hi".into(),
+            ..Turn::default()
+        });
+        app.history.push(Message::User("hi".into()));
+        terminal_event(&mut app, key('/')).unwrap();
+        terminal_event(&mut app, arrow(KeyCode::Down)).unwrap();
+        terminal_event(&mut app, arrow(KeyCode::Down)).unwrap();
+        terminal_event(&mut app, arrow(KeyCode::Enter)).unwrap();
+        assert!(app.turns.is_empty());
+        assert!(app.history.is_empty());
+        assert_eq!(app.status, "已清空对话");
+        assert!(app.picker.is_none());
+        assert!(app.input.is_empty());
+    }
+
+    #[test]
+    fn command_picker_quit_propagates_exit() {
+        let mut app = app();
+        terminal_event(&mut app, key('/')).unwrap();
+        terminal_event(&mut app, arrow(KeyCode::Up)).unwrap(); // 环绕到 /quit
+        assert!(terminal_event(&mut app, arrow(KeyCode::Enter)).unwrap());
+    }
+
+    #[test]
+    fn command_picker_esc_keeps_slash_and_backspace_clears() {
+        let mut escaped = app();
+        terminal_event(&mut escaped, key('/')).unwrap();
+        terminal_event(&mut escaped, arrow(KeyCode::Esc)).unwrap();
+        assert!(escaped.picker.is_none());
+        assert_eq!(escaped.input, "/");
+
+        let mut backspaced = app();
+        terminal_event(&mut backspaced, key('/')).unwrap();
+        terminal_event(&mut backspaced, arrow(KeyCode::Backspace)).unwrap();
+        assert!(backspaced.picker.is_none());
+        assert!(backspaced.input.is_empty());
+    }
+
+    #[test]
+    fn model_update_does_not_move_command_picker_selection() {
+        let mut app = app();
+        terminal_event(&mut app, key('/')).unwrap();
+        app.update(Update::Models(Ok(vec!["m".into(); 40])));
+        assert_eq!(app.picker.as_ref().unwrap().selected(), Some(0));
     }
 }
