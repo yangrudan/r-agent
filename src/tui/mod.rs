@@ -644,7 +644,13 @@ impl App {
             return false;
         }
         if input == "/trace" {
-            self.status = self.config.trace_file.as_ref().map_or("Trace 未开启；启动时加 --trace-file /tmp/r-agent.jsonl（正文另加 --trace-content）".into(),|p| format!("Trace: {}，正文记录={}",p.display(),self.config.trace_content));
+            if self.config.trace_file.is_none() {
+                self.config.trace_file = Some(std::path::PathBuf::from("r-agent-trace.jsonl"));
+                self.status = "Trace 已开启：./r-agent-trace.jsonl（0600，下次任务起记录；正文需启动时加 --trace-content）".into();
+            } else {
+                self.config.trace_file = None;
+                self.status = "Trace 已关闭；已写入的内容保留".into();
+            }
             self.reset_input();
             return false;
         }
@@ -1724,5 +1730,30 @@ mod tests {
         terminal_event(&mut app, key('/')).unwrap();
         app.update(Update::Models(Ok(vec!["m".into(); 40])));
         assert_eq!(app.picker.as_ref().unwrap().selected(), Some(0));
+    }
+
+    #[test]
+    fn trace_command_toggles_default_file_and_reports_status() {
+        let mut toggled = app();
+        assert!(toggled.config.trace_file.is_none());
+        toggled.input = "/trace".into();
+        toggled.submit();
+        assert_eq!(
+            toggled.config.trace_file.as_deref(),
+            Some(std::path::Path::new("r-agent-trace.jsonl"))
+        );
+        assert!(toggled.status.contains("已开启"));
+        toggled.input = "/trace".into();
+        toggled.submit();
+        assert!(toggled.config.trace_file.is_none());
+        assert!(toggled.status.contains("已关闭"));
+
+        // 以 --trace-file 启动的会话：第一次 /trace 是关闭
+        let mut cli = app();
+        cli.config.trace_file = Some(std::path::PathBuf::from("/tmp/cli.jsonl"));
+        cli.input = "/trace".into();
+        cli.submit();
+        assert!(cli.config.trace_file.is_none());
+        assert!(cli.status.contains("已关闭"));
     }
 }

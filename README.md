@@ -52,7 +52,7 @@ r-agent --trace-file /tmp/r-agent-full.trace.jsonl --trace-content
 tail -F /tmp/r-agent.trace.jsonl | jq .
 ```
 
-TUI 的 `/trace` 查看当前配置。日志是追加写入的 JSONL，文件权限 0600；多个任务按 `run_id` 区分，同一任务按 `step` 对齐。每条记录带 `step_id`、`request_id`、`tool_call_id`（不适用时为 null），可将一次模型请求、解析、工具准备、审批和结果串联；兼容 usage 参数的 HTTP 重发用 `http_attempt.data.attempt` 区分。
+TUI 内 `/trace` 可随时开启/关闭记录：开启后写到当前目录 `r-agent-trace.jsonl`，从下一个任务起生效（正文仍需启动时加 `--trace-content`）。日志是追加写入的 JSONL，文件权限 0600；多个任务按 `run_id` 区分，同一任务按 `step` 对齐。每条记录带 `step_id`、`request_id`、`tool_call_id`（不适用时为 null），可将一次模型请求、解析、工具准备、审批和结果串联；兼容 usage 参数的 HTTP 重发用 `http_attempt.data.attempt` 区分。
 重要事件：`run_start` → `model_request` → `model_progress` → `model_response` → `parser_decision` / `parser_error` → `approval_requested` → `approval_decision` → `tool_result` → `run_end`；steer 应用后记录 `steer_applied`。模型请求在出错/取消时还记录 `model_interrupted`（连接阶段或流阶段、已接收事件/字节、耗时），HTTP 预检记录 `http_dns`。详细模式同时保留原始和归一化后的正文/思考，便于区分模板泄漏与模型答案。
 
 - 模型到底输出了什么：查看 `model_response.data.protocol_hint`，详细模式下再看 `content`。
@@ -127,7 +127,7 @@ HTTP 预检在 3 秒内解析 DNS，审批面板展示完整 URL、实际协议�
 | `/model` | 刷新并打开模型列表，↑↓ 选择、Enter 确认、Esc 关闭；生成期间不能切换 |
 | `/read 路径` | 显式将文件完整附加到本轮请求，带空格路径用引号包裹 |
 | `/clear` | 空闲时清空会话上下文，保留输入历史 |
-| `/trace` | 查看 trace 配置与启动方法 |
+| `/trace` | 开启/关闭 trace 记录到当前目录 r-agent-trace.jsonl，下次任务起生效 |
 | `/usage`、`/context` | 查看上下文与实际 token 用量详情；Esc 返回，方向键/滚轮滚动 |
 | `/quit`、`/exit`、Ctrl+D | 退出并恢复终端 |
 | Ctrl+C | 执行期间先停止任务；空闲时 2 秒内连按两次退出，其他按键取消退出确认 |
