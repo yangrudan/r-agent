@@ -43,7 +43,7 @@ pub fn parse(response: &str) -> Result<Action> {
         }
         if let Some(start) = trimmed.find("<tool_call>") {
             let prefix = &trimmed[..start];
-            if prefix.chars().count() <= 160 && !explanatory(prefix) {
+            if !explanatory(prefix) {
                 return parse_legacy_call(&trimmed[start..]);
             }
         }
@@ -183,11 +183,9 @@ fn parse_legacy_call(source: &str) -> Result<Action> {
         }
         return normalize_legacy_object(value).map(Action::Tool);
     }
-    let delimiter = body
-        .find([':', '>'])
-        .context("tool_call 必须为 工具名: JSON参数 或 工具名>JSON参数")?;
-    let name = body[..delimiter].trim();
-    let arguments = &body[delimiter + 1..];
+    let json_start = body.find('{').context("tool_call 缺少 JSON 参数对象")?;
+    let name = body[..json_start].trim().trim_end_matches([':', '>']).trim();
+    let arguments = &body[json_start..];
     if name.is_empty()
         || name.len() > 128
         || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
@@ -416,6 +414,7 @@ mod tests {
             r#"<tool_call>{"function":{"name":"read_file","arguments":{"path":"a"}}}</tool_call>"#,
             r#"{"name":"read_file","arguments":{"path":"a"}}"#,
             r#"<tool_call>list_dir>{"path":"."}</tool_call>"#,
+            r#"让我检查环境。<tool_call>execute_shell{"command":"python3 --version"}"#,
         ] {
             let Action::Tool(call) = parse(source).unwrap() else {
                 panic!()
@@ -424,6 +423,8 @@ mod tests {
         }
         assert!(parse(r#"<tool_call>read_file: {"path":"a"}<tool_call>write_file: {}"#).is_err());
         assert!(parse(r#"<tool_call>read_file: {"path":"a"} trailing"#).is_err());
+        let long_prefix = format!("{}<tool_call>execute_shell{{\"command\":\"python3 --version\"}}", "检查环境后继续。".repeat(30));
+        assert!(matches!(parse(&long_prefix), Ok(Action::Tool(_))));
     }
 
     #[test]

@@ -2,8 +2,8 @@
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
 use std::{
-    fs::OpenOptions,
-    io::Write,
+    fs::{File, OpenOptions},
+    io::{BufRead, BufReader, Write},
     os::unix::fs::OpenOptionsExt,
     path::Path,
     sync::{
@@ -13,6 +13,69 @@ use std::{
     },
     time::{SystemTime, UNIX_EPOCH},
 };
+
+/// Export metadata and timing only. Detailed trace bodies and SSE bytes stay out of
+/// the file that a user may open in a browser.
+pub fn export_perfetto(input: &Path, output: &Path) -> Result<()> {
+    if input == output {
+        anyhow::bail!("Perfetto 输出路径不能与 JSONL 输入相同");
+    }
+    let rows: Vec<Value> = BufReader::new(File::open(input)?)
+        .lines()
+        .enumerate()
+        .map(|(index, line)| {
+            serde_json::from_str::<Value>(&line?).with_context(|| format!("trace 第 {} 行不是 JSON", index + 1))
+        })
+        .collect::<Result<_>>()?;
+    let origin = rows.iter().filter_map(|r| r["ts_ms"].as_u64()).min().unwrap_or(0);
+    let mut runs = std::collections::HashMap::<String, usize>::new();
+    let mut events = Vec::new();
+    for row in &rows {
+        let Some(run_id) = row["run_id"].as_str() else { continue };
+        let pid = if let Some(pid) = runs.get(run_id) { *pid } else {
+            let pid = runs.len() + 1;
+            runs.insert(run_id.to_owned(), pid);
+            events.push(json!({"ph":"M","name":"process_name","pid":pid,"tid":0,"args":{"name":format!("r-agent run {pid}")}}));
+            pid
+        };
+        let name = row["event"].as_str().unwrap_or("unknown");
+        if name == "phase_start" || name == "sse_capture" { continue; }
+        let Some(ts_ms) = row["ts_ms"].as_u64() else { continue };
+        let ts = ts_ms.saturating_sub(origin) * 1000;
+        let step = row["step"].as_u64().unwrap_or(0);
+        let data = &row["data"];
+        let tid = match name {
+            "phase_end" => 1,
+            "model_request" | "model_response" | "model_selected" | "response_headers" => 2,
+            "parser_error" | "parser_decision" => 3,
+            "approval_requested" | "approval_decision" | "approval_closed" | "tool_result" => 4,
+            _ => 5,
+        };
+        let args = json!({
+            "step":step,
+            "request_id":row["request_id"],
+            "tool_call_id":row["tool_call_id"],
+            "model":data["model"],
+            "tool":data["tool"],
+            "name":data["name"],
+            "error":data["error"],
+            "finish_reason":data["finish_reason"],
+            "content_bytes":data["content_bytes"],
+            "exit_code":data["exit_code"],
+            "ok":data["ok"],
+        });
+        if name == "phase_end" {
+            let duration = data["duration_ms"].as_u64().unwrap_or(0) * 1000;
+            events.push(json!({"ph":"X","name":data["phase"],"cat":"phase","pid":pid,"tid":tid,"ts":ts.saturating_sub(duration),"dur":duration.max(1),"args":args}));
+        } else {
+            events.push(json!({"ph":"X","name":name,"cat":"event","pid":pid,"tid":tid,"ts":ts,"dur":1,"args":args}));
+        }
+    }
+    let mut file = OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(output)?;
+    serde_json::to_writer(&mut file, &json!({"traceEvents":events,"displayTimeUnit":"ms"}))?;
+    file.write_all(b"\n")?;
+    Ok(())
+}
 
 static NEXT_RUN: AtomicU64 = AtomicU64::new(1);
 #[derive(Clone, Default)]
@@ -246,6 +309,23 @@ fn now() -> u128 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn perfetto_export_keeps_phase_timing_without_conversation_body() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = dir.path().join("trace.jsonl");
+        let output = dir.path().join("perfetto.json");
+        std::fs::write(&input, concat!(
+            "{\"run_id\":\"r1\",\"ts_ms\":1000,\"step\":1,\"event\":\"model_request\",\"data\":{\"conversation\":\"PRIVATE_BODY\",\"model\":\"demo\"}}\n",
+            "{\"run_id\":\"r1\",\"ts_ms\":1012,\"step\":1,\"event\":\"phase_end\",\"data\":{\"phase\":\"正在回复\",\"duration_ms\":10}}\n"
+        )).unwrap();
+        export_perfetto(&input, &output).unwrap();
+        let text = std::fs::read_to_string(output).unwrap();
+        assert!(!text.contains("PRIVATE_BODY"));
+        let value: Value = serde_json::from_str(&text).unwrap();
+        assert!(value["traceEvents"].as_array().unwrap().iter().any(|event| {
+            event["name"] == "正在回复" && event["ph"] == "X" && event["dur"] == 10_000
+        }));
+    }
     #[test]
     fn scopes_and_phase_spans_keep_original_ids_and_wire_is_redacted() {
         let dir = tempfile::tempdir().unwrap();

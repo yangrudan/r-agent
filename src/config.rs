@@ -70,6 +70,12 @@ pub struct Config {
     /// JSONL 调试文件（默认只记录元数据，不记录正文）
     #[arg(long)]
     pub trace_file: Option<std::path::PathBuf>,
+    /// 将现有 JSONL trace 转为 Perfetto 可打开的 Chrome Trace JSON
+    #[arg(long, value_name = "JSONL", conflicts_with = "prompt")]
+    pub export_perfetto: Option<std::path::PathBuf>,
+    /// Perfetto 导出文件路径；默认在输入文件旁生成 .perfetto.json
+    #[arg(long, requires = "export_perfetto")]
+    pub perfetto_output: Option<std::path::PathBuf>,
     /// 在 trace 中额外记录对话、模型输出和工具内容，仅排查时开启
     #[arg(long, requires = "trace_file")]
     pub trace_content: bool,

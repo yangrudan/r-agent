@@ -126,6 +126,7 @@ struct App {
     monitor_error: Option<String>,
     monitor_task: Option<JoinHandle<()>>,
     mouse_capture: bool,
+    auto_mode: bool,
     copy_draw_pending: bool,
     selection: Option<(Position, Position)>,
     selection_buffer: Option<ratatui::buffer::Buffer>,
@@ -216,6 +217,7 @@ impl App {
             monitor_task: None,
             config,
             mouse_capture: true,
+            auto_mode: false,
             copy_draw_pending: false,
             selection: None,
             selection_buffer: None,
@@ -402,9 +404,9 @@ impl App {
                     _ => "Agent 执行中",
                 }
             };
-            format!(" {spinner} {phase} · Enter steer · Esc 停止 ")
+            format!(" {spinner} {phase} · {} · Shift+Tab 切换 · Enter steer · Esc 停止 ", if self.auto_mode { "AUTO" } else { "MANUAL" })
         } else {
-            " 输入 · Enter 发送 · ↑↓ 历史输入 ".into()
+            format!(" 输入 · {} · Shift+Tab 切换 · Enter 发送 · ↑↓ 历史输入 ", if self.auto_mode { "AUTO" } else { "MANUAL" })
         }
     }
 
@@ -526,6 +528,13 @@ impl App {
                         target,
                         preview,
                     } => {
+                        if self.auto_mode && !requires_manual_approval(&tool, &preview) {
+                            if let Some(tx) = &self.controls {
+                                let _ = tx.send(Control::Approve { token, allow: true });
+                            }
+                            self.status = format!("AUTO · 已自动批准 {tool}，等待执行结果");
+                            return;
+                        }
                         self.approval = Some(PendingApproval {
                             token,
                             tool,
@@ -685,6 +694,21 @@ impl App {
         write!(out, "\x1b]52;c;{encoded}\x07")?;
         out.flush()?;
         Ok(())
+    }
+
+    fn toggle_auto_mode(&mut self) {
+        self.auto_mode = !self.auto_mode;
+        if self.auto_mode {
+            if let Some(approval) = &self.approval {
+                if !requires_manual_approval(&approval.tool, &approval.preview) {
+                    if let Some(tx) = &self.controls {
+                        let _ = tx.send(Control::Approve { token: approval.token, allow: true });
+                    }
+                    self.approval = None;
+                }
+            }
+        }
+        self.status = if self.auto_mode { "AUTO 模式：普通工具自动批准；删除操作仍需确认" } else { "MANUAL 模式：工具逐次确认" }.into();
     }
 
     fn toggle_mouse(&mut self) {
@@ -1290,6 +1314,10 @@ fn terminal_event(app: &mut App, event: Event) -> Result<bool> {
                     }
                     app.selection = None;
                     app.selection_buffer = None;
+                    if key.code == KeyCode::BackTab || (key.code == KeyCode::Tab && key.modifiers.contains(KeyModifiers::SHIFT)) {
+                        app.toggle_auto_mode();
+                        return Ok(false);
+                    }
                     let ctrl_c = key.modifiers.contains(KeyModifiers::CONTROL)
                         && key.code == KeyCode::Char('c');
                     if !ctrl_c {
@@ -1544,6 +1572,36 @@ mod tests {
             assert!(!requires_manual_approval("execute_shell", command), "{command}");
         }
         assert!(!requires_manual_approval("write_file", "rm -rf build"));
+    }
+
+    #[test]
+    fn shift_tab_auto_mode_approves_pending_regular_tool() {
+        let mut app = app();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        app.controls = Some(tx);
+        app.approval = Some(PendingApproval { token: 7, tool: "execute_shell".into(), target: ".".into(), preview: "python demo.py".into(), scroll: 0, max_scroll: 0 });
+        terminal_event(&mut app, Event::Key(crossterm::event::KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT))).unwrap();
+        assert!(app.auto_mode);
+        assert!(app.approval.is_none());
+        assert!(matches!(rx.try_recv(), Ok(Control::Approve { token: 7, allow: true })));
+    }
+
+    #[tokio::test]
+    async fn auto_mode_approves_new_regular_tool_without_prompt() {
+        let mut app = app();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        app.controls = Some(tx);
+        app.auto_mode = true;
+        app.generation = Some(tokio::spawn(std::future::pending()));
+        let id = app.request_id;
+        app.update(Update::Agent(id, AgentEvent::Approval {
+            token: 9,
+            tool: "execute_shell".into(),
+            target: ".".into(),
+            preview: "python demo.py".into(),
+        }));
+        assert!(app.approval.is_none());
+        assert!(matches!(rx.try_recv(), Ok(Control::Approve { token: 9, allow: true })));
     }
 
     #[tokio::test]

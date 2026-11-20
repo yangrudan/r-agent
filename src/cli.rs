@@ -41,6 +41,12 @@ pub async fn run() -> Result<()> {
     let matches = Config::command().get_matches();
     let mut config = Config::from_arg_matches(&matches)?;
     config.initialize(&matches);
+    if let Some(input) = &config.export_perfetto {
+        let output = config.perfetto_output.clone().unwrap_or_else(|| input.with_extension("perfetto.json"));
+        crate::trace::export_perfetto(input, &output)?;
+        println!("Perfetto trace: {}", output.display());
+        return Ok(());
+    }
     if config.operations || config.reconcile_operation.is_some() || !config.resolve_operation.is_empty() || config.compensate_operation.is_some() {
         return crate::operation::command(&config).await;
     }
