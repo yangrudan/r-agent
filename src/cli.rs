@@ -1,6 +1,7 @@
 use crate::{
     agent::{self, Control, Event, Outcome},
     config::Config,
+    session::{DisplayTurn, Session},
 };
 use anyhow::{Context, Result};
 use clap::{CommandFactory, FromArgMatches};
@@ -42,17 +43,40 @@ pub async fn run() -> Result<()> {
     let mut config = Config::from_arg_matches(&matches)?;
     config.initialize(&matches);
     if let Some(paths) = &config.perf {
-        let [input, output] = paths.as_slice() else { unreachable!("clap 要求 --perf 恰好两个路径") };
+        let [input, output] = paths.as_slice() else {
+            unreachable!("clap 要求 --perf 恰好两个路径")
+        };
         crate::trace::export_perfetto(input, &output)?;
         println!("Perfetto trace: {}", output.display());
         return Ok(());
     }
-    if config.operations || config.reconcile_operation.is_some() || !config.resolve_operation.is_empty() || config.compensate_operation.is_some() {
+    if config.operations
+        || config.reconcile_operation.is_some()
+        || !config.resolve_operation.is_empty()
+        || config.compensate_operation.is_some()
+    {
         return crate::operation::command(&config).await;
     }
     if config.replay.is_some() {
         return crate::replay::run(&config).await;
     }
+    if config.sessions {
+        for session in Session::list(&config.workspace)? {
+            println!(
+                "{}  {}  {}",
+                session.id,
+                session.updated_label(),
+                session.title()
+            );
+        }
+        return Ok(());
+    }
+    let mut session = match &config.resume {
+        Some(Some(id)) => Session::load(&config.workspace, id)?,
+        Some(None) => crate::session::choose(&config.workspace)?,
+        None if config.continue_session => Session::latest(&config.workspace)?,
+        None => Session::new(&config.workspace)?,
+    };
     if config.web_search.is_none() {
         let candidate = std::env::var("R_AGENT_WEB_SEARCH_PROBE")
             .unwrap_or_else(|_| "http://127.0.0.1:8080".into());
@@ -65,13 +89,17 @@ pub async fn run() -> Result<()> {
     }
     config.model_pool()?;
     let Some(prompt) = config.prompt.clone() else {
-        return crate::tui::run(config).await;
+        return crate::tui::run(config, session).await;
     };
+    eprintln!("会话：{}", session.id);
+    session.turns.push(DisplayTurn { prompt: prompt.clone(), model: config.model.clone(), ..DisplayTurn::default() });
+    session.save()?;
     let show_reasoning = config.show_reasoning;
     let (control_tx, control_rx) = mpsc::unbounded_channel();
     let (tx, mut rx) = mpsc::unbounded_channel();
+    let previous = session.history.clone();
     let worker = tokio::spawn(async move {
-        let outcome = agent::run(config, Vec::new(), prompt, control_rx, |event| {
+        let outcome = agent::run(config, previous, prompt, control_rx, |event| {
             let _ = tx.send(Update::Event(event));
         })
         .await;
@@ -88,6 +116,11 @@ pub async fn run() -> Result<()> {
                 _ = tokio::signal::ctrl_c() => { let _ = control_tx.send(Control::Cancel); }
                 update = rx.recv() => match update.context("Agent 后台任务意外退出")? {
                     Update::Done(outcome) => {
+                        session.history = outcome.history;
+                        if let Some(error) = &outcome.error {
+                            if let Some(turn) = session.turns.last_mut() { turn.note = format!("错误：{error}"); }
+                        }
+                        session.save()?;
                         if raw.0 { disable_raw_mode()?; raw.0 = false; }
                         writeln!(stdout)?;
                         stdout.flush()?;
@@ -95,8 +128,18 @@ pub async fn run() -> Result<()> {
                         return Ok(());
                     }
                     Update::Event(event) => match event {
-                        Event::Content(text) => { stdout.write_all(text.as_bytes())?; stdout.flush()?; }
-                        Event::Reasoning(text) if show_reasoning => { stderr.write_all(terminal_text(&text).as_bytes())?; stderr.flush()?; }
+                        Event::Content(text) => {
+                            if let Some(turn) = session.turns.last_mut() { turn.content.push_str(&text); }
+                            stdout.write_all(text.as_bytes())?; stdout.flush()?;
+                        }
+                        Event::Reasoning(text) => {
+                            if let Some(turn) = session.turns.last_mut() { turn.reasoning.push_str(&text); }
+                            if show_reasoning { stderr.write_all(terminal_text(&text).as_bytes())?; stderr.flush()?; }
+                        }
+                        Event::Reset => {
+                            if let Some(turn) = session.turns.last_mut() { turn.content.clear(); turn.reasoning.clear(); }
+                        }
+                        Event::History(history) => { session.history = history; session.save()?; }
                         Event::Context(info) => {writeln!(stderr,"{}",info.line())?;}
                         Event::Usage {usage,finished:true,complete,..} => {writeln!(stderr,"\n实际usage：{}{}",usage.line(),if complete {""}else{"（未报告或不完整）"})?;}
                         Event::Phase(label) => { writeln!(stderr,"阶段：{label}")?; }

@@ -9,6 +9,7 @@ mod operation;
 mod parser;
 mod pool;
 mod replay;
+mod session;
 mod sse;
 mod tools;
 mod trace;

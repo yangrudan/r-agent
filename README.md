@@ -24,4 +24,18 @@ R --workspace /path/to/project --read-root /path/to/reference
 R --help
 ```
 
+## 会话
+
+R 在每个工作区的 `.r-agent/sessions/` 保存对话历史和工具结果，退出后可继续：
+
+```sh
+R -c                         # 继续当前工作区最近一次会话
+R -r                         # 从会话列表选择
+R -r <session-id>             # 按 ID 恢复
+R --sessions                 # 列出会话
+R -c '继续上次的任务'          # 单次任务也可续接
+```
+
+TUI 中使用 `/session` 查看 ID，`/resume` 选择会话，`/resume <session-id>` 按 ID 恢复。`/clear` 开始新会话，旧会话仍可恢复。不同 `--workspace` 的会话互不混用。
+
 ![show](docs/tui.png)

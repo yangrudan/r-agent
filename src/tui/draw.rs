@@ -537,6 +537,10 @@ impl App {
                     self.models.iter().map(|m| ListItem::new(format!("{} {m}", if self.auto_model_selection.contains(m) { "[x]" } else { "[ ]" }))).collect(),
                     " Autopilot 模型 · Space 勾选 · Enter 启动 · Esc 返回 ",
                 ),
+                PickerKind::Sessions => (
+                    self.session_choices.iter().map(|s| ListItem::new(format!("{}  {}  {}", s.updated_label(), s.id, s.title()))).collect(),
+                    " 恢复会话 · ↑↓ Enter · Esc 关闭 ",
+                ),
                 PickerKind::Models => (
                     if self.models.is_empty() {
                         vec![ListItem::new(if self.loading_models {

@@ -99,6 +99,15 @@ pub struct Config {
     /// Agent 工作目录；写操作仅限该目录
     #[arg(long, default_value = ".")]
     pub workspace: std::path::PathBuf,
+    /// 续接当前工作区最近一次会话
+    #[arg(short = 'c', long = "continue", conflicts_with = "resume")]
+    pub continue_session: bool,
+    /// 恢复指定会话；省略 ID 时从列表选择
+    #[arg(short = 'r', long, num_args = 0..=1, value_name = "SESSION_ID", conflicts_with = "continue_session")]
+    pub resume: Option<Option<String>>,
+    /// 列出当前工作区的会话
+    #[arg(long)]
+    pub sessions: bool,
     /// 额外允许读取的目录（可重复指定）
     #[arg(long)]
     pub read_root: Vec<std::path::PathBuf>,
@@ -281,11 +290,9 @@ mod tests {
                 "--provider {token} 必须可解析"
             );
         }
-        assert!(
-            Config::command()
-                .try_get_matches_from(["r-agent", "--provider", "deep-seek"])
-                .is_err()
-        );
+        assert!(Config::command()
+            .try_get_matches_from(["r-agent", "--provider", "deep-seek"])
+            .is_err());
     }
 
     #[test]

@@ -3,6 +3,7 @@ use crate::{
     api,
     config::Config,
     message::Message,
+    session::{DisplayTurn, Session},
 };
 use anyhow::{bail, Result};
 use crossterm::{
@@ -84,7 +85,7 @@ struct PendingApproval {
     max_scroll: u16,
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Turn {
     prompt: String,
     model: String,
@@ -93,12 +94,20 @@ struct Turn {
     note: String,
 }
 
+impl From<&Turn> for DisplayTurn {
+    fn from(t: &Turn) -> Self { Self { prompt: t.prompt.clone(), model: t.model.clone(), content: t.content.clone(), reasoning: t.reasoning.clone(), note: t.note.clone() } }
+}
+impl From<DisplayTurn> for Turn {
+    fn from(t: DisplayTurn) -> Self { Self { prompt: t.prompt, model: t.model, content: t.content, reasoning: t.reasoning, note: t.note } }
+}
+
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
 enum PickerKind {
     #[default]
     Models,
     Commands,
     AutopilotModels,
+    Sessions,
 }
 
 /// 输入 / 弹出的命令列表；纯命令名，带参命令选中后填入前缀继续输入。
@@ -106,6 +115,8 @@ const COMMANDS: &[&str] = &[
     "/model",
     "/usage",
     "/clear",
+    "/session",
+    "/resume",
     "/read",
     "/steer",
     "/next",
@@ -148,6 +159,8 @@ struct App {
     stats_max: u16,
     turns: Vec<Turn>,
     history: Vec<Message>,
+    session: Option<Session>,
+    session_choices: Vec<Session>,
     models: Vec<String>,
     picker: Option<ListState>,
     picker_kind: PickerKind,
@@ -189,6 +202,21 @@ impl Drop for App {
 }
 
 impl App {
+    fn attach_session(&mut self, session: Session) {
+        self.history = session.history.clone();
+        self.turns = session.turns.iter().cloned().map(Turn::from).collect();
+        self.status = format!("会话 {} · 已恢复 {} 轮", session.id, self.turns.len());
+        self.session = Some(session);
+    }
+
+    fn save_session(&mut self) {
+        if let Some(session) = &mut self.session {
+            session.history.clone_from(&self.history);
+            session.turns = self.turns.iter().map(DisplayTurn::from).collect();
+            if let Err(error) = session.save() { self.status = format!("保存会话失败：{error:#}"); }
+        }
+    }
+
     fn new(config: Config, tx: mpsc::UnboundedSender<Update>) -> Self {
         use clap::{CommandFactory, FromArgMatches};
         let maas_matches = Config::command().get_matches_from(["r-agent", "--provider", "maas"]);
@@ -240,6 +268,8 @@ impl App {
             stats_max: 0,
             turns: Vec::new(),
             history: Vec::new(),
+            session: None,
+            session_choices: Vec::new(),
             models: Vec::new(),
             picker: None,
             picker_kind: PickerKind::default(),
@@ -477,7 +507,7 @@ impl App {
                         self.phase = Some(label);
                         self.phase_at = Instant::now();
                     }
-                    AgentEvent::History(history) => self.history = history,
+                    AgentEvent::History(history) => { self.history = history; self.save_session(); },
                     AgentEvent::Context(info) => self.context = Some(info),
                     AgentEvent::UsageStarted { step } => self.usage.start(id, step),
                     AgentEvent::Usage {
@@ -589,6 +619,7 @@ impl App {
                     self.history.push(Message::User(format!("Autopilot 计划：{}", turn.prompt)));
                     self.history.push(Message::Assistant(turn.content.clone()));
                 }
+                self.save_session();
             }
             Update::Planned(id, result) if self.generation.is_some() && id == self.request_id => {
                 self.planning_active = false;
@@ -633,6 +664,7 @@ impl App {
                 } else {
                     "完成".into()
                 };
+                self.save_session();
                 if let Some(next) = self.queued.pop_front() {
                     self.start(next);
                 }
@@ -771,6 +803,35 @@ impl App {
                 self.status = label;
                 return false;
             }
+        }
+        if input == "/session" {
+            self.status = self.session.as_ref().map_or_else(|| "没有活动会话".into(), |s| format!("当前会话：{}", s.id));
+            self.reset_input();
+            return false;
+        }
+        if input == "/resume" || input.starts_with("/resume ") {
+            if self.generation.is_some() || self.approval.is_some() {
+                self.status = "请先结束当前任务，再恢复其他会话".into();
+            } else if let Some(id) = input.strip_prefix("/resume ").filter(|s| !s.trim().is_empty()) {
+                match Session::load(&self.config.workspace, id.trim()) {
+                    Ok(session) => self.attach_session(session),
+                    Err(error) => self.status = format!("恢复会话失败：{error:#}"),
+                }
+            } else {
+                match Session::list(&self.config.workspace) {
+                    Ok(sessions) if sessions.is_empty() => self.status = "当前工作区没有会话".into(),
+                    Ok(sessions) => {
+                        self.session_choices = sessions;
+                        self.picker_kind = PickerKind::Sessions;
+                        let mut state = ListState::default(); state.select(Some(0));
+                        self.picker = Some(state);
+                        self.status = "选择会话：↑↓ 移动，Enter 恢复，Esc 关闭".into();
+                    }
+                    Err(error) => self.status = format!("列出会话失败：{error:#}"),
+                }
+            }
+            self.reset_input();
+            return false;
         }
         if self.plan_model_offer.is_some() && self.generation.is_none() && self.approval.is_none() {
             if input.eq_ignore_ascii_case("y") {
@@ -927,6 +988,12 @@ impl App {
         }
         if input == "/clear" {
             self.reset_input();
+            if self.session.is_some() {
+                match Session::new(&self.config.workspace) {
+                    Ok(session) => self.session = Some(session),
+                    Err(error) => { self.status = format!("创建新会话失败：{error:#}"); return false; }
+                }
+            }
             self.turns.clear();
             self.history.clear();
             self.plan = None;
@@ -1183,7 +1250,15 @@ impl App {
             PickerKind::Models => self.models.len(),
             PickerKind::Commands => COMMANDS.len(),
             PickerKind::AutopilotModels => self.models.len(),
+            PickerKind::Sessions => self.session_choices.len(),
         }
+    }
+
+    fn select_session(&mut self) {
+        let selected = self.picker.as_ref().and_then(ListState::selected)
+            .and_then(|i| self.session_choices.get(i)).cloned();
+        self.picker = None;
+        if let Some(session) = selected { self.attach_session(session); }
     }
 
     /// 命令弹窗 Enter：带参命令把前缀填入输入框继续输入，
@@ -1227,7 +1302,7 @@ impl Drop for Restore {
     }
 }
 
-pub async fn run(config: Config) -> Result<()> {
+pub async fn run(config: Config, session: Session) -> Result<()> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         bail!("TUI 需要交互终端；单次调用请使用 r-agent 'Prompt'");
     }
@@ -1236,6 +1311,7 @@ pub async fn run(config: Config) -> Result<()> {
     execute!(io::stdout(), EnableBracketedPaste, EnableMouseCapture)?;
     let (tx, mut rx) = mpsc::unbounded_channel();
     let mut app = App::new(config, tx);
+    app.attach_session(session);
     app.load_models();
     let monitor_tx = app.tx.clone();
     app.monitor_task = Some(tokio::spawn(async move {
@@ -1379,6 +1455,7 @@ fn terminal_event(app: &mut App, event: Event) -> Result<bool> {
                             }
                             KeyCode::Enter if app.picker_kind == PickerKind::AutopilotModels => app.start_selected_autopilot(),
                             KeyCode::Char(' ') if app.picker_kind == PickerKind::AutopilotModels => app.toggle_autopilot_model(),
+                            KeyCode::Enter if app.picker_kind == PickerKind::Sessions => app.select_session(),
                             KeyCode::Enter => app.select_model(),
                             KeyCode::Char(ch) if app.picker_kind == PickerKind::Commands => {
                                 // 落穿：其他字符关闭命令弹窗并按普通输入处理，
@@ -1535,6 +1612,24 @@ mod tests {
         let config = Config::parse_from(["r-agent"]);
         let (tx, _) = mpsc::unbounded_channel();
         App::new(config, tx)
+    }
+
+    #[test]
+    fn resume_restores_conversation_and_clear_keeps_old_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app();
+        app.config.workspace = dir.path().to_path_buf();
+        app.attach_session(Session::new(dir.path()).unwrap());
+        let original_id = app.session.as_ref().unwrap().id.clone();
+        app.history.push(Message::User("任务".into()));
+        app.turns.push(Turn { prompt: "任务".into(), content: "结果".into(), ..Turn::default() });
+        app.save_session();
+        app.input = "/clear".into(); app.submit();
+        assert_ne!(app.session.as_ref().unwrap().id, original_id);
+        assert!(app.history.is_empty());
+        app.input = format!("/resume {original_id}"); app.submit();
+        assert_eq!(app.history, vec![Message::User("任务".into())]);
+        assert_eq!(app.turns[0].content, "结果");
     }
 
     #[tokio::test]
@@ -2289,9 +2384,10 @@ mod tests {
 
     #[test]
     fn command_picker_enter_fills_argument_prefix() {
-        for (downs, prefix) in [(3, "/read "), (4, "/steer "), (5, "/next ")] {
+        for prefix in ["/read ", "/steer ", "/next "] {
             let mut app = app();
             terminal_event(&mut app, key('/')).unwrap();
+            let downs = COMMANDS.iter().position(|c| *c == prefix.trim()).unwrap();
             for _ in 0..downs {
                 terminal_event(&mut app, arrow(KeyCode::Down)).unwrap();
             }

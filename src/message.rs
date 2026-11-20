@@ -1,16 +1,17 @@
 //! 类型化的对话历史。序列化到请求体时必须与旧的内联 JSON 字符串约定
 //! 逐字节一致（含键序），模型侧协议不变（见 agent.md）。
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 /// 工具执行结果，结构化保存于历史，只在序列化边界变成 JSON 字符串。
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ToolOutcome {
     Success(Value),
     Failure(String),
 }
 
 /// 一条对话消息。工具观察不再以预序列化字符串混在 content 里。
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Message {
     System(String),
     User(String),
@@ -48,9 +49,7 @@ impl Message {
     /// `{"tool_result":…,"result":…}` 字节，键序一并保持。
     pub fn content(&self) -> String {
         match self {
-            Message::System(text) | Message::User(text) | Message::Assistant(text) => {
-                text.clone()
-            }
+            Message::System(text) | Message::User(text) | Message::Assistant(text) => text.clone(),
             Message::ToolResult { name, outcome } => format!(
                 "{{\"tool_result\":{},\"result\":{}}}",
                 serde_json::to_string(name).expect("字符串序列化不会失败"),
@@ -133,7 +132,8 @@ mod tests {
 
     #[test]
     fn prose_that_mentions_tool_result_is_not_an_observation() {
-        let message = Message::from_wire(&json!({"role":"user","content":"解释 {\"tool_result\" 的含义"}));
+        let message =
+            Message::from_wire(&json!({"role":"user","content":"解释 {\"tool_result\" 的含义"}));
         assert!(matches!(message, Message::User(_)));
     }
 }
