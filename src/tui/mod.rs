@@ -1650,6 +1650,15 @@ mod tests {
         }
     }
 
+    #[test]
+    fn workspace_label_resolves_default_dot_to_current_folder() {
+        let mut app = app();
+        app.config.workspace = ".".into();
+        let cwd = std::env::current_dir().unwrap();
+        let expected = cwd.file_name().unwrap().to_string_lossy();
+        assert_eq!(app.workspace_label(), expected);
+    }
+
     fn screen_text(terminal: &Terminal<TestBackend>) -> String {
         use unicode_width::UnicodeWidthStr;
         let buffer = terminal.backend().buffer();

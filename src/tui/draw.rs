@@ -55,6 +55,13 @@ fn draw_corgi_sprite(frame: &mut Frame, area: Rect) {
 }
 
 impl App {
+    pub(super) fn workspace_label(&self) -> String {
+        self.config.workspace.canonicalize().ok()
+            .and_then(|path| path.file_name().map(|name| name.to_string_lossy().into_owned()))
+            .or_else(|| self.config.workspace.file_name().map(|name| name.to_string_lossy().into_owned()))
+            .unwrap_or_else(|| self.config.workspace.display().to_string())
+    }
+
     fn draw_showcase_sidebar(&self, frame: &mut Frame, area: Rect) {
         let block = Block::bordered()
             .title(" KORGI / SYSTEM ")
@@ -75,7 +82,7 @@ impl App {
         ]).areas(inner);
         let state = if self.stopping { "STOPPING" } else if self.approval.is_some() { "APPROVAL" }
             else if self.generation.is_some() { "RUNNING" } else { "READY" };
-        let project = self.config.workspace.file_name().and_then(|name| name.to_str()).unwrap_or("workspace");
+        let project = self.workspace_label();
         let model = self.config.model.chars().take(info.width.saturating_sub(11) as usize).collect::<String>();
         let step = self.context.as_ref().map_or(0, |context| context.step);
         let lines = vec![

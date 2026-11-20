@@ -236,7 +236,8 @@ pub fn validate(call: &ToolCall) -> Result<()> {
             basic_http_url(&args.url)?;
         }
         "execute_shell" => {
-            let _: ShellArgs = serde_json::from_value(call.arguments.clone())?;
+            let args: ShellArgs = serde_json::from_value(call.arguments.clone())?;
+            reject_blocked_shell_commands(&args.command)?;
         }
         "web_search" => {
             let args: SearchArgs = serde_json::from_value(call.arguments.clone())?;
@@ -463,7 +464,8 @@ pub fn prepare(sandbox: &Sandbox, call: &ToolCall) -> Result<Plan> {
             if args.command.trim().is_empty() || args.command.len() > 16 * 1024 {
                 bail!("Shell 命令为空或过长");
             }
-            let preview = format!("Shell 待审批\n工作目录：{}\n隔离：仅工作区可写，无网络，不继承宿主环境变量。\n命令：\n{}\n无法提前预测 Shell 的文件变更 Diff。若沙箱不可用将拒绝执行。", sandbox.root.display(), args.command);
+            reject_blocked_shell_commands(&args.command)?;
+            let preview = format!("Shell 待审批\n工作目录：{}\n隔离：宿主文件系统只读，工作区可写；可使用网络和宿主 PATH。\n命令：\n{}\n无法提前预测 Shell 的文件变更 Diff。若沙箱不可用将拒绝执行。", sandbox.root.display(), args.command);
             Ok(Plan::Shell {
                 root: sandbox.root.clone(),
                 command: args.command,
@@ -475,6 +477,14 @@ pub fn prepare(sandbox: &Sandbox, call: &ToolCall) -> Result<Plan> {
             call.name
         ),
     }
+}
+
+fn reject_blocked_shell_commands(command: &str) -> Result<()> {
+    let blocked = regex::Regex::new(r"(?i)(^|[\s;&|()])(?:sudo|doas|rm|rmdir|unlink)(?:\s|$|[;&|()])")?;
+    if blocked.is_match(command) {
+        bail!("Shell 不允许 sudo 或删除命令（rm、rmdir、unlink）");
+    }
+    Ok(())
 }
 
 fn regular_file(path: &Path) -> Result<File> {
@@ -823,6 +833,15 @@ pub async fn detect_web_search(candidate: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn shell_policy_rejects_direct_privilege_and_delete_commands() {
+        for command in ["sudo -n true", "rm -rf /tmp/x", "echo ok; rmdir old", "doas id", "unlink file"] {
+            assert!(super::reject_blocked_shell_commands(command).is_err(), "{command}");
+        }
+        for command in ["conda run -n base python demo.py", "python demo.py", "printf ready"] {
+            assert!(super::reject_blocked_shell_commands(command).is_ok(), "{command}");
+        }
+    }
     use super::*;
     use clap::Parser;
     use std::os::unix::fs::symlink;
