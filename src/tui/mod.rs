@@ -1438,6 +1438,7 @@ fn terminal_event(app: &mut App, event: Event) -> Result<bool> {
                 Event::Mouse(mouse)
                     if app.picker.is_none()
                         && (app.chat_area.contains(Position::new(mouse.column, mouse.row))
+                            || (app.selection.is_some() && matches!(mouse.kind, MouseEventKind::Drag(event::MouseButton::Left) | MouseEventKind::Up(event::MouseButton::Left)))
                             || (matches!(mouse.kind, MouseEventKind::ScrollUp | MouseEventKind::ScrollDown)
                                 && mouse.row >= app.chat_area.y
                                 && mouse.row < app.chat_area.bottom())) =>
@@ -1450,10 +1451,19 @@ fn terminal_event(app: &mut App, event: Event) -> Result<bool> {
                         }
                         MouseEventKind::Drag(event::MouseButton::Left) => {
                             if let Some((_, end)) = &mut app.selection {
-                                *end = Position::new(mouse.column, mouse.row);
+                                *end = Position::new(
+                                    mouse.column.clamp(app.chat_area.x.saturating_add(1), app.chat_area.right().saturating_sub(2).max(app.chat_area.x.saturating_add(1))),
+                                    mouse.row.clamp(app.chat_area.y.saturating_add(1), app.chat_area.bottom().saturating_sub(2).max(app.chat_area.y.saturating_add(1))),
+                                );
                             }
                         }
                         MouseEventKind::Up(event::MouseButton::Left) => {
+                            if let Some((_, end)) = &mut app.selection {
+                                *end = Position::new(
+                                    mouse.column.clamp(app.chat_area.x.saturating_add(1), app.chat_area.right().saturating_sub(2).max(app.chat_area.x.saturating_add(1))),
+                                    mouse.row.clamp(app.chat_area.y.saturating_add(1), app.chat_area.bottom().saturating_sub(2).max(app.chat_area.y.saturating_add(1))),
+                                );
+                            }
                             app.copy_selection()?;
                         }
                         MouseEventKind::ScrollUp => {

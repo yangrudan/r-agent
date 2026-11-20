@@ -20,8 +20,25 @@ pub fn mentioned_paths(prompt: &str) -> Vec<PathBuf> {
 fn paths(prompt: &str) -> Vec<String> {
     let mut paths = Vec::new();
     // /read provides an unambiguous way to include paths containing spaces.
-    if let Some(path) = prompt.strip_prefix("/read ") {
-        return vec![path.trim().trim_matches(['\'', '"']).to_owned()];
+    if let Some(rest) = prompt.strip_prefix("/read ") {
+        let rest = rest.trim_start();
+        if let Some(quote @ ('\'' | '"')) = rest.chars().next() {
+            if let Some(end) = rest[1..].find(quote) {
+                return vec![rest[1..end + 1].to_owned()];
+            }
+            return vec![rest[1..].to_owned()];
+        }
+        let token = rest.split_whitespace().next().unwrap_or("");
+        if PathBuf::from(expand_home(token)).is_file() {
+            return vec![token.to_owned()];
+        }
+        for (end, _) in token.char_indices().rev() {
+            let candidate = &token[..end];
+            if !candidate.is_empty() && PathBuf::from(expand_home(candidate)).is_file() {
+                return vec![candidate.to_owned()];
+            }
+        }
+        return vec![token.to_owned()];
     }
     let chars: Vec<(usize, char)> = prompt.char_indices().collect();
     let mut index = 0;
@@ -171,5 +188,21 @@ mod tests {
         assert_eq!(prepare_sync("你好").unwrap(), ("你好".into(), 0));
         assert!(prepare_sync("/does-not-exist-r-agent-test.py").is_err());
         assert!(prepare_sync("/tmp").is_err());
+    }
+    #[test]
+    fn read_command_separates_file_from_following_question() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("3.py");
+        std::fs::write(&file, "branch = 'left'\n").unwrap();
+        for prompt in [
+            format!("/read {}是怎么做到的选择branch", file.display()),
+            format!("/read \"{}\"是怎么做到的选择branch", file.display()),
+            format!("/read {} 是怎么做到的选择branch", file.display()),
+        ] {
+            let (prepared, count) = prepare_sync(&prompt).unwrap();
+            assert_eq!(count, 1);
+            assert!(prepared.contains("branch = 'left'"));
+            assert!(prepared.contains("是怎么做到的选择branch"));
+        }
     }
 }
