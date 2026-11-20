@@ -349,6 +349,14 @@ impl App {
                         }
                     }
                 }
+                if let Some(menu) = self.copy_menu {
+                    frame.render_widget(Clear, menu);
+                    frame.render_widget(
+                        Paragraph::new(" 复制选中内容 ").style(Style::new().fg(CREAM).bg(PANEL))
+                            .block(Block::bordered().title(" 操作 ").border_style(Style::new().fg(CYAN)).style(Style::new().bg(PANEL))),
+                        menu,
+                    );
+                }
                 return;
             }
             self.selection = None;
@@ -505,7 +513,7 @@ impl App {
                             self.run_at.elapsed().as_secs_f64(), self.status)
                     } else { self.status.clone() }),
                 Line::from(
-                    "F2 原生拖选/右键复制 · Ctrl+R 思考 · 滚轮/Shift+↑↓ 滚动 · Ctrl+C 连按两次退出",
+                    "左侧拖选 → 右键复制 · Ctrl+R 思考 · Shift+↑↓ 滚动 · Ctrl+C 连按两次退出",
                 )
                 .fg(DIM_CYAN),
             ]).style(Style::new().fg(CYAN).bg(NAVY)),

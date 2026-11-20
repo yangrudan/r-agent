@@ -129,6 +129,7 @@ struct App {
     auto_mode: bool,
     copy_draw_pending: bool,
     selection: Option<(Position, Position)>,
+    copy_menu: Option<Rect>,
     selection_buffer: Option<ratatui::buffer::Buffer>,
     screen_buffer: Option<ratatui::buffer::Buffer>,
     input: String,
@@ -220,6 +221,7 @@ impl App {
             auto_mode: false,
             copy_draw_pending: false,
             selection: None,
+            copy_menu: None,
             selection_buffer: None,
             screen_buffer: None,
             input: String::new(),
@@ -713,6 +715,7 @@ impl App {
 
     fn toggle_mouse(&mut self) {
         self.selection = None;
+        self.copy_menu = None;
         self.selection_buffer = None;
         let result = if self.mouse_capture {
             execute!(io::stdout(), DisableMouseCapture)
@@ -724,9 +727,9 @@ impl App {
                 self.mouse_capture = !self.mouse_capture;
                 self.copy_draw_pending = true;
                 self.status = if self.mouse_capture {
-                    "应用鼠标模式：拖选高亮，松开复制；滚轮浏览；F2 原生鼠标".into()
+                    "应用鼠标模式：左侧拖选，右键打开复制菜单；/mouse 切换原生鼠标".into()
                 } else {
-                    "复制模式：输出和输入框均可拖选 → 右键复制；F2 / Esc 返回（界面暂停刷新）"
+                    "原生鼠标模式：拖选后用终端右键菜单复制；/mouse 切换应用鼠标"
                         .into()
                 };
             }
@@ -1284,10 +1287,8 @@ async fn event_loop(
                 update => app.update(update),
             }
         }
-        if app.mouse_capture || app.copy_draw_pending {
-            terminal.draw(|f| app.draw(f))?;
-            app.copy_draw_pending = false;
-        }
+        terminal.draw(|f| app.draw(f))?;
+        app.copy_draw_pending = false;
     }
 }
 
@@ -1295,6 +1296,23 @@ async fn event_loop(
 fn terminal_event(app: &mut App, event: Event) -> Result<bool> {
     match event {
                 Event::Key(key) if key.kind != KeyEventKind::Release => {
+                    if app.copy_menu.is_some() {
+                        match key.code {
+                            KeyCode::Enter | KeyCode::Char('c') => {
+                                app.copy_selection()?;
+                                app.copy_menu = None;
+                                app.selection = None;
+                                app.selection_buffer = None;
+                                app.status = "选中内容已复制".into();
+                                return Ok(false);
+                            }
+                            KeyCode::Esc => {
+                                app.copy_menu = None;
+                                return Ok(false);
+                            }
+                            _ => {}
+                        }
+                    }
                     if app.selection.is_some()
                         && key.code == KeyCode::Char('c')
                         && key.modifiers.contains(KeyModifiers::CONTROL)
@@ -1302,18 +1320,9 @@ fn terminal_event(app: &mut App, event: Event) -> Result<bool> {
                         app.copy_selection()?;
                         return Ok(false);
                     }
-                    if key.code == KeyCode::F(2) {
-                        app.toggle_mouse();
-                        return Ok(false);
-                    }
-                    if !app.mouse_capture {
-                        if key.code == KeyCode::Esc {
-                            app.toggle_mouse();
-                        }
-                        return Ok(false);
-                    }
                     app.selection = None;
                     app.selection_buffer = None;
+                    app.copy_menu = None;
                     if key.code == KeyCode::BackTab || (key.code == KeyCode::Tab && key.modifiers.contains(KeyModifiers::SHIFT)) {
                         app.toggle_auto_mode();
                         return Ok(false);
@@ -1438,6 +1447,8 @@ fn terminal_event(app: &mut App, event: Event) -> Result<bool> {
                 Event::Mouse(mouse)
                     if app.picker.is_none()
                         && (app.chat_area.contains(Position::new(mouse.column, mouse.row))
+                            || (app.selection.is_some() && matches!(mouse.kind, MouseEventKind::Down(event::MouseButton::Right)))
+                            || (app.copy_menu.is_some() && matches!(mouse.kind, MouseEventKind::Down(event::MouseButton::Left)))
                             || (app.selection.is_some() && matches!(mouse.kind, MouseEventKind::Drag(event::MouseButton::Left) | MouseEventKind::Up(event::MouseButton::Left)))
                             || (matches!(mouse.kind, MouseEventKind::ScrollUp | MouseEventKind::ScrollDown)
                                 && mouse.row >= app.chat_area.y
@@ -1445,9 +1456,33 @@ fn terminal_event(app: &mut App, event: Event) -> Result<bool> {
                 {
                     match mouse.kind {
                         MouseEventKind::Down(event::MouseButton::Left) => {
+                            if let Some(menu) = app.copy_menu.take() {
+                                if menu.contains(Position::new(mouse.column, mouse.row)) {
+                                    app.copy_selection()?;
+                                    app.selection = None;
+                                    app.selection_buffer = None;
+                                    app.status = "选中内容已复制".into();
+                                    return Ok(false);
+                                }
+                            }
+                            if !app.chat_area.contains(Position::new(mouse.column, mouse.row)) {
+                                app.selection = None;
+                                app.selection_buffer = None;
+                                return Ok(false);
+                            }
                             let point = Position::new(mouse.column, mouse.row);
                             app.selection = Some((point, point));
                             app.selection_buffer = app.screen_buffer.clone();
+                        }
+                        MouseEventKind::Down(event::MouseButton::Right) if app.selection.is_some() => {
+                            let width = app.chat_area.width.min(22);
+                            let height = app.chat_area.height.min(3);
+                            app.copy_menu = Some(Rect::new(
+                                mouse.column.min(app.chat_area.right().saturating_sub(width)).max(app.chat_area.x),
+                                mouse.row.min(app.chat_area.bottom().saturating_sub(height)).max(app.chat_area.y),
+                                width,
+                                height,
+                            ));
                         }
                         MouseEventKind::Drag(event::MouseButton::Left) => {
                             if let Some((_, end)) = &mut app.selection {
@@ -1464,7 +1499,7 @@ fn terminal_event(app: &mut App, event: Event) -> Result<bool> {
                                     mouse.row.clamp(app.chat_area.y.saturating_add(1), app.chat_area.bottom().saturating_sub(2).max(app.chat_area.y.saturating_add(1))),
                                 );
                             }
-                            app.copy_selection()?;
+                            app.status = "已选中左侧内容；右键打开复制菜单".into();
                         }
                         MouseEventKind::ScrollUp => {
                             app.selection = None;
@@ -1716,6 +1751,22 @@ mod tests {
         if std::env::var_os("R_AGENT_VISUAL_PREVIEW").is_some() {
             std::fs::write("/tmp/r-agent-tui-preview.json", serde_json::to_vec(&rows).unwrap()).unwrap();
         }
+    }
+
+    #[test]
+    fn dragging_into_sidebar_keeps_selection_and_copy_menu_in_output() {
+        let mut app = app();
+        let mut terminal = Terminal::new(TestBackend::new(120, 35)).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let mouse = |kind, column, row| Event::Mouse(event::MouseEvent { kind, column, row, modifiers: KeyModifiers::NONE });
+        terminal_event(&mut app, mouse(MouseEventKind::Down(event::MouseButton::Left), 4, 8)).unwrap();
+        terminal_event(&mut app, mouse(MouseEventKind::Drag(event::MouseButton::Left), 110, 10)).unwrap();
+        terminal_event(&mut app, mouse(MouseEventKind::Up(event::MouseButton::Left), 110, 10)).unwrap();
+        assert!(app.selection.unwrap().1.x < app.chat_area.right());
+        terminal_event(&mut app, mouse(MouseEventKind::Down(event::MouseButton::Right), 110, 10)).unwrap();
+        assert!(app.copy_menu.unwrap().right() <= app.chat_area.right());
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        assert!(screen_text(&terminal).contains("复制选中内容"));
     }
 
     #[test]
