@@ -8,8 +8,24 @@ use crate::{
 };
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
-use std::time::Duration;
-use tokio::sync::mpsc;
+use std::{future::Future, time::Duration};
+use tokio::sync::{mpsc, watch};
+
+async fn until_idle<F: Future>(future: F, progress: &mut watch::Receiver<tokio::time::Instant>, idle: Duration) -> Option<F::Output> {
+    tokio::pin!(future);
+    loop {
+        let deadline = { *progress.borrow_and_update() + idle };
+        tokio::select! {
+            result = &mut future => return Some(result),
+            _ = tokio::time::sleep_until(deadline) => {
+                if tokio::time::Instant::now().duration_since(*progress.borrow()) >= idle { return None; }
+            }
+            changed = progress.changed() => {
+                if changed.is_err() { return None; }
+            }
+        }
+    }
+}
 
 #[derive(Debug)]
 pub enum Control {
@@ -289,6 +305,19 @@ fn preview_boundary(response: &str) -> usize {
     response.len() - keep
 }
 
+fn unsupported_save_claim(answer: &str, history: &[Message]) -> bool {
+    let claims_saved = ["已保存", "已经保存", "已写入", "已经写入", "已创建", "已经创建", "会保存", "这就保存"]
+        .iter().any(|phrase| answer.contains(phrase));
+    if !claims_saved { return false; }
+    let requested_write = history.iter().rev().filter_map(|message| match message {
+        Message::User(text) => Some(text.as_str()),
+        _ => None,
+    }).take(6).any(|text| ["存", "写入", "创建文件", "生成文件"].iter().any(|word| text.contains(word)));
+    if !requested_write { return false; }
+    !history.iter().rev().take_while(|message| !matches!(message, Message::User(_)))
+        .any(|message| matches!(message, Message::ToolResult { name, outcome: ToolOutcome::Success(_) } if name == "write_file"))
+}
+
 fn tool_label(call: &crate::parser::ToolCall) -> String {
     match call.name.as_str() {
         "read_file" => format!(
@@ -359,11 +388,15 @@ pub async fn run(
     let event_trace = trace.clone();
     let mut phases = crate::trace::PhaseClock::default();
     let mut observed_history = history.len();
+    let (progress_tx, mut progress_rx) = watch::channel(tokio::time::Instant::now());
     let mut emit = move |event: Event| {
         if let Event::Phase(label) = &event {
             if !phases.transition(label, event_trace.as_ref()) {
                 return;
             }
+        }
+        if matches!(&event, Event::Content(_) | Event::Reasoning(_) | Event::Phase(_) | Event::SteerApplied(_) | Event::Context(_) | Event::Approval { .. } | Event::ApprovalClosed | Event::History(_)) {
+            progress_tx.send_replace(tokio::time::Instant::now());
         }
         if let Some(trace) = &event_trace {
             match &event {
@@ -449,12 +482,16 @@ pub async fn run(
         )
         .await
     };
-    let mut error = match tokio::time::timeout(Duration::from_secs(config.run_timeout), result)
+    let mut error = match until_idle(result, &mut progress_rx, Duration::from_secs(config.run_timeout))
         .await
     {
-        Ok(Ok(())) => None,
-        Ok(Err(error)) => Some(format!("{error:#}")),
-        Err(_) => Some("Agent 达到总时间上限，执行已停止；进行中的操作可能已产生部分变更".into()),
+        Some(Ok(())) => None,
+        Some(Err(error)) => Some(format!("{error:#}")),
+        None => Some(format!(
+            "Agent 连续 {} 秒没有进展，执行已停止{}",
+            config.run_timeout,
+            if active.is_some() { "；进行中的操作可能已产生部分变更" } else { "" }
+        )),
     };
     if let Some((response, name)) = active.take() {
         record_tool(
@@ -462,7 +499,7 @@ pub async fn run(
             &response,
             &name,
             Err(anyhow::anyhow!(
-                "执行被总时间上限打断；可能已产生部分变更，需核实"
+                "执行被无进展超时打断；可能已产生部分变更，需核实"
             )),
             &mut emit,
         );
@@ -583,7 +620,7 @@ async fn inner(
             request_config.model = config.fallback_models.iter().find(|model| *model != &config.model).cloned()
                 .unwrap_or_else(|| "DeepSeek-V4-Flash".into());
             request_config.fallback_models.clear();
-            emit(Event::Status(format!("021 工具协议连续失败，改用 {} 继续本轮", request_config.model)));
+            emit(Event::Status(format!("021 连续输出不可执行结果，改用 {} 继续本轮", request_config.model)));
         }
         request_config.max_tokens = config
             .max_tokens
@@ -714,6 +751,11 @@ async fn inner(
             parser::parse(&response)
         };
         let action = decoded.and_then(|action| {
+            if let Action::Final(answer) = &action {
+                if unsupported_save_claim(answer, history) {
+                    return Err(anyhow::anyhow!("没有本轮成功的 write_file 结果，不能承诺或声称已保存文件。请实际调用 write_file，收到成功结果后再回答"));
+                }
+            }
             if state.must_retry_tool && matches!(action, Action::Final(_)) {
                 return Err(parser::PendingToolRepair.into());
             }
@@ -1017,6 +1059,21 @@ mod tests {
     use super::*;
     use clap::Parser;
 
+    #[tokio::test]
+    async fn idle_limit_resets_on_progress_but_expires_when_stalled() {
+        let (tx, mut rx) = watch::channel(tokio::time::Instant::now());
+        let worker = async {
+            for _ in 0..5 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                tx.send_replace(tokio::time::Instant::now());
+            }
+            7
+        };
+        assert_eq!(until_idle(worker, &mut rx, Duration::from_millis(35)).await, Some(7));
+        let (_tx, mut rx) = watch::channel(tokio::time::Instant::now());
+        assert_eq!(until_idle(std::future::pending::<()>(), &mut rx, Duration::from_millis(15)).await, None);
+    }
+
     #[test]
     fn partial_control_tags_are_held_until_tool_classification() {
         let prefix = "先读文件。";
@@ -1032,6 +1089,16 @@ mod tests {
                 prefix.len()
             );
         }
+    }
+
+    #[test]
+    fn save_claim_requires_a_successful_write_in_current_turn() {
+        let mut history = vec![Message::User("存呀".into())];
+        assert!(unsupported_save_claim("好的，我已经保存了文件。", &history));
+        assert!(unsupported_save_claim("好的，我这就保存。", &history));
+        assert!(!unsupported_save_claim("抱歉，文件没有成功保存。", &history));
+        history.push(Message::ToolResult { name: "write_file".into(), outcome: ToolOutcome::Success(json!({"path":"example.py"})) });
+        assert!(!unsupported_save_claim("文件已保存。", &history));
     }
 
     #[test]

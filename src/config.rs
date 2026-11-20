@@ -126,10 +126,10 @@ pub struct Config {
     #[arg(long)]
     pub no_stream_usage: bool,
     /// 每轮最多模型决策次数（包括格式修正）
-    #[arg(long, default_value = "32", value_parser = clap::value_parser!(u64).range(1..=128))]
+    #[arg(long, default_value = "128", value_parser = clap::value_parser!(u64).range(1..=128))]
     pub max_steps: u64,
-    /// 每轮 Agent 总时间上限（含等待审批）
-    #[arg(long, default_value = "600", value_parser = clap::value_parser!(u64).range(1..))]
+    /// 连续无进展的超时秒数（含等待模型、工具和人工审批）
+    #[arg(long, default_value = "1800", value_parser = clap::value_parser!(u64).range(1..))]
     pub run_timeout: u64,
     /// Prompt；包含空格时请加引号
     pub prompt: Option<String>,
