@@ -9,7 +9,7 @@ Rust 异步 TUI，支持流式回答、连续对话、单步串行工具循环�
 cargo build --locked
 cargo install --path . --locked
 export MASS_API_KEY='你的密钥'
-r-agent
+R
 ```
 
 默认 API 根地址为 `http://i-nhi.zhejianglab.org/maas/v1`，默认模型为 `DeepSeek-V4-Flash`。
@@ -18,10 +18,10 @@ r-agent
 
 ```sh
 # 单次任务也走完整 Agent 循环；只有自然语言回答写入 stdout，进度与审批写入 stderr
-r-agent '读取 src/config.rs，解释配置项，不修改文件'
-r-agent --show-reasoning '分析当前工作区的目录结构'
-r-agent --workspace /path/to/project --read-root /path/to/reference
-r-agent --help
+R '读取 src/config.rs，解释配置项，不修改文件'
+R --show-reasoning '分析当前工作区的目录结构'
+R --workspace /path/to/project --read-root /path/to/reference
+R --help
 ```
 
 ![show](docs/tui.png)

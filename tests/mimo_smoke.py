@@ -46,7 +46,7 @@ try:
                    MASS_API_KEY='must-not-leak', MASS_MODEL='wrong-model',
                    MASS_FALLBACK_MODELS='wrong-fallback')
         result = subprocess.run([
-            str(ROOT / 'target/debug/r-agent'), '--provider', 'mimo',
+            str(ROOT / 'target/debug/R'), '--provider', 'mimo',
             '--base-url', f'http://127.0.0.1:{server.server_port}/v1',
             '--workspace', directory, 'Read sample.txt'
         ], env=env, text=True, capture_output=True, timeout=15)

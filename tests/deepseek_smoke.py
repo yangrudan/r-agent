@@ -64,7 +64,7 @@ try:
                    MASS_API_KEY='must-not-leak', MIMO_API_KEY='must-not-leak',
                    MASS_MODEL='wrong-model', MASS_FALLBACK_MODELS='wrong-fallback',
                    MIMO_MODEL='wrong-mimo-model', MIMO_BASE_URL='http://must-not-leak.invalid')
-        base = [str(ROOT / 'target/debug/r-agent'), '--provider', 'deepseek',
+        base = [str(ROOT / 'target/debug/R'), '--provider', 'deepseek',
                 '--base-url', f'http://127.0.0.1:{server.server_port}',
                 '--workspace', directory]
         result = subprocess.run(base + ['Read sample.txt'], env=env, text=True, capture_output=True, timeout=15)

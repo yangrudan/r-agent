@@ -26,7 +26,7 @@ impl Provider {
 
 /// 向内部模型发送一次 Prompt，并立即打印流式回复。
 #[derive(Parser, Clone)]
-#[command(version, about)]
+#[command(name = "R", version, about)]
 pub struct Config {
     /// 模型服务提供方
     #[arg(long, env = "R_AGENT_PROVIDER", value_enum, default_value = "maas")]
@@ -71,11 +71,8 @@ pub struct Config {
     #[arg(long)]
     pub trace_file: Option<std::path::PathBuf>,
     /// 将现有 JSONL trace 转为 Perfetto 可打开的 Chrome Trace JSON
-    #[arg(long, value_name = "JSONL", conflicts_with = "prompt")]
-    pub export_perfetto: Option<std::path::PathBuf>,
-    /// Perfetto 导出文件路径；默认在输入文件旁生成 .perfetto.json
-    #[arg(long, requires = "export_perfetto")]
-    pub perfetto_output: Option<std::path::PathBuf>,
+    #[arg(long, num_args = 2, value_names = ["原文件", "目标文件"], conflicts_with = "prompt")]
+    pub perf: Option<Vec<std::path::PathBuf>>,
     /// 在 trace 中额外记录对话、模型输出和工具内容，仅排查时开启
     #[arg(long, requires = "trace_file")]
     pub trace_content: bool,

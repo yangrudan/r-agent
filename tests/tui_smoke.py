@@ -59,7 +59,7 @@ master, slave = pty.openpty()
 fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack('HHHH', 30, 100, 0, 0))
 before = termios.tcgetattr(slave)
 env = dict(os.environ, MASS_API_KEY='test-key', TERM='xterm-256color')
-process = subprocess.Popen(['target/debug/r-agent', '--base-url', f'http://127.0.0.1:{server.server_port}/v1', '--model', 'First'], stdin=slave, stdout=slave, stderr=slave, env=env)
+process = subprocess.Popen(['target/debug/R', '--base-url', f'http://127.0.0.1:{server.server_port}/v1', '--model', 'First'], stdin=slave, stdout=slave, stderr=slave, env=env)
 output = bytearray()
 
 

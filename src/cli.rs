@@ -41,8 +41,8 @@ pub async fn run() -> Result<()> {
     let matches = Config::command().get_matches();
     let mut config = Config::from_arg_matches(&matches)?;
     config.initialize(&matches);
-    if let Some(input) = &config.export_perfetto {
-        let output = config.perfetto_output.clone().unwrap_or_else(|| input.with_extension("perfetto.json"));
+    if let Some(paths) = &config.perf {
+        let [input, output] = paths.as_slice() else { unreachable!("clap 要求 --perf 恰好两个路径") };
         crate::trace::export_perfetto(input, &output)?;
         println!("Perfetto trace: {}", output.display());
         return Ok(());

@@ -15,7 +15,7 @@ import time
 import urllib.parse
 
 ROOT = Path(__file__).resolve().parents[1]
-BIN = str(ROOT / 'target/debug/r-agent')
+BIN = str(ROOT / 'target/debug/R')
 seen = []
 errors = []
 get_hits = []
