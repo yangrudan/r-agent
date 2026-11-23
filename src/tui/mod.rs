@@ -822,6 +822,19 @@ impl App {
                 return false;
             }
         }
+        let claimed_write_approval = self.turns.last().is_some_and(|turn| {
+            ["diff", "Diff", "写入", "重写", "保存文件"].iter().any(|word| turn.content.contains(word))
+                && ["确认", "批准", "输入 y", "等待"].iter().any(|word| turn.content.contains(word))
+        });
+        if input.eq_ignore_ascii_case("y") && self.approval.is_none() && claimed_write_approval {
+            self.reset_input();
+            self.status = if self.auto_mode {
+                "没有待审批操作；AUTO 会自动批准普通工具，模型还没有提交有效工具调用".into()
+            } else {
+                "没有待审批操作；模型还没有提交有效工具调用".into()
+            };
+            return false;
+        }
         if input == "/session" {
             self.status = self.session.as_ref().map_or_else(|| "没有活动会话".into(), |s| format!("当前会话：{}", s.id));
             self.reset_input();
@@ -1173,7 +1186,8 @@ impl App {
         });
         let (control_tx, control_rx) = mpsc::unbounded_channel();
         self.controls = Some(control_tx);
-        let config = self.config.clone();
+        let mut config = self.config.clone();
+        config.auto_approve_tools = self.auto_mode;
         let history = self.history.clone();
         let tx = self.tx.clone();
         self.request_id += 1;
@@ -1869,6 +1883,17 @@ mod tests {
         }));
         assert!(app.approval.is_none());
         assert!(matches!(rx.try_recv(), Ok(Control::Approve { token: 9, allow: true })));
+    }
+
+    #[test]
+    fn auto_mode_explains_y_without_pending_approval() {
+        let mut app = app();
+        app.auto_mode = true;
+        app.turns.push(Turn { content: "我现在写入 index.html，等待你确认".into(), ..Turn::default() });
+        app.input = "y".into();
+        app.submit();
+        assert!(app.generation.is_none());
+        assert!(app.status.contains("没有待审批操作"));
     }
 
     #[tokio::test]

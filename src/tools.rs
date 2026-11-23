@@ -105,7 +105,11 @@ impl Sandbox {
             self.root.join(path)
         };
         let resolved = if writing {
-            let parent = path.parent().context("路径没有父目录")?.canonicalize()?;
+            let parent_path = path.parent().context("路径没有父目录")?;
+            let parent = parent_path.canonicalize().with_context(|| format!(
+                "写入父目录不存在或不可访问：{}；先创建目录，再重试原路径",
+                parent_path.display()
+            ))?;
             let file = path.file_name().context("文件名无效")?;
             let target = parent.join(file);
             if fs::symlink_metadata(&target).is_ok_and(|m| m.file_type().is_symlink()) {
@@ -257,7 +261,8 @@ pub fn validate(call: &ToolCall) -> Result<()> {
             let _: GrepArgs = serde_json::from_value(call.arguments.clone())?;
         }
         "write_file" => {
-            let _: WriteArgs = serde_json::from_value(call.arguments.clone())?;
+            let args: WriteArgs = serde_json::from_value(call.arguments.clone())?;
+            reject_placeholder_write(&args.content)?;
         }
         "http_get" => {
             let args: HttpArgs = serde_json::from_value(call.arguments.clone())?;
@@ -284,6 +289,14 @@ fn validate_search_query(query: &str) -> Result<()> {
     }
     if query.chars().count() > 500 {
         bail!("web_search 查询过长（最多 500 字符）");
+    }
+    Ok(())
+}
+
+fn reject_placeholder_write(content: &str) -> Result<()> {
+    if ["完整文件等确认后写入", "省略，完整文件", "HTML prepared"]
+        .iter().any(|marker| content.contains(marker)) {
+        bail!("write_file 内容仍是占位稿；请提交完整文件内容，不能把占位稿作为完成结果");
     }
     Ok(())
 }
@@ -463,6 +476,7 @@ pub fn prepare(sandbox: &Sandbox, call: &ToolCall) -> Result<Plan> {
         }
         "write_file" => {
             let args: WriteArgs = serde_json::from_value(call.arguments.clone())?;
+            reject_placeholder_write(&args.content)?;
             if args.content.len() as u64 > FILE_LIMIT {
                 bail!("写入内容超过 256 KiB");
             }
@@ -884,6 +898,11 @@ mod tests {
         for seconds in [0, 1801] {
             assert!(validate(&call("execute_shell", json!({"command":"printf ready", "timeout_secs":seconds}))).is_err());
         }
+    }
+    #[test]
+    fn placeholder_html_is_not_accepted_as_a_completed_write() {
+        let call = call("write_file", json!({"path":"index.html","content":"<script>// 省略，完整文件等确认后写入\nconsole.log('HTML prepared')</script>"}));
+        assert!(validate(&call).is_err());
     }
     use super::*;
     use clap::Parser;
