@@ -172,6 +172,15 @@ struct WriteArgs {
 #[serde(deny_unknown_fields)]
 struct ShellArgs {
     command: String,
+    #[serde(default = "default_shell_timeout")]
+    timeout_secs: u64,
+}
+
+fn default_shell_timeout() -> u64 { 300 }
+
+fn validate_shell_timeout(seconds: u64) -> Result<()> {
+    if !(1..=1800).contains(&seconds) { bail!("Shell 超时必须在 1 到 1800 秒之间"); }
+    Ok(())
 }
 
 #[derive(Debug, Deserialize)]
@@ -204,6 +213,7 @@ pub enum Plan {
     Shell {
         root: PathBuf,
         command: String,
+        timeout_secs: u64,
         preview: String,
     },
     /// 只读、免审批：preview 为 None 即落入自动执行路径。
@@ -256,6 +266,7 @@ pub fn validate(call: &ToolCall) -> Result<()> {
         "execute_shell" => {
             let args: ShellArgs = serde_json::from_value(call.arguments.clone())?;
             reject_blocked_shell_commands(&args.command)?;
+            validate_shell_timeout(args.timeout_secs)?;
         }
         "web_search" => {
             let args: SearchArgs = serde_json::from_value(call.arguments.clone())?;
@@ -483,10 +494,12 @@ pub fn prepare(sandbox: &Sandbox, call: &ToolCall) -> Result<Plan> {
                 bail!("Shell 命令为空或过长");
             }
             reject_blocked_shell_commands(&args.command)?;
-            let preview = format!("Shell 待审批\n工作目录：{}\n隔离：宿主文件系统只读，工作区可写；可使用网络和宿主 PATH。\n命令：\n{}\n无法提前预测 Shell 的文件变更 Diff。若沙箱不可用将拒绝执行。", sandbox.root.display(), args.command);
+            validate_shell_timeout(args.timeout_secs)?;
+            let preview = format!("Shell 待审批\n工作目录：{}\n超时：{} 秒\n隔离：宿主文件系统只读，工作区可写；可使用网络和宿主 PATH。\n命令：\n{}\n无法提前预测 Shell 的文件变更 Diff。若沙箱不可用将拒绝执行。", sandbox.root.display(), args.timeout_secs, args.command);
             Ok(Plan::Shell {
                 root: sandbox.root.clone(),
                 command: args.command,
+                timeout_secs: args.timeout_secs,
                 preview,
             })
         }
@@ -579,7 +592,7 @@ pub async fn execute(plan: Plan, sandbox: &Sandbox) -> Result<Value> {
             commit_write(sandbox, &path, before.as_deref(), &content)?;
             Ok(json!({"path":path,"written_bytes":content.len()}))
         }
-        Plan::Shell { root, command, .. } => shell(&root, &command).await,
+        Plan::Shell { root, command, timeout_secs, .. } => shell(&root, &command, timeout_secs).await,
     }
 }
 
@@ -858,6 +871,18 @@ mod tests {
         }
         for command in ["conda run -n base python demo.py", "python demo.py", "printf ready"] {
             assert!(super::reject_blocked_shell_commands(command).is_ok(), "{command}");
+        }
+    }
+    #[test]
+    fn shell_timeout_defaults_to_five_minutes_and_is_bounded() {
+        let root = tempfile::tempdir().unwrap();
+        let sandbox = sandbox(root.path());
+        let plan = prepare(&sandbox, &call("execute_shell", json!({"command":"printf ready"}))).unwrap();
+        assert!(matches!(plan, Plan::Shell { timeout_secs: 300, .. }));
+        let plan = prepare(&sandbox, &call("execute_shell", json!({"command":"printf ready", "timeout_secs": 900}))).unwrap();
+        assert!(matches!(plan, Plan::Shell { timeout_secs: 900, .. }));
+        for seconds in [0, 1801] {
+            assert!(validate(&call("execute_shell", json!({"command":"printf ready", "timeout_secs":seconds}))).is_err());
         }
     }
     use super::*;

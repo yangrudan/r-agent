@@ -251,11 +251,29 @@ fn normalize_legacy_object(value: Value) -> Result<ToolCall> {
 /// No DSML path can bypass tool schemas, serial scheduling, permissions or approval.
 fn parse_dsml(response: &str) -> Result<Action> {
     static TAG: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"<(/?)｜DSML｜\s*(calls|tool_calls|invoke|parameter)([^>]*)>").unwrap()
+        regex::Regex::new(r"<(/?)｜DSML｜\s*(calls|tool_calls|_call|invoke|parameter)([^>]*)>").unwrap()
     });
     let normalized = TAG
         .replace_all(response, "<$1｜DSML｜$2$3>")
-        .replace("｜tool_calls>", "｜calls>");
+        .replace("｜tool_calls>", "｜calls>")
+        .replace("｜_call>", "｜calls>");
+    // Some gateways omit the outer calls tag but still return one complete
+    // invoke. Accept only that exact shape; partial or multiple calls remain errors.
+    let normalized = if !normalized.contains("<｜DSML｜calls>") {
+        let invoke = normalized.find("<｜DSML｜invoke ");
+        let close = normalized.find("</｜DSML｜invoke>");
+        match (invoke, close) {
+            (Some(start), Some(end)) if normalized[..start].trim().is_empty()
+                && normalized.matches("<｜DSML｜invoke ").count() == 1
+                && normalized.matches("</｜DSML｜invoke>").count() == 1
+                && matches!(normalized[end + "</｜DSML｜invoke>".len()..].trim(), "" | "</｜DSML｜calls>") => {
+                format!("<｜DSML｜calls>{}</｜DSML｜calls>", &normalized[start..end + "</｜DSML｜invoke>".len()])
+            }
+            _ => normalized,
+        }
+    } else {
+        normalized
+    };
     let start = normalized
         .find("<｜DSML｜calls>")
         .context("DSML 缺少 calls 容器，请改用单个 JSON 工具调用")?;
@@ -377,6 +395,8 @@ mod tests {
         for source in [
             r#"<｜DSML｜ calls><｜DSML｜ invoke name="execute_shell"><｜DSML｜ parameter name="arguments" string="false">{"command":"curl http://127.0.0.1:4188/"}</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"#,
             r#"<｜DSML｜tool_calls><｜DSML｜invoke name="read_file"><｜DSML｜parameter name="path" string="true">src/main.rs</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜tool_calls>"#,
+            r#"<｜DSML｜_call><｜DSML｜invoke name="read_file"><｜DSML｜parameter name="path" string="true">src/main.rs</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜_call>"#,
+            r#"<｜DSML｜invoke name="read_file"><｜DSML｜parameter name="path" string="true">src/main.rs</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜_call>"#,
         ] {
             let Action::Tool(call) = parse(source).unwrap() else {
                 panic!()
@@ -385,6 +405,8 @@ mod tests {
         }
         let one = r#"<｜DSML｜ invoke name="read_file"><｜DSML｜ parameter name="path" string="true">a</｜DSML｜ parameter></｜DSML｜ invoke>"#;
         assert!(parse(&format!("<｜DSML｜ calls>{one}{one}</｜DSML｜ calls>")).is_err());
+        assert!(parse(&format!("{one}{one}</｜DSML｜_call>")).is_err());
+        assert!(parse("<｜DSML｜invoke name=\"read_file\"><｜DSML｜parameter name=\"path\" string=\"true\">a").is_err());
         assert!(parse("<｜DSML｜ calls>").is_err());
         assert!(matches!(
             parse(&format!(

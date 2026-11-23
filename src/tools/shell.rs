@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 use std::{path::Path, process::Stdio};
 use tokio::{io::AsyncReadExt, process::Command};
 
-pub(super) async fn shell(root: &Path, command: &str) -> Result<Value> {
+pub(super) async fn shell(root: &Path, command: &str, timeout_secs: u64) -> Result<Value> {
     let mut cmd = Command::new("/usr/bin/bwrap");
     let path = std::env::var("PATH").unwrap_or_else(|_| "/usr/local/bin:/usr/bin:/bin".into());
     let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
@@ -42,7 +42,9 @@ pub(super) async fn shell(root: &Path, command: &str) -> Result<Value> {
     .arg(root)
     .arg("--chdir")
     .arg(root)
-    .args(["--", "/bin/sh", "-c"])
+    // Stop on a failed command or pipeline instead of reporting the status of
+    // an unrelated final `cat`, `head`, or `echo` as the whole script's status.
+    .args(["--", "/bin/bash", "-e", "-o", "pipefail", "-c"])
     .arg(command)
     .env_clear()
     .stdin(Stdio::null())
@@ -51,11 +53,11 @@ pub(super) async fn shell(root: &Path, command: &str) -> Result<Value> {
     .kill_on_drop(true);
     // bwrap is the containment boundary; no fallback to unsandboxed host shell.
     unsafe {
-        cmd.pre_exec(|| {
+        cmd.pre_exec(move || {
             for (resource, limit) in [
-                (libc::RLIMIT_CPU, 30),
-                (libc::RLIMIT_FSIZE, 16 * 1024 * 1024),
-                (libc::RLIMIT_AS, 1024 * 1024 * 1024),
+                (libc::RLIMIT_CPU, timeout_secs + 10),
+                (libc::RLIMIT_FSIZE, 1024 * 1024 * 1024),
+                (libc::RLIMIT_AS, 8 * 1024 * 1024 * 1024),
             ] {
                 let limits = libc::rlimit {
                     rlim_cur: limit,
@@ -88,7 +90,7 @@ pub(super) async fn shell(root: &Path, command: &str) -> Result<Value> {
             json!({"exit_code":status.code(),"stdout":String::from_utf8_lossy(&stdout[..stdout.len().min(OUTPUT_LIMIT)]),"stderr":String::from_utf8_lossy(&stderr[..stderr.len().min(OUTPUT_LIMIT)]),"truncated":stdout.len()>OUTPUT_LIMIT || stderr.len()>OUTPUT_LIMIT}),
         )
     };
-    tokio::time::timeout(std::time::Duration::from_secs(30), collect)
+    tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), collect)
         .await
-        .context("Shell 执行超过 30 秒，进程已停止；可能已产生部分工作区变更")?
+        .with_context(|| format!("Shell 执行超过 {timeout_secs} 秒，进程已停止；可能已产生部分工作区变更"))?
 }
