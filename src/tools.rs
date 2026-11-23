@@ -24,6 +24,7 @@ pub struct Sandbox {
     pub web_search: Option<reqwest::Url>,
     read_roots: Vec<PathBuf>,
     explicit_files: Vec<PathBuf>,
+    explicit_dirs: Vec<PathBuf>,
     root_dir: std::sync::Arc<File>,
 }
 
@@ -64,6 +65,7 @@ impl Sandbox {
             root_dir,
             read_roots,
             explicit_files: Vec::new(),
+            explicit_dirs: Vec::new(),
         })
     }
     pub fn grant_prompt(&mut self, input: &str) {
@@ -76,6 +78,8 @@ impl Sandbox {
             if let Ok(p) = p.canonicalize() {
                 if p.is_file() && !self.explicit_files.contains(&p) {
                     self.explicit_files.push(p);
+                } else if p.is_dir() && !self.explicit_dirs.contains(&p) {
+                    self.explicit_dirs.push(p);
                 }
             }
         }
@@ -102,7 +106,8 @@ impl Sandbox {
         let allowed = resolved.starts_with(&self.root)
             || (!writing
                 && (self.read_roots.iter().any(|r| resolved.starts_with(r))
-                    || self.explicit_files.contains(&resolved)));
+                    || self.explicit_files.contains(&resolved)
+                    || self.explicit_dirs.iter().any(|r| resolved.starts_with(r))));
         if !allowed {
             bail!(
                 "路径超出允许范围：{}。只读范围可用 --read-root 增加；写入仅限 workspace",
@@ -1174,6 +1179,26 @@ mod tests {
         )
         .is_err());
         assert!(validate(&call("read_file", json!({"path":"a.txt","extra":"bad"}))).is_err());
+    }
+
+    #[test]
+    fn explicit_external_directory_is_read_only_and_scoped() {
+        let root = tempfile::tempdir().unwrap();
+        let parent = tempfile::tempdir().unwrap();
+        let external = parent.path().join("project");
+        let sibling = parent.path().join("other");
+        fs::create_dir(&external).unwrap();
+        fs::create_dir(&sibling).unwrap();
+        fs::write(external.join("source.rs"), "fn main() {}\n").unwrap();
+        fs::write(sibling.join("secret.txt"), "secret").unwrap();
+        let mut policy = sandbox(root.path());
+        assert!(prepare(&policy, &call("list_dir", json!({"path":external}))).is_err());
+        policy.grant_prompt(&format!("{}读取这里的文件", external.display()));
+        assert!(prepare(&policy, &call("list_dir", json!({"path":external}))).is_ok());
+        assert!(prepare(&policy, &call("read_file", json!({"path":external.join("source.rs")}))).is_ok());
+        assert!(prepare(&policy, &call("grep_search", json!({"path":external,"pattern":"main"}))).is_ok());
+        assert!(prepare(&policy, &call("read_file", json!({"path":sibling.join("secret.txt")}))).is_err());
+        assert!(prepare(&policy, &call("write_file", json!({"path":external.join("source.rs"),"content":"changed"}))).is_err());
     }
     #[tokio::test]
     async fn write_is_preview_only_then_commits_or_rejects_stale_snapshot() {

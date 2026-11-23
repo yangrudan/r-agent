@@ -79,11 +79,11 @@ fn paths(prompt: &str) -> Vec<String> {
             }
             let end = chars.get(end_index).map_or(prompt.len(), |p| p.0);
             let token = prompt[start..end].trim_end_matches([',', ';', '!', '?']);
-            // Chinese instructions can immediately follow a filename, e.g. a.py读一下.
+            // Chinese instructions can immediately follow a file or directory path.
             let mut candidate = token;
             if !PathBuf::from(expand_home(token)).exists() {
                 for (offset, c) in token.char_indices().rev() {
-                    if !c.is_ascii() && PathBuf::from(expand_home(&token[..offset])).is_file() {
+                    if !c.is_ascii() && PathBuf::from(expand_home(&token[..offset])).exists() {
                         candidate = &token[..offset];
                         break;
                     }
@@ -204,5 +204,12 @@ mod tests {
             assert!(prepared.contains("branch = 'left'"));
             assert!(prepared.contains("是怎么做到的选择branch"));
         }
+    }
+
+    #[test]
+    fn recognizes_directory_before_adjacent_chinese() {
+        let dir = tempfile::tempdir().unwrap();
+        let prompt = format!("{}读取这里的文件, 说说在干啥", dir.path().display());
+        assert_eq!(mentioned_paths(&prompt), vec![dir.path().to_path_buf()]);
     }
 }

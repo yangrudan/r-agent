@@ -91,6 +91,7 @@ execute_shell: {"command":"Shell命令"}，需人工审批，在 Bubblewrap 沙�
 
 fn system(config: &Config, sandbox: &Sandbox) -> String {
     let mut text = format!("{PROMPT}\n工作区：{}\n单轮最多 {} 次决策。\nHTTP 允许回环地址和这些域名规则：{}；请求前需展示 URL、DNS/IP、端口并人工确认。",sandbox.root.display(),config.max_steps,sandbox.http_hosts.join(", "));
+    text.push_str("\n只读工具可访问工作区、--read-root，以及用户明确输入且存在的外部文件或目录（目录含其子路径）；写入仅限工作区。对访问权限有疑问时先调用只读工具，不要猜测无法访问。");
     if config.autopilot {
         text.push_str("\n当前由用户启动 Autopilot：客户端自动批准计划节点中的一般工具调用；涉及 rm、rmdir、unlink 等删除命令时仍要求人工批准。工具的路径与沙箱限制仍然有效。当前节点应独立完成，不要询问可选方案或把未执行的步骤说成已验证。依赖缺失或环境阻碍时，最终回答首行写 AUTOPILOT_BLOCKED: 具体原因；不要伪造测试通过。");
     }
@@ -447,7 +448,7 @@ pub async fn run(
     let mut active: Option<(String, String)> = None;
     let result = async {
         let mut sandbox = Sandbox::new(&config)?;
-        // Grants for explicitly named files survive later turns in this session.
+        // Grants for explicitly named files and directories survive later turns.
         for message in &history {
             // Tool observations are a distinct variant, so untrusted tool results
             // can never masquerade as user turns and grant permissions

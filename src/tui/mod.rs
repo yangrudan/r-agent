@@ -674,15 +674,10 @@ impl App {
     }
 
     /// 返回 true 表示退出。命令和普通 Prompt 在此分流。
-    fn copy_selection(&mut self) -> Result<()> {
-        use std::io::Write;
+    fn selected_text(&self) -> Option<String> {
         use unicode_width::UnicodeWidthStr;
-        let Some((a, b)) = self.selection else {
-            return Ok(());
-        };
-        let Some(buffer) = &self.selection_buffer else {
-            return Ok(());
-        };
+        let (a, b) = self.selection?;
+        let buffer = self.selection_buffer.as_ref()?;
         let (a, b) = if (a.y, a.x) <= (b.y, b.x) {
             (a, b)
         } else {
@@ -704,7 +699,20 @@ impl App {
             }
             lines.push(line.trim_end().to_owned());
         }
-        let text = lines.join("\n");
+        Some(lines.join("\n"))
+    }
+
+    fn copy_selection(&mut self) -> Result<()> {
+        use std::io::Write;
+        let Some(text) = self.selected_text() else { return Ok(()); };
+        if text.trim().is_empty() {
+            self.status = "选区没有文字，请重新拖选输出内容".into();
+            return Ok(());
+        }
+        if copy_to_system_clipboard(&text) {
+            self.status = "已复制到系统剪贴板".into();
+            return Ok(());
+        }
         let alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
         let mut encoded = String::new();
         for bytes in text.as_bytes().chunks(3) {
@@ -727,6 +735,7 @@ impl App {
         let mut out = io::stdout();
         write!(out, "\x1b]52;c;{encoded}\x07")?;
         out.flush()?;
+        self.status = "已向终端发送复制请求；当前终端可能禁用 OSC52".into();
         Ok(())
     }
 
@@ -1294,6 +1303,34 @@ fn terminal_text(text: &str) -> String {
     text.chars().filter(|ch| !ch.is_control()).collect()
 }
 
+fn copy_to_system_clipboard(text: &str) -> bool {
+    use std::{io::Write, process::{Command, Stdio}};
+    let mut commands: Vec<(&str, &[&str])> = Vec::new();
+    if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        commands.push(("wl-copy", &["--type", "text/plain;charset=utf-8"]));
+    }
+    if std::env::var_os("DISPLAY").is_some() {
+        commands.push(("xclip", &["-selection", "clipboard", "-in"]));
+        commands.push(("xsel", &["--clipboard", "--input"]));
+    }
+    for (program, args) in commands {
+        let Ok(mut child) = Command::new(program).args(args).stdin(Stdio::piped())
+            .stdout(Stdio::null()).stderr(Stdio::null()).spawn() else { continue; };
+        let wrote = child.stdin.take().is_some_and(|mut stdin| stdin.write_all(text.as_bytes()).is_ok());
+        if !wrote { let _ = child.kill(); let _ = child.wait(); continue; }
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) if status.success() => return true,
+                Ok(Some(_)) | Err(_) => break,
+                Ok(None) if std::time::Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+                Ok(None) => { let _ = child.kill(); let _ = child.wait(); break; }
+            }
+        }
+    }
+    false
+}
+
 struct Restore;
 impl Drop for Restore {
     fn drop(&mut self) {
@@ -1379,7 +1416,6 @@ fn terminal_event(app: &mut App, event: Event) -> Result<bool> {
                                 app.copy_menu = None;
                                 app.selection = None;
                                 app.selection_buffer = None;
-                                app.status = "选中内容已复制".into();
                                 return Ok(false);
                             }
                             KeyCode::Esc => {
@@ -1538,7 +1574,6 @@ fn terminal_event(app: &mut App, event: Event) -> Result<bool> {
                                     app.copy_selection()?;
                                     app.selection = None;
                                     app.selection_buffer = None;
-                                    app.status = "选中内容已复制".into();
                                     return Ok(false);
                                 }
                             }
@@ -1862,6 +1897,24 @@ mod tests {
         assert!(app.copy_menu.unwrap().right() <= app.chat_area.right());
         terminal.draw(|frame| app.draw(frame)).unwrap();
         assert!(screen_text(&terminal).contains("复制选中内容"));
+    }
+
+    #[test]
+    fn dragged_output_selection_extracts_only_selected_text() {
+        let mut app = app();
+        app.turns.push(Turn { content: "COPY_TARGET_42".into(), ..Turn::default() });
+        let mut terminal = Terminal::new(TestBackend::new(120, 35)).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let buffer = app.screen_buffer.as_ref().unwrap();
+        let (x, y) = (app.chat_area.y + 1..app.chat_area.bottom() - 1)
+            .flat_map(|y| (app.chat_area.x + 1..app.chat_area.right() - 15).map(move |x| (x, y)))
+            .find(|&(x, y)| buffer[(x, y)].symbol() == "C" && buffer[(x + 1, y)].symbol() == "O")
+            .unwrap();
+        let mouse = |kind, column, row| Event::Mouse(event::MouseEvent { kind, column, row, modifiers: KeyModifiers::NONE });
+        terminal_event(&mut app, mouse(MouseEventKind::Down(event::MouseButton::Left), x, y)).unwrap();
+        terminal_event(&mut app, mouse(MouseEventKind::Drag(event::MouseButton::Left), x + 13, y)).unwrap();
+        terminal_event(&mut app, mouse(MouseEventKind::Up(event::MouseButton::Left), x + 13, y)).unwrap();
+        assert_eq!(app.selected_text().unwrap(), "COPY_TARGET_42");
     }
 
     #[test]
