@@ -37,6 +37,7 @@ enum Update {
     AutoEvent(u64, String, AgentEvent),
     AutoNodeDone(u64, String, String, Option<String>),
     AutoDone(u64),
+    SkillInstalled(Result<crate::skills::Skill, String>),
 }
 
 #[derive(Clone, Debug)]
@@ -117,6 +118,8 @@ const COMMANDS: &[&str] = &[
     "/clear",
     "/session",
     "/resume",
+    "/skills",
+    "/skill",
     "/read",
     "/steer",
     "/next",
@@ -459,6 +462,12 @@ impl App {
 
     fn update(&mut self, update: Update) {
         match update {
+            Update::SkillInstalled(result) => {
+                self.status = match result {
+                    Ok(skill) => format!("已安装技能 {}：{}", skill.name, skill.dir.display()),
+                    Err(error) => format!("安装技能失败：{error}"),
+                };
+            }
             Update::Monitor(result) => match result {
                 Ok(models) => { self.monitor_models = models; self.monitor_error = None; }
                 Err(error) => self.monitor_error = Some(error),
@@ -818,6 +827,42 @@ impl App {
             self.reset_input();
             return false;
         }
+        if input == "/skills" {
+            match crate::skills::discover(&self.config.workspace) {
+                Ok(skills) => {
+                    let content = if skills.is_empty() { "尚未安装技能。用 /skill install 路径 安装。".into() }
+                        else { skills.iter().map(|s| format!("{} · {}\n  {}", s.name, s.description, s.dir.display())).collect::<Vec<_>>().join("\n") };
+                    self.turns.push(Turn { prompt: input.clone(), model: "R".into(), content, ..Turn::default() });
+                    self.save_session();
+                    self.scroll_back = 0;
+                    self.status = format!("已列出 {} 个技能", skills.len());
+                }
+                Err(error) => self.status = format!("列出技能失败：{error:#}"),
+            }
+            self.reset_input();
+            return false;
+        }
+        if input == "/skill" {
+            self.status = "用法：/skill 名称 任务；/skill install 路径或GitHub地址；/skills 查看已安装技能".into();
+            self.reset_input();
+            return false;
+        }
+        if let Some(source) = input.strip_prefix("/skill install ") {
+            let (global, source) = source.trim().strip_prefix("--global ").map_or((false, source.trim()), |path| (true, path.trim()));
+            if source.is_empty() { self.status = "请提供技能目录或 GitHub URL".into(); }
+            else {
+                let workspace = self.config.workspace.clone();
+                let source = source.to_owned();
+                let tx = self.tx.clone();
+                tokio::task::spawn_blocking(move || {
+                    let result = crate::skills::install(&workspace, &source, global).map_err(|e| format!("{e:#}"));
+                    let _ = tx.send(Update::SkillInstalled(result));
+                });
+                self.status = "正在安装技能…".into();
+            }
+            self.reset_input();
+            return false;
+        }
         if input == "/resume" || input.starts_with("/resume ") {
             if self.generation.is_some() || self.approval.is_some() {
                 self.status = "请先结束当前任务，再恢复其他会话".into();
@@ -1020,8 +1065,25 @@ impl App {
             && !input.starts_with("/read ")
             && input.chars().skip(1).all(|c| c.is_ascii_alphabetic())
         {
+            if let Some((name, _)) = crate::skills::invocation(&input) {
+                if crate::skills::find(&self.config.workspace, name).is_ok() {
+                    self.plan_model_offer = None;
+                    self.remember_input(&input);
+                    self.reset_input();
+                    self.start(input);
+                    return false;
+                }
+            }
             self.status = "未知命令，输入 / 查看命令列表".into();
             return false;
+        }
+        if input.starts_with("/skill ") || input.starts_with('$') {
+            if let Some((name, _)) = crate::skills::invocation(&input) {
+                if let Err(error) = crate::skills::find(&self.config.workspace, name) {
+                    self.status = format!("{error:#}");
+                    return false;
+                }
+            }
         }
         self.plan_model_offer = None;
         self.remember_input(&input);
@@ -1282,7 +1344,7 @@ impl App {
             return false;
         };
         match command {
-            "/read" | "/steer" | "/next" | "/plan" | "/autopilot" => {
+            "/read" | "/steer" | "/next" | "/plan" | "/autopilot" | "/skill" => {
                 self.picker = None;
                 self.reset_input();
                 self.insert_input(&format!("{command} "));
@@ -1665,6 +1727,20 @@ mod tests {
         app.input = format!("/resume {original_id}"); app.submit();
         assert_eq!(app.history, vec![Message::User("任务".into())]);
         assert_eq!(app.turns[0].content, "结果");
+    }
+
+    #[test]
+    fn skills_command_lists_installed_skill_without_model_call() {
+        let workspace = tempfile::tempdir().unwrap();
+        let source = tempfile::tempdir().unwrap();
+        std::fs::write(source.path().join("SKILL.md"), "---\nname: review\ndescription: Review code when asked.\n---\nRead changes.").unwrap();
+        crate::skills::install(workspace.path(), source.path().to_str().unwrap(), false).unwrap();
+        let mut app = app();
+        app.config.workspace = workspace.path().to_path_buf();
+        app.input = "/skills".into();
+        app.submit();
+        assert!(app.turns.last().unwrap().content.contains("review · Review code when asked."));
+        assert!(app.generation.is_none());
     }
 
     #[tokio::test]

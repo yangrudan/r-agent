@@ -109,6 +109,9 @@ docker run -d -p 8080:8080 searxng/searxng
 | `/nodes` | 查看节点优先级、健康状态与冷却倒计时（共用用量面板） |
 | `/model` | 刷新并打开模型列表，↑↓ 选择、Enter 确认、Esc 关闭；生成期间不能切换 |
 | `/read 路径` | 显式将文件完整附加到本轮请求，带空格路径用引号包裹 |
+| `/skills` | 列出项目和个人安装的 Agent Skills |
+| `/skill 名称 任务`、`/名称 任务`、`$名称 任务` | 本轮显式加载技能说明并执行任务 |
+| `/skill install 来源` | 后台安装到当前项目；加 `--global` 安装到个人目录 |
 | `/clear` | 空闲时清空会话上下文，保留输入历史 |
 | `/trace` | 开启/关闭 trace 记录到当前目录 r-agent-trace.jsonl，下次任务起生效 |
 | `/usage`、`/context` | 查看上下文与实际 token 用量详情；Esc 返回，方向键/滚轮滚动 |
@@ -124,6 +127,12 @@ docker run -d -p 8080:8080 searxng/searxng
 | End | 回到最新内容并恢复跟随 |
 
 输入框有旋转状态指示。支持中文和粘贴，多行粘贴合并为空格。对话及工具结果按工作区保存在 `.r-agent/sessions/`，每次历史更新后原子写入；输入框的上下箭头历史仅在当前进程保留。`R -c` 续接最近会话，`R -r` 选择会话，`R -r ID` 按 ID 恢复；TUI 可用 `/session` 和 `/resume`。`/clear` 开始新会话，保留旧会话。别名 `/context`、`/nodes`、`/exit` 仅可手输，不列入命令列表。
+
+## Agent Skills
+
+R 读取项目的 `.agents/skills/<name>/SKILL.md` 和个人的 `~/.agents/skills/<name>/SKILL.md`，同名时项目优先。技能须使用 Agent Skills 的 YAML frontmatter，包含符合小写连字符格式的 `name` 和非空 `description`。模型平时只看到名称、简介和路径；任务相关时可调用现有的 `read_file` 加载正文与引用文件。显式调用会在本轮开始时加载正文；技能说明不能改变工具协议、沙箱边界或审批要求。
+
+命令行使用 `R --skills` 列出技能，`R --install-skill 本地目录` 安装到项目，`R --install-skill 来源 --global-skill` 安装到个人目录，`R --skill 名称 '任务'` 显式调用。显式调用支持技能正文里的 `$ARGUMENTS`、`$ARGUMENTS[N]` 和 `$N` 参数占位。安装来源可为本地技能目录、`SKILL.md` 文件，或 `https://github.com/owner/repo#相对技能目录`。GitHub 克隆仅接受无凭据 HTTPS URL；安装只复制文件，不执行技能脚本。已存在的同名目录不会被覆盖。目录软链接、非常规文件、过大的技能包会被拒绝。引用脚本需要执行时，仍须走 `execute_shell` 的沙箱和审批。
 
 ## 上下文与实际用量
 

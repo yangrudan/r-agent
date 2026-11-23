@@ -2,6 +2,7 @@ mod http;
 mod shell;
 
 use crate::{config::Config, parser::ToolCall};
+use crate::skills::{self, Skill};
 use anyhow::{bail, Context, Result};
 use http::{allowed_http_url, basic_http_url, http_get, safe_ip, validate_host_pattern};
 use regex::RegexBuilder;
@@ -25,6 +26,8 @@ pub struct Sandbox {
     read_roots: Vec<PathBuf>,
     explicit_files: Vec<PathBuf>,
     explicit_dirs: Vec<PathBuf>,
+    pub skills: Vec<Skill>,
+    pub active_skill: Option<(String, String)>,
     root_dir: std::sync::Arc<File>,
 }
 
@@ -34,11 +37,13 @@ impl Sandbox {
         if !root.is_dir() {
             bail!("workspace 必须是目录");
         }
-        let read_roots = config
+        let mut read_roots = config
             .read_root
             .iter()
             .map(|p| p.canonicalize())
             .collect::<std::io::Result<Vec<_>>>()?;
+        let skills = skills::discover(&root)?;
+        read_roots.extend(skills.iter().map(|s| s.dir.clone()));
         let root_dir = std::sync::Arc::new(File::open(&root)?);
         for host in &config.http_allow_host {
             validate_host_pattern(host)?;
@@ -66,7 +71,15 @@ impl Sandbox {
             read_roots,
             explicit_files: Vec::new(),
             explicit_dirs: Vec::new(),
+            skills,
+            active_skill: None,
         })
+    }
+    pub fn activate_skill(&mut self, name: &str, args: &str) -> Result<()> {
+        let skill = self.skills.iter().find(|s| s.name == name)
+            .with_context(|| format!("未安装技能 {name}；用 R --skills 查看"))?;
+        self.active_skill = Some((name.to_owned(), skills::render_instructions(&skills::instructions(skill)?, args)));
+        Ok(())
     }
     pub fn grant_prompt(&mut self, input: &str) {
         for p in crate::files::mentioned_paths(input) {

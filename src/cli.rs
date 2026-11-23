@@ -71,6 +71,17 @@ pub async fn run() -> Result<()> {
         }
         return Ok(());
     }
+    if config.skills {
+        for skill in crate::skills::discover(&config.workspace)? {
+            println!("{}  {}  {}", skill.name, skill.description, skill.dir.display());
+        }
+        return Ok(());
+    }
+    if let Some(source) = &config.install_skill {
+        let skill = crate::skills::install(&config.workspace, source, config.global_skill)?;
+        println!("已安装技能 {}：{}", skill.name, skill.dir.display());
+        return Ok(());
+    }
     let mut session = match &config.resume {
         Some(Some(id)) => Session::load(&config.workspace, id)?,
         Some(None) => crate::session::choose(&config.workspace)?,

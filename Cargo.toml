@@ -20,6 +20,5 @@ unicode-width = "0.2"
 serde = { version = "1", features = ["derive"] }
 regex = "1"
 libc = "0.2"
-
-[dev-dependencies]
+serde_yaml = "0.9"
 tempfile = "3"

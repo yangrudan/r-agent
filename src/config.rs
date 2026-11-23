@@ -108,6 +108,18 @@ pub struct Config {
     /// 列出当前工作区的会话
     #[arg(long)]
     pub sessions: bool,
+    /// 列出当前工作区可用的 Agent Skills
+    #[arg(long)]
+    pub skills: bool,
+    /// 从本地目录或 GitHub 仓库安装一个 SKILL.md 技能
+    #[arg(long, value_name = "SOURCE")]
+    pub install_skill: Option<String>,
+    /// 将技能安装到 ~/.agents/skills（默认安装到工作区）
+    #[arg(long, requires = "install_skill")]
+    pub global_skill: bool,
+    /// 本次任务使用指定技能
+    #[arg(long, value_name = "NAME")]
+    pub skill: Option<String>,
     /// 额外允许读取的目录（可重复指定）
     #[arg(long)]
     pub read_root: Vec<std::path::PathBuf>,

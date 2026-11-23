@@ -10,6 +10,7 @@ mod parser;
 mod pool;
 mod replay;
 mod session;
+mod skills;
 mod sse;
 mod tools;
 mod trace;
