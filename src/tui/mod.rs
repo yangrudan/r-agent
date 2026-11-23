@@ -842,17 +842,15 @@ impl App {
             self.reset_input();
             return false;
         }
-        if input == "/skill" {
-            self.status = "用法：/skill 名称 任务；/skill install 路径或GitHub地址；/skills 查看已安装技能".into();
+        if input == "/skill" || input == "/skill install" || input == "/skill 安装" {
+            self.status = "用法：/skill 名称 任务；/skill install 路径或GitHub地址；也可直接 /skill GitHub地址安装这个技能".into();
             self.reset_input();
             return false;
         }
-        if let Some(source) = input.strip_prefix("/skill install ") {
-            let (global, source) = source.trim().strip_prefix("--global ").map_or((false, source.trim()), |path| (true, path.trim()));
+        if let Some((source, global)) = crate::skills::install_request(&input) {
             if source.is_empty() { self.status = "请提供技能目录或 GitHub URL".into(); }
             else {
                 let workspace = self.config.workspace.clone();
-                let source = source.to_owned();
                 let tx = self.tx.clone();
                 tokio::task::spawn_blocking(move || {
                     let result = crate::skills::install(&workspace, &source, global).map_err(|e| format!("{e:#}"));
@@ -1741,6 +1739,24 @@ mod tests {
         app.submit();
         assert!(app.turns.last().unwrap().content.contains("review · Review code when asked."));
         assert!(app.generation.is_none());
+    }
+
+    #[tokio::test]
+    async fn skill_install_command_does_not_start_agent() {
+        let workspace = tempfile::tempdir().unwrap();
+        let source = tempfile::tempdir().unwrap();
+        std::fs::write(source.path().join("SKILL.md"), "---\nname: sample\ndescription: Handle sample tasks.\n---\nDo the task.").unwrap();
+        let mut config = Config::parse_from(["R"]);
+        config.workspace = workspace.path().to_path_buf();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut app = App::new(config, tx);
+        app.input = format!("/skill install {}", source.path().display());
+        app.submit();
+        assert!(app.generation.is_none());
+        let update = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.unwrap().unwrap();
+        app.update(update);
+        assert!(app.status.contains("已安装技能 sample"));
+        assert!(crate::skills::find(workspace.path(), "sample").is_ok());
     }
 
     #[tokio::test]

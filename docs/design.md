@@ -111,7 +111,7 @@ docker run -d -p 8080:8080 searxng/searxng
 | `/read 路径` | 显式将文件完整附加到本轮请求，带空格路径用引号包裹 |
 | `/skills` | 列出项目和个人安装的 Agent Skills |
 | `/skill 名称 任务`、`/名称 任务`、`$名称 任务` | 本轮显式加载技能说明并执行任务 |
-| `/skill install 来源` | 后台安装到当前项目；加 `--global` 安装到个人目录 |
+| `/skill install 来源` | 后台安装到当前项目；加 `--global` 安装到个人目录；粘贴 `/skill GitHub地址安装这个技能` 也会识别为安装 |
 | `/clear` | 空闲时清空会话上下文，保留输入历史 |
 | `/trace` | 开启/关闭 trace 记录到当前目录 r-agent-trace.jsonl，下次任务起生效 |
 | `/usage`、`/context` | 查看上下文与实际 token 用量详情；Esc 返回，方向键/滚轮滚动 |
@@ -132,7 +132,7 @@ docker run -d -p 8080:8080 searxng/searxng
 
 R 读取项目的 `.agents/skills/<name>/SKILL.md` 和个人的 `~/.agents/skills/<name>/SKILL.md`，同名时项目优先。技能须使用 Agent Skills 的 YAML frontmatter，包含符合小写连字符格式的 `name` 和非空 `description`。模型平时只看到名称、简介和路径；任务相关时可调用现有的 `read_file` 加载正文与引用文件。显式调用会在本轮开始时加载正文；技能说明不能改变工具协议、沙箱边界或审批要求。
 
-命令行使用 `R --skills` 列出技能，`R --install-skill 本地目录` 安装到项目，`R --install-skill 来源 --global-skill` 安装到个人目录，`R --skill 名称 '任务'` 显式调用。显式调用支持技能正文里的 `$ARGUMENTS`、`$ARGUMENTS[N]` 和 `$N` 参数占位。安装来源可为本地技能目录、`SKILL.md` 文件，或 `https://github.com/owner/repo#相对技能目录`。GitHub 克隆仅接受无凭据 HTTPS URL；安装只复制文件，不执行技能脚本。已存在的同名目录不会被覆盖。目录软链接、非常规文件、过大的技能包会被拒绝。引用脚本需要执行时，仍须走 `execute_shell` 的沙箱和审批。
+命令行使用 `R --skills` 列出技能，`R --install-skill 本地目录` 安装到项目，`R --install-skill 来源 --global-skill` 安装到个人目录，`R --skill 名称 '任务'` 显式调用。显式调用支持技能正文里的 `$ARGUMENTS`、`$ARGUMENTS[N]` 和 `$N` 参数占位。安装来源可为本地技能目录、`SKILL.md` 文件，或 `https://github.com/owner/repo#相对技能目录`。仓库根目录没有 SKILL.md 时，如果 `skills/` 下只有一个技能，自动选择该目录；多个技能时须指定 `#相对技能目录`。GitHub 来源通过 `curl` 下载有大小与时间限制的源码归档，按路径安全校验后仅解包选中的技能目录；不执行技能脚本。已存在的同名目录不会被覆盖。软链接、非常规文件、过大的技能包会被拒绝。引用脚本需要执行时，仍须走 `execute_shell` 的沙箱和审批。
 
 ## 上下文与实际用量
 
