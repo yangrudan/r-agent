@@ -1011,8 +1011,9 @@ impl App {
         }
         if input == "/trace" {
             if self.config.trace_file.is_none() {
-                self.config.trace_file = Some(std::path::PathBuf::from("r-agent-trace.jsonl"));
-                self.status = "Trace 已开启：./r-agent-trace.jsonl（0600，下次任务起记录；正文需启动时加 --trace-content）".into();
+                self.config.trace_file = Some(self.config.workspace.join("r-agent-trace.jsonl"));
+                self.config.trace_content = true;
+                self.status = "完整 Trace 已开启：工作区 r-agent-trace.jsonl（0600，下次任务起记录；本次启动的后续任务继续追加）".into();
             } else {
                 self.config.trace_file = None;
                 self.status = "Trace 已关闭；已写入的内容保留".into();
@@ -1152,6 +1153,9 @@ impl App {
         if !self.models.iter().any(|m| m == selection || m.ends_with(&format!(" · {selection}"))) && selection != self.config.model { return None; }
         let mut config = match provider { crate::config::Provider::Maas => self.maas_profile.clone(), crate::config::Provider::Mimo => self.mimo_profile.clone(), crate::config::Provider::DeepSeek => self.deepseek_profile.clone() };
         config.model = model.to_owned(); config.fallback_models.clear();
+        config.workspace = self.config.workspace.clone();
+        config.trace_file = self.config.trace_file.clone();
+        config.trace_content = self.config.trace_content;
         if provider != crate::config::Provider::Maas && config.api_key.is_none() { return None; }
         Some(config)
     }
@@ -2624,9 +2628,10 @@ mod tests {
         assert!(toggled.config.trace_file.is_none());
         toggled.input = "/trace".into();
         toggled.submit();
+        let default_trace = toggled.config.workspace.join("r-agent-trace.jsonl");
         assert_eq!(
             toggled.config.trace_file.as_deref(),
-            Some(std::path::Path::new("r-agent-trace.jsonl"))
+            Some(default_trace.as_path())
         );
         assert!(toggled.status.contains("已开启"));
         toggled.input = "/trace".into();
@@ -2641,6 +2646,19 @@ mod tests {
         cli.submit();
         assert!(cli.config.trace_file.is_none());
         assert!(cli.status.contains("已关闭"));
+    }
+
+    #[test]
+    fn autopilot_model_config_keeps_active_full_trace() {
+        let mut app = app();
+        app.config.workspace = std::path::PathBuf::from("/tmp/trace-workspace");
+        app.config.trace_file = Some(std::path::PathBuf::from("/tmp/trace-workspace/r-agent-trace.jsonl"));
+        app.config.trace_content = true;
+        app.models.push(app.config.model.clone());
+        let selected = app.config_for_model(&app.config.model).unwrap();
+        assert_eq!(selected.workspace, app.config.workspace);
+        assert_eq!(selected.trace_file, app.config.trace_file);
+        assert!(selected.trace_content);
     }
 }
 
@@ -2754,7 +2772,7 @@ async fn run_autopilot(
                     }
                 }
                 let had_side_effect = outcome.history.iter().any(|message| matches!(message,
-                    Message::ToolResult { name, .. } if name == "write_file" || name == "execute_shell"
+                    Message::ToolResult { name, .. } if name == "write_file" || name == "edit_file" || name == "execute_shell"
                 ));
                 let explicit_block = error.as_deref().is_some_and(|message| message.starts_with("节点受阻："));
                 if error.is_some() && !explicit_block && !*cancelled.borrow() && !had_side_effect && attempts.get(&node).copied().unwrap_or(0) < 2 {

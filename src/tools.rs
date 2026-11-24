@@ -174,6 +174,13 @@ struct WriteArgs {
 }
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct EditArgs {
+    path: String,
+    old_text: String,
+    new_text: String,
+}
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ShellArgs {
     command: String,
     #[serde(default = "default_shell_timeout")]
@@ -263,6 +270,11 @@ pub fn validate(call: &ToolCall) -> Result<()> {
         "write_file" => {
             let args: WriteArgs = serde_json::from_value(call.arguments.clone())?;
             reject_placeholder_write(&args.content)?;
+        }
+        "edit_file" => {
+            let args: EditArgs = serde_json::from_value(call.arguments.clone())?;
+            if args.old_text.is_empty() { bail!("edit_file.old_text 不能为空"); }
+            reject_placeholder_write(&args.new_text)?;
         }
         "http_get" => {
             let args: HttpArgs = serde_json::from_value(call.arguments.clone())?;
@@ -502,6 +514,26 @@ pub fn prepare(sandbox: &Sandbox, call: &ToolCall) -> Result<Plan> {
                 preview,
             })
         }
+        "edit_file" => {
+            let args: EditArgs = serde_json::from_value(call.arguments.clone())?;
+            if args.old_text.is_empty() { bail!("edit_file.old_text 不能为空"); }
+            reject_placeholder_write(&args.new_text)?;
+            let path = sandbox.resolve(&args.path, true)?;
+            let mut before = Vec::new();
+            regular_file(&path)?.take(FILE_LIMIT + 1).read_to_end(&mut before)?;
+            if before.len() as u64 > FILE_LIMIT { bail!("原文件超过 256 KiB，不能安全编辑"); }
+            let old = std::str::from_utf8(&before).context("原文件不是 UTF-8 文本")?;
+            let mut matches = old.match_indices(&args.old_text);
+            let (start, _) = matches.next().context("edit_file.old_text 在文件中未找到；请先读取最新内容")?;
+            if matches.next().is_some() { bail!("edit_file.old_text 在文件中出现多次；请提供更长的唯一上下文"); }
+            let mut content = String::with_capacity(old.len() - args.old_text.len() + args.new_text.len());
+            content.push_str(&old[..start]);
+            content.push_str(&args.new_text);
+            content.push_str(&old[start + args.old_text.len()..]);
+            if content.len() as u64 > FILE_LIMIT { bail!("编辑后的文件超过 256 KiB"); }
+            let preview = diff(&path, Some(&before), &content);
+            Ok(Plan::Write { path, before: Some(before), content, preview })
+        }
         "execute_shell" => {
             let args: ShellArgs = serde_json::from_value(call.arguments.clone())?;
             if args.command.trim().is_empty() || args.command.len() > 16 * 1024 {
@@ -518,7 +550,7 @@ pub fn prepare(sandbox: &Sandbox, call: &ToolCall) -> Result<Plan> {
             })
         }
         _ => bail!(
-            "未知工具：{}；可用 read_file、list_dir、grep_search、web_search、write_file、execute_shell",
+            "未知工具：{}；可用 read_file、list_dir、grep_search、web_search、write_file、edit_file、execute_shell",
             call.name
         ),
     }
@@ -604,7 +636,12 @@ pub async fn execute(plan: Plan, sandbox: &Sandbox) -> Result<Value> {
                 bail!("审批后文件路径发生变化，请重新审批");
             }
             commit_write(sandbox, &path, before.as_deref(), &content)?;
-            Ok(json!({"path":path,"written_bytes":content.len()}))
+            let mut observed = Vec::new();
+            regular_file(&path)?.take(FILE_LIMIT + 1).read_to_end(&mut observed)?;
+            if observed != content.as_bytes() {
+                bail!("写入后读取的文件内容与提交内容不一致；结果需要对账");
+            }
+            Ok(json!({"path":path,"written_bytes":content.len(),"content_verified":true,"runtime_verified":false}))
         }
         Plan::Shell { root, command, timeout_secs, .. } => shell(&root, &command, timeout_secs).await,
     }
@@ -1272,11 +1309,33 @@ mod tests {
         fs::write(root.path().join("a.txt"), "changed externally").unwrap();
         assert!(execute(plan, &policy).await.is_err());
         let plan = prepare(&policy, &call).unwrap();
-        execute(plan, &policy).await.unwrap();
+        let result = execute(plan, &policy).await.unwrap();
+        assert_eq!(result["content_verified"], true);
+        assert_eq!(result["runtime_verified"], false);
         assert_eq!(
             fs::read_to_string(root.path().join("a.txt")).unwrap(),
             "new\n"
         );
+    }
+    #[tokio::test]
+    async fn edit_file_requires_one_exact_match_and_keeps_snapshot_protection() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("page.html");
+        fs::write(&path, "<h1>Title</h1>\n<section>first</section>\n").unwrap();
+        let policy = sandbox(root.path());
+        let edit = call("edit_file", json!({"path":"page.html","old_text":"<section>first</section>","new_text":"<section>complete</section>"}));
+        let plan = prepare(&policy, &edit).unwrap();
+        assert!(plan.preview().unwrap().contains("+<section>complete</section>"));
+        fs::write(&path, "external change").unwrap();
+        assert!(execute(plan, &policy).await.is_err());
+        fs::write(&path, "<h1>Title</h1>\n<section>first</section>\n").unwrap();
+        let result = execute(prepare(&policy, &edit).unwrap(), &policy).await.unwrap();
+        assert_eq!(result["content_verified"], true);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "<h1>Title</h1>\n<section>complete</section>\n");
+        assert!(prepare(&policy, &edit).is_err());
+        fs::write(&path, "same same").unwrap();
+        assert!(prepare(&policy, &call("edit_file", json!({"path":"page.html","old_text":"same","new_text":"new"}))).is_err());
+        assert!(validate(&call("edit_file", json!({"path":"page.html","old_text":"","new_text":"new"}))).is_err());
     }
     #[tokio::test]
     async fn symlink_replacement_after_approval_cannot_escape() {

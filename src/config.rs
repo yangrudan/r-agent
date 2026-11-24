@@ -69,14 +69,14 @@ pub struct Config {
     /// 等待响应头或相邻数据块的最长间隔（秒），每次收到数据后重置
     #[arg(long, default_value = "120", value_parser = clap::value_parser!(u64).range(1..))]
     pub idle_timeout: u64,
-    /// JSONL 调试文件（默认只记录元数据，不记录正文）
+    /// JSONL trace 文件；未指定时默认使用工作区 r-agent-trace.jsonl
     #[arg(long)]
     pub trace_file: Option<std::path::PathBuf>,
     /// 将现有 JSONL trace 转为 Perfetto 可打开的 Chrome Trace JSON
     #[arg(long, num_args = 2, value_names = ["原文件", "目标文件"], conflicts_with = "prompt")]
     pub perf: Option<Vec<std::path::PathBuf>>,
-    /// 在 trace 中额外记录对话、模型输出和工具内容，仅排查时开启
-    #[arg(long, requires = "trace_file")]
+    /// 兼容旧命令；现在默认记录完整内容
+    #[arg(long)]
     pub trace_content: bool,
     #[arg(skip)]
     pub trace: Option<crate::trace::Trace>,

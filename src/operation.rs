@@ -61,7 +61,7 @@ impl Journal {
         Ok(current)
     }
     pub fn unresolved(&self) -> Result<Vec<Entry>> {
-        Ok(self.entries()?.into_values().filter(|e| matches!(e.tool.as_str(), "write_file" | "execute_shell") && matches!(e.state.as_str(), "in_flight" | "unknown" | "compensating")).collect())
+        Ok(self.entries()?.into_values().filter(|e| matches!(e.tool.as_str(), "write_file" | "edit_file" | "execute_shell") && matches!(e.state.as_str(), "in_flight" | "unknown" | "compensating")).collect())
     }
     pub fn update(&self, id: &str, state: &str, detail: Option<String>) -> Result<Entry> {
         let mut entry = self.entries()?.remove(id).context("操作 ID 不存在")?;
@@ -70,7 +70,7 @@ impl Journal {
     }
     pub fn reconcile_write(&self, id: &str, root: &Path) -> Result<Entry> {
         let entry = self.entries()?.remove(id).context("操作 ID 不存在")?;
-        if entry.tool != "write_file" || !matches!(entry.state.as_str(), "in_flight" | "unknown" | "compensating") { bail!("操作状态不允许自动对账"); }
+        if !matches!(entry.tool.as_str(), "write_file" | "edit_file") || !matches!(entry.state.as_str(), "in_flight" | "unknown" | "compensating") { bail!("操作状态不允许自动对账"); }
         let path = Path::new(&entry.target);
         let parent = path.parent().context("路径无父目录")?.canonicalize()?;
         if !parent.starts_with(root.canonicalize()?) || path.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) { bail!("路径已变化，需人工对账"); }
@@ -104,7 +104,7 @@ pub async fn command(config: &crate::config::Config) -> Result<()> {
     }
     if let Some(id) = &config.compensate_operation {
         let entry = journal.entries()?.remove(id).context("操作 ID 不存在")?;
-        if entry.tool != "write_file" || entry.state != "succeeded" || entry.parent.is_some() { bail!("只支持补偿已确认成功的 write_file 正向操作"); }
+        if !matches!(entry.tool.as_str(), "write_file" | "edit_file") || entry.state != "succeeded" || entry.parent.is_some() { bail!("只支持补偿已确认成功的文件写入或编辑操作"); }
         let before = entry.before.as_ref();
         let after = entry.after.as_ref().context("缺少原操作内容")?;
         let path = Path::new(&entry.target);
@@ -118,8 +118,8 @@ pub async fn command(config: &crate::config::Config) -> Result<()> {
         journal.append(&compensation)?;
         let sandbox = crate::tools::Sandbox::new(config)?;
         let result = if let Some(before) = before {
-            let call = crate::parser::ToolCall { kind: "tool_call".into(), name: "write_file".into(), arguments: serde_json::json!({"path":entry.target,"content":before}) };
-            async { let plan = crate::tools::prepare(&sandbox, &call)?; crate::tools::execute(plan, &sandbox).await }.await.map(|_| ())
+            let plan = crate::tools::Plan::Write { path: path.to_path_buf(), before: Some(after.as_bytes().to_vec()), content: before.clone(), preview: String::new() };
+            crate::tools::execute(plan, &sandbox).await.map(|_| ())
         } else { crate::tools::compensate_created_file(&sandbox, path, after.as_bytes()) };
         journal.append(&Entry { state: if result.is_ok() { "succeeded" } else { "unknown" }.into(), detail: result.as_ref().err().map(ToString::to_string), ..compensation })?;
         result?;
@@ -149,5 +149,17 @@ mod tests {
         file.write_all(b"{broken").unwrap();
         journal.append(&Entry { id: "next".into(), ..entry }).unwrap();
         assert!(journal.entries().unwrap().contains_key("next"));
+    }
+    #[test]
+    fn edit_file_can_be_reconciled_after_interruption() {
+        let dir = tempfile::tempdir().unwrap();
+        let journal = Journal::open(dir.path()).unwrap();
+        let path = dir.path().join("page.html");
+        fs::write(&path, "updated").unwrap();
+        let entry = Entry { id: "edit:1".into(), tool: "edit_file".into(), target: path.display().to_string(), state: "unknown".into(), detail: None, before: Some("original".into()), after: Some("updated".into()), existed: true, parent: None };
+        journal.append(&entry).unwrap();
+        assert_eq!(journal.unresolved().unwrap().len(), 1);
+        assert_eq!(journal.reconcile_write(&entry.id, dir.path()).unwrap().state, "succeeded");
+        assert!(journal.unresolved().unwrap().is_empty());
     }
 }

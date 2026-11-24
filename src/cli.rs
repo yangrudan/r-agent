@@ -88,6 +88,10 @@ pub async fn run() -> Result<()> {
         None if config.continue_session => Session::latest(&config.workspace)?,
         None => Session::new(&config.workspace)?,
     };
+    if config.trace_file.is_none() {
+        config.trace_file = Some(crate::trace::reset_default_trace(&config.workspace)?);
+    }
+    config.trace_content = true;
     if config.web_search.is_none() {
         let candidate = std::env::var("R_AGENT_WEB_SEARCH_PROBE")
             .unwrap_or_else(|_| "http://127.0.0.1:8080".into());

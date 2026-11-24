@@ -2,6 +2,7 @@
 .env
 
 *.trace.jsonl
+r-agent-trace.jsonl
 
 .r-agent/
 

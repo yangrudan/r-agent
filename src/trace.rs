@@ -1,11 +1,11 @@
-//! Opt-in JSONL diagnostics. No HTTP authorization headers or environment dumps.
+//! JSONL diagnostics enabled by default for R runs. No HTTP authorization headers or environment dumps.
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
 use std::{
     fs::{File, OpenOptions},
     io::{BufRead, BufReader, Write},
-    os::unix::fs::OpenOptionsExt,
-    path::Path,
+    os::unix::{fs::{MetadataExt, OpenOptionsExt, PermissionsExt}, io::AsRawFd},
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
         mpsc::{channel, sync_channel, Sender, SyncSender},
@@ -13,6 +13,35 @@ use std::{
     },
     time::{SystemTime, UNIX_EPOCH},
 };
+
+/// Start a new trace for one interactive/CLI launch. Later agent turns append to it.
+pub fn reset_default_trace(workspace: &Path) -> Result<PathBuf> {
+    let path = workspace.canonicalize()?.join("r-agent-trace.jsonl");
+    if let Ok(metadata) = path.symlink_metadata() {
+        if !metadata.is_file() || metadata.nlink() != 1 {
+            anyhow::bail!("默认 trace 必须是独立的普通文件：{}", path.display());
+        }
+    }
+    let file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&path)
+        .with_context(|| format!("无法打开默认 trace：{}", path.display()))?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.nlink() != 1 {
+        anyhow::bail!("默认 trace 必须是独立的普通文件：{}", path.display());
+    }
+    let fd = file.as_raw_fd();
+    if unsafe { libc::flock(fd, libc::LOCK_EX) } != 0 {
+        return Err(std::io::Error::last_os_error()).context("锁定默认 trace 失败");
+    }
+    file.set_len(0)?;
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    file.sync_all()?;
+    Ok(path)
+}
 
 /// Export metadata and timing only. Detailed trace bodies and SSE bytes stay out of
 /// the file that a user may open in a browser.
@@ -309,6 +338,29 @@ fn now() -> u128 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn default_trace_is_cleared_once_and_refuses_links() {
+        use std::os::unix::{fs::{symlink, PermissionsExt}, fs::MetadataExt};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("r-agent-trace.jsonl");
+        std::fs::write(&path, "old run\n").unwrap();
+        assert_eq!(reset_default_trace(dir.path()).unwrap(), path);
+        assert_eq!(std::fs::read(&path).unwrap(), b"");
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        std::fs::write(&path, "new run\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new run\n");
+        std::fs::remove_file(&path).unwrap();
+        let other = dir.path().join("other.jsonl");
+        std::fs::write(&other, "keep").unwrap();
+        symlink(&other, &path).unwrap();
+        assert!(reset_default_trace(dir.path()).is_err());
+        assert_eq!(std::fs::read_to_string(&other).unwrap(), "keep");
+        std::fs::remove_file(&path).unwrap();
+        std::fs::hard_link(&other, &path).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().nlink(), 2);
+        assert!(reset_default_trace(dir.path()).is_err());
+        assert_eq!(std::fs::read_to_string(&other).unwrap(), "keep");
+    }
     #[test]
     fn perfetto_export_keeps_phase_timing_without_conversation_body() {
         let dir = tempfile::tempdir().unwrap();

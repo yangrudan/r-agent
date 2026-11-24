@@ -14,17 +14,17 @@ export MASS_FALLBACK_MODELS="Kimi-K3,GLM-5.3"
 默认不写调试日志。按需启动：
 
 ```sh
-# 元数据：run_id、决策 step、耗时、结束原因、用量、协议判断、审批和工具结果状态
-r-agent --trace-file /tmp/r-agent.trace.jsonl
+# 启动时自动清空工作区旧 trace，随后默认记录完整内容
+R --workspace /path/to/project
 
-# 详细模式：额外记录请求对话、原始模型正文/思考、工具参数和结果
-r-agent --trace-file /tmp/r-agent-full.trace.jsonl --trace-content
+# 可显式指定其他 trace 文件；指定路径按追加方式写入
+R --workspace /path/to/project --trace-file /tmp/custom-trace.jsonl
 
-# 另一个终端实时观察，-F 会等待首个任务创建文件
-tail -F /tmp/r-agent.trace.jsonl | jq .
+# 另一个终端实时观察
+tail -F /path/to/project/r-agent-trace.jsonl | jq .
 ```
 
-TUI 内 `/trace` 可随时开启/关闭记录：开启后写到当前目录 `r-agent-trace.jsonl`，从下一个任务起生效（正文仍需启动时加 `--trace-content`）。日志是追加写入的 JSONL，文件权限 0600；多个任务按 `run_id` 区分，同一任务按 `step` 对齐。每条记录带 `step_id`、`request_id`、`tool_call_id`（不适用时为 null），可将一次模型请求、解析、工具准备、审批和结果串联；兼容 usage 参数的 HTTP 重发用 `http_attempt.data.attempt` 区分。
+R 启动任务会默认在工作区创建或清空 `r-agent-trace.jsonl`，并记录完整请求、原始模型输出和工具内容；同一进程内的后续任务继续追加。已有文件必须是独立普通文件，符号链接及硬链接会被拒绝。`--perf`、回放、列会话等只读命令不会清空 trace。显式 `--trace-file` 使用指定路径并追加，不清空默认文件。TUI 内 `/trace` 可随时关闭或重新开启，从下一个任务起生效。文件权限为 0600；多个任务按 `run_id` 区分，同一任务按 `step` 对齐。每条记录带 `step_id`、`request_id`、`tool_call_id`（不适用时为 null），可将一次模型请求、解析、工具准备、审批和结果串联；兼容 usage 参数的 HTTP 重发用 `http_attempt.data.attempt` 区分。
 重要事件：`run_start` → `model_request` → `model_progress` → `model_response` → `parser_decision` / `parser_error` → `approval_requested` → `approval_decision` → `tool_result` → `run_end`；steer 应用后记录 `steer_applied`。模型请求在出错/取消时还记录 `model_interrupted`（连接阶段或流阶段、已接收事件/字节、耗时），HTTP 预检记录 `http_dns`。详细模式同时保留原始和归一化后的正文/思考，便于区分模板泄漏与模型答案。
 
 - 模型到底输出了什么：查看 `model_response.data.protocol_hint`，详细模式下再看 `content`。
@@ -113,7 +113,7 @@ docker run -d -p 8080:8080 searxng/searxng
 | `/skill 名称 任务`、`/名称 任务`、`$名称 任务` | 本轮显式加载技能说明并执行任务 |
 | `/skill install 来源` | 后台安装到当前项目；加 `--global` 安装到个人目录；粘贴 `/skill GitHub地址安装这个技能` 也会识别为安装 |
 | `/clear` | 空闲时清空会话上下文，保留输入历史 |
-| `/trace` | 开启/关闭 trace 记录到当前目录 r-agent-trace.jsonl，下次任务起生效 |
+| `/trace` | 开启/关闭工作区完整 trace，下次任务起生效；重新开启时继续追加 |
 | `/usage`、`/context` | 查看上下文与实际 token 用量详情；Esc 返回，方向键/滚轮滚动 |
 | `/quit`、`/exit`、Ctrl+D | 退出并恢复终端 |
 | Ctrl+C | 执行期间先停止任务；空闲时 2 秒内连按两次退出，其他按键取消退出确认 |
@@ -185,7 +185,7 @@ TUI 输入框上方显示当前请求消息 JSON 的大小/客户端 512 KiB 预
 
 只读工具无需逐次确认，进度在界面显示。默认读写范围为 `--workspace`（默认当前目录）；`--read-root` 可重复增加只读范围。用户明确输入的、存在的外部文件路径仅授予该文件只读权限；明确输入的目录路径授予该目录及其子路径只读权限，不授予兄弟目录权限。普通自然语言中的路径由模型主动调用只读工具，不再自动读取整份文件。
 
-文件路径经规范化和范围校验，写入仅限工作区，禁止通过工具修改 `.git` 元数据。写入时使用目录文件描述符和 `O_NOFOLLOW` 防止符号链接将操作导向外部路径；审批后重新检查原文件快照，变化时拒绝覆盖；通过同目录临时文件原子替换。
+文件路径经规范化和范围校验，写入仅限工作区，禁止通过工具修改 `.git` 元数据。`write_file` 创建或替换整份文件；`edit_file` 用唯一的 `old_text` 替换已有文件中的一段原文，适合将长文件分步完成。两者都展示完整 Diff，使用目录文件描述符和 `O_NOFOLLOW` 防止符号链接将操作导向外部路径；审批后重新检查原文件快照，变化时拒绝覆盖；通过同目录临时文件原子替换。成功结果中的 `content_verified=true` 表示落盘字节已回读核对，`runtime_verified=false` 表示程序尚未运行验证。
 
 TUI 审批使用独立深色底白字双线面板，明确展示工具、目标、尚未执行状态，以及完整命令/HTTP 请求或红绿 Diff。详情从顶部开始，↑↓、PgUp/PgDn、滚轮独立滚动，Home/End 到详情开头/末尾；批准/默认拒绝提示固定在面板底部，不随详情滚走。
 
@@ -273,12 +273,12 @@ DEEPSEEK_API_KEY 或 --deepseek-api-key 提供密钥。选择 deepseek 时忽略
 
 ### 工具操作恢复与补偿
 
-副作用工具执行前，r-agent 会在工作区 `.r-agent/operations.jsonl` 持久化操作意图；执行结束后持久化结果。启动时对未完成的 `write_file` 按文件内容对账，其他工具的结果保持未知，不会自动重试。该日志包含写入文件的前后完整内容，权限为 `0600`，请按敏感数据保管。工作区 `.r-agent/` 已加入 `.gitignore`。
+副作用工具执行前，r-agent 会在工作区 `.r-agent/operations.jsonl` 持久化操作意图；执行结束后持久化结果。启动时对未完成的 `write_file`、`edit_file` 按文件内容对账，其他工具的结果保持未知，不会自动重试。该日志包含写入文件的前后完整内容，权限为 `0600`，请按敏感数据保管。工作区 `.r-agent/` 已加入 `.gitignore`。
 
 - `r-agent --workspace DIR --operations`：列出操作 ID、状态、工具和目标。
-- `r-agent --workspace DIR --reconcile-operation ID`：按文件内容确认未知的 `write_file` 操作结果。
+- `r-agent --workspace DIR --reconcile-operation ID`：按文件内容确认未知的 `write_file` 或 `edit_file` 操作结果。
 - `r-agent --workspace DIR --resolve-operation ID succeeded`：人工确认外部操作已经成功；也可用 `not_applied` 确认没有产生副作用。仅用于无法自动对账的操作。
-- `r-agent --workspace DIR --compensate-operation ID`：补偿一个已经成功的 `write_file`，恢复原文件内容，或删除该操作新建的文件。补偿有固定 ID `compensate:ID`，崩溃后先对账同一个补偿操作，再决定是否重放。
+- `r-agent --workspace DIR --compensate-operation ID`：补偿一个已经成功的文件写入或编辑，恢复原文件内容，或删除该操作新建的文件。补偿有固定 ID `compensate:ID`，崩溃后先对账同一个补偿操作，再决定是否重放。
 
 Shell 命令可能修改多个文件或执行任意程序，无法从引擎通用地推断结果或自动补偿。对此类操作，先对账并人工确认结果。HTTP 工具当前只有 GET；它也不具备远端幂等协议。不能把本地操作日志解释成外部服务的 exactly-once 保证。
 
