@@ -114,6 +114,7 @@ docker run -d -p 8080:8080 searxng/searxng
 | `/skill install 来源` | 后台安装到当前项目；加 `--global` 安装到个人目录；粘贴 `/skill GitHub地址安装这个技能` 也会识别为安装 |
 | `/clear` | 空闲时清空会话上下文，保留输入历史 |
 | `/trace` | 开启/关闭工作区完整 trace，下次任务起生效；重新开启时继续追加 |
+| `/perf`、`/perf 原文件 目标文件` | 导出 Perfetto 可打开的 JSON；不带参数时读取当前 trace，输出到工作区 `r-agent-perfetto.json`；含空格路径用引号包裹 |
 | `/usage`、`/context` | 查看上下文与实际 token 用量详情；Esc 返回，方向键/滚轮滚动 |
 | `/quit`、`/exit`、Ctrl+D | 退出并恢复终端 |
 | Ctrl+C | 执行期间先停止任务；空闲时 2 秒内连按两次退出，其他按键取消退出确认 |
@@ -293,3 +294,9 @@ Autopilot 自动批准一般工具调用。Shell 命令涉及 `rm`、`rmdir`、`
 ## TUI 视觉布局
 
 宽终端采用青色标题栏、左侧大幅彩色像素柯基和运行状态、右侧终端输出的双栏布局；窄窗口自动收为单栏。柯基素材保存在 `assets/corgi-coder.png`，终端绘制使用项目内置的半格彩色版本。模型选择、审批和用量面板应保持文字可读、操作可见。
+
+## 任务级回归集（2026-11-24）
+
+新增 `tests/agent_regression.py`：本地脚本模型、隔离工作区、trace/文件终态断言与 JSON 报告。首批覆盖假保存、假运行成功、DSML 修正、路径恢复、未确认操作、批量调用拒绝和会话续接。使用方法及评分边界见 [regression.md](regression.md)。
+
+TUI 新增 `/perf` 导出当前 trace，或 `/perf 原文件 目标文件` 导出指定 JSONL；后台转换后显示结果路径。输出仅含阶段、时间、请求/工具关联元数据，省略对话正文与原始 SSE，可由 ui.perfetto.dev 打开。命令行 `R --perf 原文件 目标文件` 继续可用。

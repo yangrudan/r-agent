@@ -38,6 +38,7 @@ enum Update {
     AutoNodeDone(u64, String, String, Option<String>),
     AutoDone(u64),
     SkillInstalled(Result<crate::skills::Skill, String>),
+    PerfettoExport(Result<std::path::PathBuf, String>),
 }
 
 #[derive(Clone, Debug)]
@@ -125,10 +126,55 @@ const COMMANDS: &[&str] = &[
     "/next",
     "/mouse",
     "/trace",
+    "/perf",
     "/plan",
     "/autopilot",
     "/quit",
 ];
+
+/// Parse two optional paths without invoking a shell. Quotes keep spaces in filenames.
+fn perf_args(text: &str) -> Result<Vec<String>, String> {
+    let mut args = Vec::new();
+    let mut current = String::new();
+    let mut quote = None;
+    let mut started = false;
+    let mut chars = text.chars();
+    while let Some(ch) = chars.next() {
+        if let Some(delimiter) = quote {
+            if ch == delimiter {
+                quote = None;
+            } else if ch == '\\' && delimiter == '"' {
+                current.push(chars.next().ok_or("路径末尾不能是转义符")?);
+            } else {
+                current.push(ch);
+            }
+        } else if ch == '\'' || ch == '"' {
+            quote = Some(ch);
+            started = true;
+        } else if ch.is_whitespace() {
+            if started {
+                args.push(std::mem::take(&mut current));
+                started = false;
+            }
+        } else if ch == '\\' {
+            current.push(chars.next().ok_or("路径末尾不能是转义符")?);
+            started = true;
+        } else {
+            current.push(ch);
+            started = true;
+        }
+    }
+    if quote.is_some() {
+        return Err("路径引号没有闭合".into());
+    }
+    if started {
+        args.push(current);
+    }
+    if args.len() != 0 && args.len() != 2 || args.iter().any(String::is_empty) {
+        return Err("用法：/perf 或 /perf 原文件 目标文件；路径含空格时加引号".into());
+    }
+    Ok(args)
+}
 
 struct App {
     config: Config,
@@ -190,6 +236,7 @@ struct App {
     workflow_active: bool,
     auto_cancel: Option<tokio::sync::watch::Sender<bool>>,
     planning_active: bool,
+    perf_exporting: bool,
 }
 
 impl Drop for App {
@@ -299,6 +346,7 @@ impl App {
             workflow_active: false,
             auto_cancel: None,
             planning_active: false,
+            perf_exporting: false,
         }
     }
 
@@ -462,6 +510,18 @@ impl App {
 
     fn update(&mut self, update: Update) {
         match update {
+            Update::PerfettoExport(result) => {
+                self.perf_exporting = false;
+                self.status = match result {
+                    Ok(path) => {
+                        let message = format!("Perfetto 文件已导出：{}（可在 ui.perfetto.dev 打开）", path.display());
+                        self.turns.push(Turn { prompt: "/perf".into(), model: "R".into(), content: message.clone(), ..Turn::default() });
+                        self.save_session();
+                        message
+                    }
+                    Err(error) => format!("Perfetto 导出失败：{error}"),
+                };
+            }
             Update::SkillInstalled(result) => {
                 self.status = match result {
                     Ok(skill) => format!("已安装技能 {}：{}", skill.name, skill.dir.display()),
@@ -1018,6 +1078,41 @@ impl App {
                 self.config.trace_file = None;
                 self.status = "Trace 已关闭；已写入的内容保留".into();
             }
+            self.reset_input();
+            return false;
+        }
+        if input == "/perf" || input.starts_with("/perf ") {
+            if self.perf_exporting {
+                self.status = "上一次 Perfetto 导出仍在进行".into();
+                self.reset_input();
+                return false;
+            }
+            let args = match perf_args(input.strip_prefix("/perf").unwrap_or_default()) {
+                Ok(args) => args,
+                Err(error) => {
+                    self.status = error;
+                    self.reset_input();
+                    return false;
+                }
+            };
+            let workspace = self.config.workspace.clone();
+            let (source, target) = match args.as_slice() {
+                [] => (
+                    self.config.trace_file.clone().unwrap_or_else(|| workspace.join("r-agent-trace.jsonl")),
+                    workspace.join("r-agent-perfetto.json"),
+                ),
+                [input, output] => (workspace.join(input), workspace.join(output)),
+                _ => unreachable!(),
+            };
+            let tx = self.tx.clone();
+            tokio::task::spawn_blocking(move || {
+                let result = crate::trace::export_perfetto(&source, &target)
+                    .map(|()| target)
+                    .map_err(|error| format!("{error:#}"));
+                let _ = tx.send(Update::PerfettoExport(result));
+            });
+            self.perf_exporting = true;
+            self.status = "正在导出 Perfetto 文件…".into();
             self.reset_input();
             return false;
         }
@@ -2646,6 +2741,40 @@ mod tests {
         cli.submit();
         assert!(cli.config.trace_file.is_none());
         assert!(cli.status.contains("已关闭"));
+    }
+
+    #[tokio::test]
+    async fn perf_command_exports_default_and_quoted_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("r-agent-trace.jsonl");
+        std::fs::write(&source, "{\"run_id\":\"r1\",\"ts_ms\":1000,\"step\":1,\"event\":\"model_request\",\"data\":{}}\n").unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut app = App::new(Config::parse_from(["r-agent"]), tx);
+        app.config.workspace = dir.path().to_path_buf();
+        app.config.trace_file = Some(source);
+        app.input = "/perf".into();
+        app.submit();
+        assert!(app.perf_exporting);
+        let update = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await.unwrap().unwrap();
+        app.update(update);
+        let output = dir.path().join("r-agent-perfetto.json");
+        assert!(output.exists());
+        assert!(app.status.contains("已导出"));
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&std::fs::read(&output).unwrap()).unwrap()["traceEvents"].as_array().unwrap().len(), 2);
+
+        app.input = "/perf \"r-agent-trace.jsonl\" \"with spaces.json\"".into();
+        app.submit();
+        app.update(tokio::time::timeout(Duration::from_secs(2), rx.recv()).await.unwrap().unwrap());
+        assert!(dir.path().join("with spaces.json").exists());
+        assert!(!app.perf_exporting);
+    }
+
+    #[test]
+    fn perf_args_require_zero_or_two_paths_and_closed_quotes() {
+        assert!(perf_args(" ").unwrap().is_empty());
+        assert_eq!(perf_args(" 'input trace.jsonl' \"output trace.json\"").unwrap(), ["input trace.jsonl", "output trace.json"]);
+        assert!(perf_args(" only-one.json").is_err());
+        assert!(perf_args(" 'unclosed").is_err());
     }
 
     #[test]

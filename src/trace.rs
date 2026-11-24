@@ -46,10 +46,30 @@ pub fn reset_default_trace(workspace: &Path) -> Result<PathBuf> {
 /// Export metadata and timing only. Detailed trace bodies and SSE bytes stay out of
 /// the file that a user may open in a browser.
 pub fn export_perfetto(input: &Path, output: &Path) -> Result<()> {
-    if input == output {
+    let source = input.canonicalize().with_context(|| format!("无法读取 trace：{}", input.display()))?;
+    let target = if output.exists() {
+        output.canonicalize()?
+    } else {
+        output.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")).canonicalize()?
+            .join(output.file_name().context("Perfetto 输出路径缺少文件名")?)
+    };
+    if source == target {
         anyhow::bail!("Perfetto 输出路径不能与 JSONL 输入相同");
     }
-    let rows: Vec<Value> = BufReader::new(File::open(input)?)
+    if let Ok(metadata) = output.symlink_metadata() {
+        if !metadata.is_file() || metadata.nlink() != 1 {
+            anyhow::bail!("Perfetto 输出必须是独立的普通文件：{}", output.display());
+        }
+        let source_metadata = source.metadata()?;
+        if metadata.dev() == source_metadata.dev() && metadata.ino() == source_metadata.ino() {
+            anyhow::bail!("Perfetto 输出不能覆盖输入 trace");
+        }
+    }
+    let source_file = File::open(&source)?;
+    if unsafe { libc::flock(source_file.as_raw_fd(), libc::LOCK_SH) } != 0 {
+        return Err(std::io::Error::last_os_error()).context("锁定 trace 读取失败");
+    }
+    let rows: Vec<Value> = BufReader::new(source_file)
         .lines()
         .enumerate()
         .map(|(index, line)| {
@@ -100,7 +120,8 @@ pub fn export_perfetto(input: &Path, output: &Path) -> Result<()> {
             events.push(json!({"ph":"X","name":name,"cat":"event","pid":pid,"tid":tid,"ts":ts,"dur":1,"args":args}));
         }
     }
-    let mut file = OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(output)?;
+    let mut file = OpenOptions::new().write(true).create(true).truncate(true).mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW).open(output)?;
     serde_json::to_writer(&mut file, &json!({"traceEvents":events,"displayTimeUnit":"ms"}))?;
     file.write_all(b"\n")?;
     Ok(())
@@ -377,6 +398,13 @@ mod tests {
         assert!(value["traceEvents"].as_array().unwrap().iter().any(|event| {
             event["name"] == "正在回复" && event["ph"] == "X" && event["dur"] == 10_000
         }));
+        let alias = dir.path().join("sub");
+        std::fs::create_dir(&alias).unwrap();
+        assert!(export_perfetto(&input, &alias.join("../trace.jsonl")).is_err());
+        let hardlink = dir.path().join("hardlink.jsonl");
+        std::fs::hard_link(&input, &hardlink).unwrap();
+        assert!(export_perfetto(&input, &hardlink).is_err());
+        assert!(std::fs::read_to_string(&input).unwrap().contains("PRIVATE_BODY"));
     }
     #[test]
     fn scopes_and_phase_spans_keep_original_ids_and_wire_is_redacted() {
