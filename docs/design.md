@@ -1,3 +1,7 @@
+## Inspect 评测接入
+
+`evals/inspect/` 包含 r-agent CLI 的 Inspect Agent Bridge、隔离 Docker 镜像、伪终端审批启动器和按最终文件评分的烟测任务。使用步骤、模型代理方式与边界见 [inspect.md](inspect.md)。该接入不改普通 CLI 的审批规则；只在评测容器内自动确认工具操作。
+
 ## 模型连接池与熔断
 
 同一个 MaaS 地址下，主模型与备用模型按顺序选择：

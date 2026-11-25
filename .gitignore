@@ -6,4 +6,8 @@ r-agent-trace.jsonl
 
 .r-agent/
 
+.venv-inspect/
+__pycache__/
+logs/
+
 build.sh

@@ -1,0 +1,13 @@
+services:
+  default:
+    image: r-agent-inspect:local
+    x-local: true
+    init: true
+    command: tail -f /dev/null
+    network_mode: none
+    mem_limit: 2gb
+    cap_drop:
+      - ALL
+    security_opt:
+      - seccomp:unconfined
+      - apparmor:unconfined
