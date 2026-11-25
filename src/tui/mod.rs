@@ -731,7 +731,7 @@ impl App {
                 } else if outcome.cancelled {
                     "已停止；实际工具执行记录已保留".into()
                 } else {
-                    "完成".into()
+                    "本轮已结束".into()
                 };
                 self.save_session();
                 if let Some(next) = self.queued.pop_front() {

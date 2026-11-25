@@ -342,6 +342,14 @@ fn parse_dsml(response: &str) -> Result<Action> {
             bail!("DSML arguments 包裹不能与其他参数混用");
         }
         let value = arguments.remove("arguments").unwrap();
+        // Some DSML gateways mark the wrapper as a string even when its
+        // contents are a JSON object. Decode only this reserved wrapper;
+        // ordinary string parameters keep their declared string semantics.
+        let value = match value {
+            Value::String(text) => serde_json::from_str(&text)
+                .context("DSML arguments 字符串不是合法 JSON")?,
+            value => value,
+        };
         if !value.is_object() {
             bail!("DSML arguments 必须是 JSON 对象");
         }
@@ -394,6 +402,7 @@ mod tests {
     fn dsml_single_call_supports_wrapped_and_direct_parameters() {
         for source in [
             r#"<｜DSML｜ calls><｜DSML｜ invoke name="execute_shell"><｜DSML｜ parameter name="arguments" string="false">{"command":"curl http://127.0.0.1:4188/"}</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"#,
+            r#"<｜DSML｜ calls><｜DSML｜ invoke name="read_file"><｜DSML｜ parameter name="arguments" string="true">{"path":"src/main.rs"}</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"#,
             r#"<｜DSML｜tool_calls><｜DSML｜invoke name="read_file"><｜DSML｜parameter name="path" string="true">src/main.rs</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜tool_calls>"#,
             r#"<｜DSML｜_call><｜DSML｜invoke name="read_file"><｜DSML｜parameter name="path" string="true">src/main.rs</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜_call>"#,
             r#"<｜DSML｜invoke name="read_file"><｜DSML｜parameter name="path" string="true">src/main.rs</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜_call>"#,
@@ -408,6 +417,7 @@ mod tests {
         assert!(parse(&format!("{one}{one}</｜DSML｜_call>")).is_err());
         assert!(parse("<｜DSML｜invoke name=\"read_file\"><｜DSML｜parameter name=\"path\" string=\"true\">a").is_err());
         assert!(parse("<｜DSML｜ calls>").is_err());
+        assert!(parse(r#"<｜DSML｜calls><｜DSML｜invoke name="read_file"><｜DSML｜parameter name="arguments" string="true">not an object</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜calls>"#).is_err());
         assert!(matches!(
             parse(&format!(
                 "这是调用示例：<｜DSML｜ calls>{one}</｜DSML｜ calls>"

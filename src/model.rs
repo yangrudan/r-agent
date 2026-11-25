@@ -60,13 +60,15 @@ pub struct Decoder {
     tool_text: String,
     pub tool: Option<ToolCall>,
     pub family: &'static str,
+    defer_implicit_reasoning: bool,
 }
 impl Decoder {
     pub fn new(model: &str) -> Self {
         let kimi = model.to_ascii_lowercase().contains("kimi-k3");
+        let deepseek = model.to_ascii_lowercase().contains("deepseek");
         Self {
             pending: String::new(),
-            channel: if kimi {
+            channel: if kimi || deepseek {
                 Channel::Undecided
             } else {
                 Channel::Response
@@ -77,6 +79,7 @@ impl Decoder {
             tool_text: String::new(),
             tool: None,
             family: if kimi { "kimi-k3" } else { "chat-completions" },
+            defer_implicit_reasoning: deepseek,
         }
     }
     pub fn explicit_reasoning(&mut self) {
@@ -132,7 +135,14 @@ impl Decoder {
                 .min_by_key(|(i, _)| *i);
             let Some((index, marker)) = next else {
                 if self.channel == Channel::Undecided && !eof {
-                    break;
+                    let prose = self.pending.trim_start();
+                    if !self.defer_implicit_reasoning || prose.is_empty()
+                        || ["用户选择", "用户说", "我应该", "我需要", "好的，我已经掌握"]
+                            .iter().any(|prefix| prefix.starts_with(prose) || prose.starts_with(prefix))
+                    {
+                        break;
+                    }
+                    self.channel = Channel::Response;
                 }
                 let keep = if eof {
                     0
@@ -180,7 +190,8 @@ impl Decoder {
             } else {
                 (String::new(), index + marker.len())
             };
-            if self.channel == Channel::Undecided {
+            let was_undecided = self.channel == Channel::Undecided;
+            if was_undecided {
                 self.channel = if marker == "</think>" || tag == "think" || tag == "response" {
                     Channel::Think
                 } else {
@@ -190,6 +201,7 @@ impl Decoder {
             // Ordinary text discussing XML tags must not change channel mid-answer.
             if matches!(marker, "<think>" | "</think>")
                 && !self.active
+                && !was_undecided
                 && (self.seen_response || !self.pending[..index].trim().is_empty())
             {
                 let text = self.pending.drain(..consume).collect();
@@ -500,6 +512,17 @@ mod tests {
         }
         let tool = serde_json::to_string(&decoder.tool).unwrap();
         (content, thought, tool)
+    }
+
+    #[test]
+    fn deepseek_orphan_think_close_keeps_analysis_out_of_content() {
+        let source = "用户选择了像素风，需要先创建样帧。让我整理需求。</think>我会继续制作。";
+        let (content, thought, _) = decode_parts("DeepSeek-V4-Flash", &[source]);
+        assert_eq!(content, "我会继续制作。");
+        assert_eq!(thought, "用户选择了像素风，需要先创建样帧。让我整理需求。");
+        let chunks: Vec<String> = source.chars().map(|ch| ch.to_string()).collect();
+        let chunks: Vec<&str> = chunks.iter().map(String::as_str).collect();
+        assert_eq!(decode_parts("DeepSeek-V4-Flash", &chunks).0, content);
     }
 
     /// 同一条流无论怎么切分网络块，归一化输出必须一致（分块不变量）。
