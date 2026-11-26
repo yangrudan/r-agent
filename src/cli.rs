@@ -46,7 +46,7 @@ pub async fn run() -> Result<()> {
         let [input, output] = paths.as_slice() else {
             unreachable!("clap 要求 --perf 恰好两个路径")
         };
-        crate::trace::export_perfetto(input, &output)?;
+        crate::trace::export_perfetto(input, output)?;
         println!("Perfetto trace: {}", output.display());
         return Ok(());
     }

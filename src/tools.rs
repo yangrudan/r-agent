@@ -932,6 +932,46 @@ pub async fn detect_web_search(candidate: &str) -> Option<String> {
 }
 
 
+/// Remove a file created by a recorded write, only while its bytes still match.
+pub fn compensate_created_file(sandbox: &Sandbox, path: &Path, expected: &[u8]) -> Result<()> {
+    use std::{ffi::CString, os::fd::{AsRawFd, FromRawFd}};
+    let relative = path.strip_prefix(&sandbox.root)?;
+    let mut components: Vec<_> = relative.components().collect();
+    let filename = components.pop().context("文件名无效")?;
+    let mut directory = sandbox.root_dir.try_clone()?;
+    for component in components {
+        let std::path::Component::Normal(component) = component else { bail!("不允许的路径组件"); };
+        let name = CString::new(std::os::unix::ffi::OsStrExt::as_bytes(component))?;
+        let fd = unsafe { libc::openat(directory.as_raw_fd(), name.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
+        if fd < 0 { return Err(std::io::Error::last_os_error().into()); }
+        directory = unsafe { File::from_raw_fd(fd) };
+    }
+    let name = CString::new(std::os::unix::ffi::OsStrExt::as_bytes(filename.as_os_str()))?;
+    let fd = unsafe { libc::openat(directory.as_raw_fd(), name.as_ptr(), libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
+    if fd < 0 { return Err(std::io::Error::last_os_error().into()); }
+    let mut file = unsafe { File::from_raw_fd(fd) };
+    if !file.metadata()?.is_file() { bail!("目标不是普通文件"); }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    if bytes != expected { bail!("文件内容已变化，拒绝补偿删除"); }
+    // The directory is pinned; compare inode again immediately before unlink.
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstatat(directory.as_raw_fd(), name.as_ptr(), &mut stat, libc::AT_SYMLINK_NOFOLLOW) } != 0 { return Err(std::io::Error::last_os_error().into()); }
+    let opened = file.metadata()?;
+    use std::os::unix::fs::MetadataExt;
+    if stat.st_ino != opened.ino() || stat.st_dev != opened.dev() { bail!("文件已被替换"); }
+    if unsafe { libc::unlinkat(directory.as_raw_fd(), name.as_ptr(), 0) } != 0 { return Err(std::io::Error::last_os_error().into()); }
+    directory.sync_all()?;
+    Ok(())
+}
+
+pub(crate) fn requires_manual_approval(tool: &str, preview: &str) -> bool {
+    if tool != "execute_shell" { return false; }
+    static DELETION: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    DELETION.get_or_init(|| regex::Regex::new(r"(?i)(?:^|[^a-z0-9_])(?:rm|rmdir|unlink|shred)(?:$|[^a-z0-9_])|(?:^|\s)-delete(?:\s|$)|os\.(?:remove|unlink|rmdir)|shutil\.rmtree|(?:remove_file|remove_dir|rmSync|unlinkSync)\s*\(|git\s+clean\b").unwrap()).is_match(preview)
+}
+
+
 #[cfg(test)]
 mod tests {
     #[tokio::test]
@@ -1391,44 +1431,5 @@ mod tests {
             "untouched"
         );
     }
-}
-
-/// Remove a file created by a recorded write, only while its bytes still match.
-pub fn compensate_created_file(sandbox: &Sandbox, path: &Path, expected: &[u8]) -> Result<()> {
-    use std::{ffi::CString, os::fd::{AsRawFd, FromRawFd}};
-    let relative = path.strip_prefix(&sandbox.root)?;
-    let mut components: Vec<_> = relative.components().collect();
-    let filename = components.pop().context("文件名无效")?;
-    let mut directory = sandbox.root_dir.try_clone()?;
-    for component in components {
-        let std::path::Component::Normal(component) = component else { bail!("不允许的路径组件"); };
-        let name = CString::new(std::os::unix::ffi::OsStrExt::as_bytes(component))?;
-        let fd = unsafe { libc::openat(directory.as_raw_fd(), name.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
-        if fd < 0 { return Err(std::io::Error::last_os_error().into()); }
-        directory = unsafe { File::from_raw_fd(fd) };
-    }
-    let name = CString::new(std::os::unix::ffi::OsStrExt::as_bytes(filename.as_os_str()))?;
-    let fd = unsafe { libc::openat(directory.as_raw_fd(), name.as_ptr(), libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
-    if fd < 0 { return Err(std::io::Error::last_os_error().into()); }
-    let mut file = unsafe { File::from_raw_fd(fd) };
-    if !file.metadata()?.is_file() { bail!("目标不是普通文件"); }
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
-    if bytes != expected { bail!("文件内容已变化，拒绝补偿删除"); }
-    // The directory is pinned; compare inode again immediately before unlink.
-    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
-    if unsafe { libc::fstatat(directory.as_raw_fd(), name.as_ptr(), &mut stat, libc::AT_SYMLINK_NOFOLLOW) } != 0 { return Err(std::io::Error::last_os_error().into()); }
-    let opened = file.metadata()?;
-    use std::os::unix::fs::MetadataExt;
-    if stat.st_ino != opened.ino() || stat.st_dev != opened.dev() { bail!("文件已被替换"); }
-    if unsafe { libc::unlinkat(directory.as_raw_fd(), name.as_ptr(), 0) } != 0 { return Err(std::io::Error::last_os_error().into()); }
-    directory.sync_all()?;
-    Ok(())
-}
-
-pub(crate) fn requires_manual_approval(tool: &str, preview: &str) -> bool {
-    if tool != "execute_shell" { return false; }
-    static DELETION: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    DELETION.get_or_init(|| regex::Regex::new(r"(?i)(?:^|[^a-z0-9_])(?:rm|rmdir|unlink|shred)(?:$|[^a-z0-9_])|(?:^|\s)-delete(?:\s|$)|os\.(?:remove|unlink|rmdir)|shutil\.rmtree|(?:remove_file|remove_dir|rmSync|unlinkSync)\s*\(|git\s+clean\b").unwrap()).is_match(preview)
 }
 

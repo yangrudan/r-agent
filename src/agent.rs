@@ -566,6 +566,7 @@ pub async fn run(
                 _ => {}
             }
         }
+        if let Event::UsageStarted { step } = &event { event_budget.record(budget_run, *step, None); }
         if let Event::Usage { step, usage, finished: true, .. } = &event {
             event_budget.record(budget_run, *step, usage.total.or_else(|| usage.input.zip(usage.output).map(|(a,b)| a.saturating_add(b))));
         }
@@ -991,11 +992,9 @@ async fn inner(
                 if state.repetitions > 3 {
                     bail!("同一工具和参数连续重复超过 3 次，停止循环");
                 }
-                if config.autopilot {
-                    if call.name == "execute_shell" {
-                        state.shell_calls = state.shell_calls.saturating_add(1);
-                        if state.shell_calls > 8 { bail!("Autopilot Shell 调用超过 8 次，停止节点并核实结果"); }
-                    }
+                if config.autopilot && call.name == "execute_shell" {
+                    state.shell_calls = state.shell_calls.saturating_add(1);
+                    if state.shell_calls > 8 { bail!("Autopilot Shell 调用超过 8 次，停止节点并核实结果"); }
                 }
                 let label = tool_label(&call);
                 emit(Event::Phase("工具校验与准备"));

@@ -138,8 +138,8 @@ pub fn render_instructions(body: &str, args: &str) -> String {
     let rendered = pattern
         .replace_all(body, |captures: &regex::Captures<'_>| {
             let matched = captures.get(0).unwrap().as_str();
-            if matched.starts_with('\\') {
-                return matched[1..].to_owned();
+            if let Some(stripped) = matched.strip_prefix('\\') {
+                return stripped.to_owned();
             }
             if let Some(index) = captures.get(1).or_else(|| captures.get(2)) {
                 let value = words.get(index.as_str().parse::<usize>().unwrap_or(usize::MAX));

@@ -173,7 +173,7 @@ fn perf_args(text: &str) -> Result<Vec<String>, String> {
     if started {
         args.push(current);
     }
-    if args.len() != 0 && args.len() != 2 || args.iter().any(String::is_empty) {
+    if !args.is_empty() && args.len() != 2 || args.iter().any(String::is_empty) {
         return Err("用法：/perf 或 /perf 原文件 目标文件；路径含空格时加引号".into());
     }
     Ok(args)
@@ -1811,6 +1811,23 @@ fn terminal_event(app: &mut App, event: Event) -> Result<bool> {
     Ok(false)
 }
 
+async fn run_autopilot(plan: crate::workflow::Plan, configs: Vec<Config>, tx: mpsc::UnboundedSender<Update>, run_id: u64, cancelled: tokio::sync::watch::Receiver<bool>, previous: Option<crate::workflow::Progress>) {
+    let (event_tx, mut event_rx) = mpsc::unbounded_channel();
+    let bridge = tokio::spawn(async move {
+        while let Some(event) = event_rx.recv().await {
+            let update = match event {
+                crate::engine::Event::NodeDone(id,node,answer,error) => Update::AutoNodeDone(id,node,answer,error),
+                crate::engine::Event::Done(id) => Update::AutoDone(id),
+                crate::engine::Event::Agent(id,node,event) => Update::AutoEvent(id,node,event),
+                crate::engine::Event::Control(id,node,control) => Update::AutoControl(id,node,control),
+            };
+            if tx.send(update).is_err() { break; }
+        }
+    });
+    crate::engine::run(plan, configs, event_tx, run_id, cancelled, previous).await;
+    let _ = bridge.await;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2798,19 +2815,3 @@ mod tests {
     }
 }
 
-async fn run_autopilot(plan: crate::workflow::Plan, configs: Vec<Config>, tx: mpsc::UnboundedSender<Update>, run_id: u64, cancelled: tokio::sync::watch::Receiver<bool>, previous: Option<crate::workflow::Progress>) {
-    let (event_tx, mut event_rx) = mpsc::unbounded_channel();
-    let bridge = tokio::spawn(async move {
-        while let Some(event) = event_rx.recv().await {
-            let update = match event {
-                crate::engine::Event::NodeDone(id,node,answer,error) => Update::AutoNodeDone(id,node,answer,error),
-                crate::engine::Event::Done(id) => Update::AutoDone(id),
-                crate::engine::Event::Agent(id,node,event) => Update::AutoEvent(id,node,event),
-                crate::engine::Event::Control(id,node,control) => Update::AutoControl(id,node,control),
-            };
-            if tx.send(update).is_err() { break; }
-        }
-    });
-    crate::engine::run(plan, configs, event_tx, run_id, cancelled, previous).await;
-    let _ = bridge.await;
-}

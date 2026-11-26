@@ -126,8 +126,8 @@ pub async fn command(config: &crate::config::Config) -> Result<()> {
         if fs::read(path)? != after.as_bytes() { bail!("文件已变化，拒绝补偿覆盖"); }
         let compensation_id = format!("compensate:{id}");
         let existing = journal.entries()?.remove(&compensation_id);
-        if existing.as_ref().is_some_and(|e| e.state == "succeeded") { println!("{} succeeded", compensation_id); return Ok(()); }
-        if existing.as_ref().is_some_and(|e| e.state == "unknown" || e.state == "in_flight") { bail!("补偿结果未知，先用 --reconcile-operation {} 对账", compensation_id); }
+        if existing.as_ref().is_some_and(|e| e.state == "succeeded") { println!("{compensation_id} succeeded"); return Ok(()); }
+        if existing.as_ref().is_some_and(|e| e.state == "unknown" || e.state == "in_flight") { bail!("补偿结果未知，先用 --reconcile-operation {compensation_id} 对账"); }
         let compensation = Entry { id: compensation_id.clone(), tool: "write_file".into(), target: entry.target.clone(), state: "in_flight".into(), detail: None, before: Some(after.clone()), after: before.cloned(), existed: true, parent: Some(id.clone()) };
         journal.append(&compensation)?;
         let sandbox = crate::tools::Sandbox::new(config)?;
@@ -137,7 +137,7 @@ pub async fn command(config: &crate::config::Config) -> Result<()> {
         } else { crate::tools::compensate_created_file(&sandbox, path, after.as_bytes()) };
         journal.append(&Entry { state: if result.is_ok() { "succeeded" } else { "unknown" }.into(), detail: result.as_ref().err().map(ToString::to_string), ..compensation })?;
         result?;
-        println!("{} succeeded", compensation_id);
+        println!("{compensation_id} succeeded");
         return Ok(());
     }
     for entry in journal.entries()?.into_values() { println!("{}\t{}\t{}\t{}", entry.id, entry.state, entry.tool, entry.target); }

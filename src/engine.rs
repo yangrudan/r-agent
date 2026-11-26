@@ -82,7 +82,7 @@ pub async fn run(
                 let task_tx = tx.clone();
                 let (control_tx, control_rx) = mpsc::unbounded_channel();
                 let _ = tx.send(Event::Control(run_id, node_id.clone(), control_tx));
-                progress.nodes.insert(node_id.clone(), crate::workflow::NodeProgress { state: "running".into(), result: Some(format!("第 {} 次尝试", count)), model: Some(config.model.clone()) });
+                progress.nodes.insert(node_id.clone(), crate::workflow::NodeProgress { state: "running".into(), result: Some(format!("第 {count} 次尝试")), model: Some(config.model.clone()) });
                 if let Err(error) = progress.save(&root) {
                     let _ = tx.send(Event::NodeDone(run_id, node_id, String::new(), Some(format!("保存进度失败：{error}"))));
                     let _ = tx.send(Event::Done(run_id));
