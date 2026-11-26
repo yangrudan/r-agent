@@ -29,6 +29,7 @@ pub struct Sandbox {
     pub skills: Vec<Skill>,
     pub active_skill: Option<(String, String)>,
     root_dir: std::sync::Arc<File>,
+    verification_checks: Vec<crate::verification::Check>,
 }
 
 impl Sandbox {
@@ -68,6 +69,7 @@ impl Sandbox {
             http_hosts: config.http_allow_host.clone(),
             web_search,
             root_dir,
+            verification_checks: config.node_checks.clone(),
             read_roots,
             explicit_files: Vec::new(),
             explicit_dirs: Vec::new(),
@@ -97,7 +99,7 @@ impl Sandbox {
             }
         }
     }
-    fn resolve(&self, path: &str, writing: bool) -> Result<PathBuf> {
+    pub(crate) fn resolve(&self, path: &str, writing: bool) -> Result<PathBuf> {
         let path = PathBuf::from(crate::files::expand_home(path));
         let path = if path.is_absolute() {
             path
@@ -564,7 +566,7 @@ fn reject_blocked_shell_commands(command: &str) -> Result<()> {
     Ok(())
 }
 
-fn regular_file(path: &Path) -> Result<File> {
+pub(crate) fn regular_file(path: &Path) -> Result<File> {
     if !path.metadata()?.is_file() {
         bail!("不是普通文件：{}", path.display());
     }
@@ -608,7 +610,7 @@ fn diff(path: &Path, before: Option<&[u8]>, after: &str) -> String {
     output
 }
 
-async fn mutation_lock(root: &Path) -> Result<File> {
+pub(crate) async fn mutation_lock(root: &Path) -> Result<File> {
     use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
     let directory = root.join(".r-agent");
     if directory.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) { bail!("运行时目录不能是符号链接"); }
@@ -662,7 +664,18 @@ pub async fn execute(plan: Plan, sandbox: &Sandbox) -> Result<Value> {
             }
             Ok(json!({"path":path,"written_bytes":content.len(),"content_verified":true,"runtime_verified":false}))
         }
-        Plan::Shell { root, command, timeout_secs, .. } => shell(&root, &command, timeout_secs).await,
+        Plan::Shell { root, command, timeout_secs, .. } => {
+            let inputs = crate::verification::command_inputs(&sandbox.verification_checks, &command);
+            let before = inputs.as_ref().map(|paths| crate::verification::capture(sandbox, paths)).transpose()?;
+            let mut value = shell(&root, &command, timeout_secs).await?;
+            value["command"] = json!(command);
+            if let Some(paths) = inputs {
+                let after = crate::verification::capture(sandbox, &paths)?;
+                value["verification_inputs_unchanged"] = json!(before.as_ref() == Some(&after));
+                value["verification_inputs"] = json!(after);
+            }
+            Ok(value)
+        },
     }
 }
 

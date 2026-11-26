@@ -58,6 +58,8 @@ pub struct Config {
     pub api_key: Option<String>,
     #[arg(skip)]
     pub autopilot: bool,
+    #[arg(skip)]
+    pub node_checks: Vec<crate::verification::Check>,
     /// Generated node input cannot grant filesystem permissions.
     #[arg(skip)]
     pub derived_input: bool,

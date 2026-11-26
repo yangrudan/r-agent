@@ -19,6 +19,7 @@ mod trace;
 mod tui;
 mod usage;
 mod workflow;
+mod verification;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {

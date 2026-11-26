@@ -31,18 +31,35 @@ pub async fn run(
     previous: Option<crate::workflow::Progress>,
 ) {
     use std::collections::{HashMap, HashSet};
+    if let Err(error) = plan.validate_executable() {
+        let _ = tx.send(Event::NodeDone(run_id, "workflow".into(), String::new(), Some(format!("{error:#}"))));
+        let _ = tx.send(Event::Done(run_id)); return;
+    }
     let root = configs[0].workspace.clone();
+    let verification_sandbox = match crate::tools::Sandbox::new(&configs[0]) {
+        Ok(sandbox) => sandbox,
+        Err(error) => { let _ = tx.send(Event::NodeDone(run_id, "workflow".into(), String::new(), Some(format!("{error:#}")))); let _ = tx.send(Event::Done(run_id)); return; }
+    };
     let shared_budget = configs[0].budget.clone();
     shared_budget.deadline(configs[0].task_timeout);
-    let mut progress = previous.unwrap_or_else(|| crate::workflow::Progress { plan: plan.clone(), nodes: HashMap::new(), schema_version: 2 });
+    let mut progress = previous.unwrap_or_else(|| crate::workflow::Progress { plan: plan.clone(), nodes: HashMap::new(), schema_version: 3 });
     if let Err(error) = progress.save(&root) {
         let _ = tx.send(Event::NodeDone(run_id, "workflow".into(), String::new(), Some(format!("保存进度失败：{error}"))));
         let _ = tx.send(Event::Done(run_id));
         return;
     }
+    // Revalidate persisted success before permitting any resumed dependent work.
+    for node in &plan.nodes {
+        if let Some(saved) = progress.nodes.get_mut(&node.id) {
+            if saved.state == "succeeded" {
+                let valid = saved.verification.as_ref().is_some_and(|receipt| crate::verification::revalidate(receipt, &node.acceptance, &verification_sandbox).is_ok());
+                if !valid { saved.state = "needs_review".into(); saved.result = Some("节点验收证据缺失或文件已变化，请核实后重新规划".into()); }
+            }
+        }
+    }
     let mut done: HashMap<String, Result<String, String>> = progress.nodes.iter()
-        .filter(|(_, entry)| entry.state == "succeeded")
-        .map(|(id, entry)| (id.clone(), Ok(entry.result.clone().unwrap_or_default())))
+        .filter(|(_, entry)| matches!(entry.state.as_str(), "succeeded" | "needs_review"))
+        .map(|(id, entry)| (id.clone(), if entry.state == "succeeded" { Ok(entry.result.clone().unwrap_or_default()) } else { Err(entry.result.clone().unwrap_or_default()) }))
         .collect();
     let mut started = HashSet::new();
     let mut attempts: HashMap<String, u8> = HashMap::new();
@@ -52,10 +69,21 @@ pub async fn run(
         if !*cancelled.borrow() {
             for node in &plan.nodes {
                 if started.contains(&node.id) || done.contains_key(&node.id) { continue; }
+                for dependency in &node.depends_on {
+                    if done.get(dependency).is_some_and(|r| r.is_ok()) {
+                        let contract = &plan.nodes.iter().find(|n| &n.id == dependency).expect("validated dependency").acceptance;
+                        if let Some(saved) = progress.nodes.get_mut(dependency) {
+                            if saved.verification.as_ref().is_none_or(|r| crate::verification::revalidate(r, contract, &verification_sandbox).is_err()) {
+                                let error = "依赖节点验收证据已失效".to_owned();
+                                saved.state = "needs_review".into(); saved.result = Some(error.clone()); done.insert(dependency.clone(), Err(error));
+                            }
+                        }
+                    }
+                }
                 if node.depends_on.iter().any(|dep| done.get(dep).is_some_and(|r| r.is_err())) {
                     let message = "依赖节点失败，未执行".to_owned();
                     done.insert(node.id.clone(), Err(message.clone()));
-                    progress.nodes.insert(node.id.clone(), crate::workflow::NodeProgress { state: "blocked".into(), result: Some(message.clone()), model: None });
+                    progress.nodes.insert(node.id.clone(), crate::workflow::NodeProgress { state: "blocked".into(), result: Some(message.clone()), model: None, verification: None });
                     if let Err(error) = progress.save(&root) {
                         let _ = tx.send(Event::NodeDone(run_id, "workflow".into(), String::new(), Some(format!("保存阻塞状态失败：{error}"))));
                         break 'schedule;
@@ -67,6 +95,7 @@ pub async fn run(
                 if running.len() >= configs.len() { break; }
                 let mut config = configs[next_model % configs.len()].clone();
                 config.autopilot = true;
+                config.node_checks = node.acceptance.clone();
                 config.budget = shared_budget.clone();
                 config.derived_input = true;
                 next_model += 1;
@@ -82,7 +111,7 @@ pub async fn run(
                 let task_tx = tx.clone();
                 let (control_tx, control_rx) = mpsc::unbounded_channel();
                 let _ = tx.send(Event::Control(run_id, node_id.clone(), control_tx));
-                progress.nodes.insert(node_id.clone(), crate::workflow::NodeProgress { state: "running".into(), result: Some(format!("第 {count} 次尝试")), model: Some(config.model.clone()) });
+                progress.nodes.insert(node_id.clone(), crate::workflow::NodeProgress { state: "running".into(), result: Some(format!("第 {count} 次尝试")), model: Some(config.model.clone()), verification: None });
                 if let Err(error) = progress.save(&root) {
                     let _ = tx.send(Event::NodeDone(run_id, node_id, String::new(), Some(format!("保存进度失败：{error}"))));
                     let _ = tx.send(Event::Done(run_id));
@@ -109,13 +138,27 @@ pub async fn run(
                         error = incomplete_autopilot_result(task, &answer, &outcome.history);
                     }
                 }
+                let mut verification = None;
+                if error.is_none() {
+                    let contract = &plan.nodes.iter().find(|n| n.id == node).expect("scheduled node").acceptance;
+                    let checked = async {
+                        let _guard = crate::tools::mutation_lock(&root).await?;
+                        if *cancelled.borrow() { anyhow::bail!("验收被取消"); }
+                        crate::verification::evaluate(contract, &verification_sandbox, &outcome.history)
+                    };
+                    match tokio::time::timeout_at(shared_budget.deadline(configs[0].task_timeout), checked).await {
+                        Ok(Ok(receipt)) => verification = Some(receipt),
+                        Ok(Err(failure)) => error = Some(format!("节点独立验收失败：{failure:#}")),
+                        Err(_) => error = Some("节点验收达到任务总时限".into()),
+                    }
+                }
                 let had_side_effect = outcome.history.iter().any(|message| matches!(message,
                     Message::ToolResult { name, .. } if name == "write_file" || name == "edit_file" || name == "execute_shell"
                 ));
                 let explicit_block = error.as_deref().is_some_and(|message| message.starts_with("节点受阻："));
                 if error.is_some() && !explicit_block && !*cancelled.borrow() && !had_side_effect && attempts.get(&node).copied().unwrap_or(0) < 2 {
                     started.remove(&node);
-                    progress.nodes.insert(node.clone(), crate::workflow::NodeProgress { state: "retrying".into(), result: error, model: None });
+                    progress.nodes.insert(node.clone(), crate::workflow::NodeProgress { state: "retrying".into(), result: error, model: None, verification: None });
                     if let Err(save_error) = progress.save(&root) {
                         let _ = tx.send(Event::NodeDone(run_id, node, String::new(), Some(format!("保存重试状态失败：{save_error}"))));
                         break;
@@ -126,7 +169,7 @@ pub async fn run(
                 }
                 let state = if error.is_some() && had_side_effect { "needs_review" } else if *cancelled.borrow() { "stopped" } else if explicit_block { "blocked" } else if error.is_some() { "failed" } else { "succeeded" };
                 let detail = error.clone().unwrap_or_else(|| answer.clone());
-                progress.nodes.insert(node.clone(), crate::workflow::NodeProgress { state: state.into(), result: Some(detail.clone()), model: None });
+                progress.nodes.insert(node.clone(), crate::workflow::NodeProgress { state: state.into(), result: Some(detail.clone()), model: None, verification });
                 if let Err(save_error) = progress.save(&root) {
                     let _ = tx.send(Event::NodeDone(run_id, "workflow".into(), String::new(), Some(format!("保存进度失败：{save_error}"))));
                     break;
@@ -144,12 +187,115 @@ pub async fn run(
     for node in &plan.nodes {
         if !done.contains_key(&node.id) && !started.contains(&node.id) {
             let message = if *cancelled.borrow() { "用户停止，未执行" } else { "依赖未完成，未执行" };
-            progress.nodes.insert(node.id.clone(), crate::workflow::NodeProgress { state: "stopped".into(), result: Some(message.into()), model: None });
+            progress.nodes.insert(node.id.clone(), crate::workflow::NodeProgress { state: "stopped".into(), result: Some(message.into()), model: None, verification: None });
             let _ = tx.send(Event::NodeDone(run_id, node.id.clone(), String::new(), Some(message.into())));
+        }
+    }
+    for node in &plan.nodes {
+        if let Some(saved) = progress.nodes.get_mut(&node.id) {
+            if saved.state == "succeeded" && saved.verification.as_ref().is_none_or(|receipt| crate::verification::revalidate(receipt, &node.acceptance, &verification_sandbox).is_err()) {
+                saved.state = "needs_review".into();
+                let error = "后续变更使节点验收证据失效，请重新验证".to_owned(); saved.result = Some(error.clone());
+                let _ = tx.send(Event::NodeDone(run_id, node.id.clone(), String::new(), Some(error)));
+            }
         }
     }
     if let Err(error) = progress.save(&root) {
         let _ = tx.send(Event::NodeDone(run_id, "workflow".into(), String::new(), Some(format!("保存最终进度失败：{error}"))));
     }
     let _ = tx.send(Event::Done(run_id));
+}
+
+#[cfg(test)]
+mod verification_tests {
+    use super::*;
+    use clap::Parser;
+    use crate::{verification::Check, workflow::{Node, NodeKind, Plan, Progress}};
+    use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn scripted_model(recover: bool) -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap(); let requests = Arc::new(AtomicUsize::new(0)); let count = requests.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut data = Vec::new(); let mut buffer = [0;4096];
+                let end = loop {
+                    let n = socket.read(&mut buffer).await.unwrap(); if n == 0 { return; }
+                    data.extend_from_slice(&buffer[..n]);
+                    if let Some(end) = data.windows(4).position(|w| w == b"\r\n\r\n") { break end + 4; }
+                };
+                let header = String::from_utf8_lossy(&data[..end]);
+                let length: usize = header.lines().find_map(|l| l.to_lowercase().strip_prefix("content-length:").map(|s| s.trim().parse().unwrap())).unwrap();
+                while data.len() < end + length { let n = socket.read(&mut buffer).await.unwrap(); if n == 0 { return; } data.extend_from_slice(&buffer[..n]); }
+                let step = count.fetch_add(1,Ordering::SeqCst);
+                let promise = "Spec read. Now let me check the existing implementation and app structure to write accurate integration tests.";
+                let response = if recover { match step {
+                    0 => promise.to_owned(),
+                    1 => serde_json::json!({"type":"tool_call","name":"write_file","arguments":{"path":"test_cli.py","content":"def test_cli(): pass\n"}}).to_string(),
+                    3 => serde_json::json!({"type":"tool_call","name":"read_file","arguments":{"path":"test_cli.py"}}).to_string(),
+                    _ => "Ready.".to_owned(),
+                }} else { promise.to_owned() };
+                let body = format!("data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",serde_json::json!({"choices":[{"delta":{"content":response}}]}),serde_json::json!({"choices":[{"delta":{},"finish_reason":"stop"}]}));
+                let header = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",body.len());
+                socket.write_all(header.as_bytes()).await.unwrap();socket.write_all(body.as_bytes()).await.unwrap();
+            }
+        });
+        (format!("http://{address}/v1"),requests,server)
+    }
+    fn plan() -> Plan { Plan { goal: "Write and inspect integration tests".into(), nodes: vec![
+        Node { id:"write_tests".into(),task:"Write integration tests".into(),kind:NodeKind::Artifact,depends_on:vec![],acceptance:vec![Check::File { path:"test_cli.py".into(),contains:vec!["def test_cli".into()] }] },
+        Node { id:"consumer".into(),task:"Inspect the delivered tests".into(),kind:NodeKind::Observe,depends_on:vec!["write_tests".into()],acceptance:vec![Check::Read { path:"test_cli.py".into() }] },
+    ] } }
+    async fn exercise(recover: bool) -> (Progress, usize, bool) {
+        let root = tempfile::tempdir().unwrap();let (url,requests,server)=scripted_model(recover).await;
+        let mut config=Config::parse_from(["R","--provider","deepseek","--base-url",&url,"--model","scripted"]);
+        config.workspace=root.path().into();config.max_steps=if recover { 8 } else { 2 };config.run_timeout=10;config.task_timeout=20;
+        let (tx,mut rx)=mpsc::unbounded_channel();let (_cancel,cancelled)=tokio::sync::watch::channel(false);
+        let runner=tokio::spawn(run(plan(),vec![config],tx,1,cancelled,None));
+        let mut controls=std::collections::HashMap::new();
+        while let Some(event)=rx.recv().await { match event {
+            Event::Control(_,node,tx)=>{controls.insert(node,tx);},
+            Event::Agent(_,node,agent::Event::Approval { token,.. })=>{controls[&node].send(Control::Approve {token,allow:true}).unwrap();},
+            Event::Done(_)=>break,
+            _=>{},
+        }}
+        runner.await.unwrap();server.abort();
+        (Progress::load(root.path()).unwrap().unwrap(),requests.load(Ordering::SeqCst),root.path().join("test_cli.py").exists())
+    }
+    #[tokio::test]
+    async fn english_promise_never_releases_dependent_node() {
+        let (progress,requests,exists)=exercise(false).await;
+        assert_eq!(progress.nodes["write_tests"].state,"failed");
+        assert_eq!(progress.nodes["consumer"].state,"blocked");assert!(!exists);assert_eq!(requests,4);
+    }
+    #[tokio::test]
+    async fn failed_acceptance_repairs_in_place_and_only_then_releases_dependents() {
+        let (progress,requests,exists)=exercise(true).await;
+        assert!(exists);assert_eq!(requests,5);
+        for node in progress.nodes.values() { assert_eq!(node.state,"succeeded");assert!(node.verification.is_some()); }
+    }
+    #[tokio::test]
+    async fn resume_rejects_stale_success_before_starting_dependents() {
+        let root = tempfile::tempdir().unwrap(); let (url,requests,server)=scripted_model(false).await;
+        let mut config=Config::parse_from(["R","--base-url",&url]);config.workspace=root.path().into();
+        let plan=plan();let sandbox=crate::tools::Sandbox::new(&config).unwrap();
+        std::fs::write(root.path().join("test_cli.py"),"def test_cli(): pass").unwrap();
+        let receipt=crate::verification::evaluate(&plan.nodes[0].acceptance,&sandbox,&[]).unwrap();
+        std::fs::remove_file(root.path().join("test_cli.py")).unwrap();
+        let mut progress=Progress {plan:plan.clone(),nodes:Default::default(),schema_version:3};
+        progress.nodes.insert("write_tests".into(),crate::workflow::NodeProgress {state:"succeeded".into(),result:Some("previously done".into()),model:None,verification:Some(receipt)});
+        let (tx,mut rx)=mpsc::unbounded_channel();let (_cancel,cancelled)=tokio::sync::watch::channel(false);
+        run(plan,vec![config],tx,2,cancelled,Some(progress)).await;
+        while rx.try_recv().is_ok() {}
+        server.abort();let saved=Progress::load(root.path()).unwrap().unwrap();
+        assert_eq!(saved.nodes["write_tests"].state,"needs_review");assert_eq!(saved.nodes["consumer"].state,"blocked");assert_eq!(requests.load(Ordering::SeqCst),0);
+    }
+    #[test]
+    fn legacy_or_misclassified_plans_are_not_executable() {
+        let old: Plan=serde_json::from_str(r#"{"goal":"g","nodes":[{"id":"n","task":"write tests","depends_on":[]}]}"#).unwrap();
+        assert!(old.validate().is_ok());assert!(old.validate_executable().is_err());
+        let mut wrong=plan();wrong.nodes[0].acceptance=vec![Check::Read {path:"SPEC.md".into()}];assert!(wrong.validate_executable().is_err());
+    }
 }

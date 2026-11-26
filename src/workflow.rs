@@ -3,9 +3,13 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{collections::{HashMap, HashSet}, fs::{self, File, OpenOptions}, io::Write, os::unix::fs::OpenOptionsExt, path::Path};
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NodeKind { #[default] Unspecified, Observe, Artifact, Run }
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Node { pub id: String, pub task: String, #[serde(default)] pub depends_on: Vec<String> }
+pub struct Node { pub id: String, pub task: String, #[serde(default)] pub kind: NodeKind, #[serde(default)] pub depends_on: Vec<String>, #[serde(default)] pub acceptance: Vec<crate::verification::Check> }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Plan { pub goal: String, pub nodes: Vec<Node> }
@@ -48,16 +52,31 @@ impl Plan {
         for node in &self.nodes { visit(&node.id, &lookup, &mut stack, &mut done)?; }
         Ok(())
     }
+    pub fn validate_executable(&self) -> Result<()> {
+        self.validate()?;
+        for node in &self.nodes {
+            if node.acceptance.is_empty() || node.acceptance.len() > 16 { bail!("节点 {} 缺少有效验收条件，请重新 /plan（每节点 1-16 项）", node.id); }
+            let appropriate = match node.kind {
+                NodeKind::Unspecified => false,
+                NodeKind::Observe => node.acceptance.iter().all(|c| matches!(c, crate::verification::Check::Read { .. })),
+                NodeKind::Artifact => node.acceptance.iter().any(|c| matches!(c, crate::verification::Check::File { .. })),
+                NodeKind::Run => node.acceptance.iter().any(|c| matches!(c, crate::verification::Check::Command { .. })),
+            };
+            if !appropriate { bail!("节点 {} 的 kind 与验收条件不匹配，请重新 /plan", node.id); }
+            for check in &node.acceptance { check.validate().with_context(|| format!("节点 {} 验收条件无效", node.id))?; }
+        }
+        Ok(())
+    }
     pub fn display(&self) -> String {
         let mut out = format!("计划：{}\n", self.goal);
-        for node in &self.nodes { out.push_str(&format!("{} ← [{}]：{}\n", node.id, node.depends_on.join(", "), node.task)); }
+        for node in &self.nodes { out.push_str(&format!("{} ← [{}]：{}\n", node.id, node.depends_on.join(", "), node.task)); out.push_str(&format!("  验收：{}\n", serde_json::to_string(&node.acceptance).unwrap_or_default())); }
         out
     }
 }
 
 pub async fn create(config: &Config, task: &str) -> Result<Plan> {
     let messages = vec![
-        Message::System("你是任务规划器。只输出一个 JSON 对象，格式：{\"goal\":\"...\",\"nodes\":[{\"id\":\"n1\",\"task\":\"可独立执行的具体任务\",\"depends_on\":[]}] }。节点 ID 只能用 ASCII 字母、数字和下划线；最多 20 个节点。只有真正存在依赖时才加边。不要执行工具，不要输出 markdown。".into()).to_wire(),
+        Message::System(r#"你是任务规划器。只输出一个 JSON 对象：{"goal":"...","nodes":[{"id":"n1","task":"具体任务","kind":"observe","depends_on":[],"acceptance":[{"type":"read","path":"SPEC.md"}]}]}。ID 只能用 ASCII 字母、数字和下划线；最多20节点。每节点必须有1-16个冻结验收项，路径仅工作区相对路径，不含 .git 或 .r-agent。每节点 kind 必须为 observe（只读观察）、artifact（文件交付）、run（实际运行）。artifact 必须有 file 验收，run 必须有 command 验收，observe 只能用 read。支持三种验收：read（path；要求节点真实读取）；file（path,contains 非空字符串数组；要求交付文件存在并包含所有内容）；command（command 原样命令,inputs 非空文件/目录列表,output_contains 字符串数组,min_tests 可选整数）。编写代码/测试/文档节点必须用 file 验收交付物，不能只验收 read。纯调研节点使用 read。运行节点使用 command；inputs 声明影响结果的代码/测试/数据路径，不能漏掉测试目录。python3 -m unittest 使用 min_tests>=1 和 output_contains:["OK"]；其他命令用有意义的 output_contains。文件验收内容断言必须来自任务目标，禁止以 TODO 或占位文本作为完成条件。验收项不是待执行工具调用，不要在规划时执行。接口确定后可并发编写实现和测试，最后验证节点必须依赖相关实现和测试节点完成。不要输出 markdown。"#.into()).to_wire(),
         Message::User(task.into()).to_wire(),
     ];
     let mut text = String::new();
@@ -65,7 +84,7 @@ pub async fn create(config: &Config, task: &str) -> Result<Plan> {
     if report.truncated() { bail!("计划生成被截断，请缩小任务或提高 max-tokens"); }
     let trimmed = text.trim().trim_start_matches("```json").trim_start_matches("```").trim_end_matches("```").trim();
     let plan: Plan = serde_json::from_str(trimmed).with_context(|| format!("模型未返回有效 DAG JSON：{}", trimmed.chars().take(300).collect::<String>()))?;
-    plan.validate()?;
+    plan.validate_executable()?;
     Ok(plan)
 }
 
@@ -75,11 +94,11 @@ mod tests {
     #[test]
     fn plan_and_progress_survive_restart() {
         let root = tempfile::tempdir().unwrap();
-        let plan = Plan { goal: "goal".into(), nodes: vec![Node { id: "one".into(), task: "task".into(), depends_on: vec![] }] };
+        let plan = Plan { goal: "goal".into(), nodes: vec![Node { id: "one".into(), task: "task".into(), depends_on: vec![], kind: crate::workflow::NodeKind::Observe, acceptance: vec![crate::verification::Check::Read { path: "SPEC.md".into() }] }] };
         plan.save(root.path()).unwrap();
         assert_eq!(Plan::load(root.path()).unwrap().unwrap().nodes[0].id, "one");
         let mut progress = Progress { plan: plan.clone(), nodes: HashMap::new(), schema_version: 2 };
-        progress.nodes.insert("one".into(), NodeProgress { state: "running".into(), result: None, model: Some("m".into()) });
+        progress.nodes.insert("one".into(), NodeProgress { state: "running".into(), result: None, model: Some("m".into()), verification: None });
         progress.save(root.path()).unwrap();
         assert_eq!(Progress::load(root.path()).unwrap().unwrap().nodes["one"].state, "running");
         plan.save(root.path()).unwrap();
@@ -88,8 +107,8 @@ mod tests {
     #[test]
     fn rejects_cycle_and_missing_dependencies() {
         let plan = Plan { goal: "goal".into(), nodes: vec![
-            Node { id: "a".into(), task: "A".into(), depends_on: vec!["b".into()] },
-            Node { id: "b".into(), task: "B".into(), depends_on: vec!["a".into()] },
+            Node { id: "a".into(), task: "A".into(), depends_on: vec!["b".into()], kind: crate::workflow::NodeKind::Observe, acceptance: vec![] },
+            Node { id: "b".into(), task: "B".into(), depends_on: vec!["a".into()], kind: crate::workflow::NodeKind::Observe, acceptance: vec![] },
         ] };
         assert!(plan.validate().is_err());
         let mut missing = plan.clone(); missing.nodes[1].depends_on = vec!["missing".into()];
@@ -102,7 +121,7 @@ mod tests {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Progress { pub plan: Plan, pub nodes: HashMap<String, NodeProgress>, #[serde(default)] pub schema_version: u8 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct NodeProgress { pub state: String, pub result: Option<String>, pub model: Option<String> }
+pub struct NodeProgress { pub state: String, pub result: Option<String>, pub model: Option<String>, #[serde(default)] pub verification: Option<crate::verification::Receipt> }
 impl Progress {
     pub fn path(root: &Path) -> std::path::PathBuf { root.join(".r-agent/autopilot.json") }
     pub fn load(root: &Path) -> Result<Option<Self>> {
