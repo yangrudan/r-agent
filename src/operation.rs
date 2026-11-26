@@ -1,6 +1,6 @@
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, fs::{self, File, OpenOptions}, io::{BufRead, BufReader, Read, Seek, SeekFrom, Write}, os::unix::fs::OpenOptionsExt, path::{Path, PathBuf}};
+use std::{collections::BTreeMap, fs::{self, OpenOptions}, io::{BufRead, BufReader, Read, Seek, SeekFrom, Write}, os::unix::fs::OpenOptionsExt, path::{Path, PathBuf}};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Entry {
@@ -19,11 +19,12 @@ pub struct Journal { path: PathBuf }
 impl Journal {
     pub fn open(root: &Path) -> Result<Self> {
         let dir = root.join(".r-agent");
+        if dir.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) { bail!("运行时目录不能是符号链接"); }
         fs::create_dir_all(&dir)?;
         Ok(Self { path: dir.join("operations.jsonl") })
     }
     pub fn append(&self, entry: &Entry) -> Result<()> {
-        let mut file = OpenOptions::new().create(true).read(true).write(true).mode(0o600).open(&self.path)?;
+        let mut file = OpenOptions::new().create(true).truncate(false).read(true).write(true).mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(&self.path)?;
         let lock = unsafe { libc::flock(std::os::fd::AsRawFd::as_raw_fd(&file), libc::LOCK_EX) };
         if lock != 0 { return Err(std::io::Error::last_os_error().into()); }
         // A crash may leave a torn final JSON row. It was never acknowledged; discard it.
@@ -46,7 +47,7 @@ impl Journal {
         file.sync_all().context("同步操作日志失败")
     }
     pub fn entries(&self) -> Result<BTreeMap<String, Entry>> {
-        let file = match File::open(&self.path) {
+        let file = match OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(&self.path) {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
             Err(error) => return Err(error.into()),
@@ -54,9 +55,18 @@ impl Journal {
         let lock = unsafe { libc::flock(std::os::fd::AsRawFd::as_raw_fd(&file), libc::LOCK_SH) };
         if lock != 0 { return Err(std::io::Error::last_os_error().into()); }
         let mut current = BTreeMap::new();
-        for line in BufReader::new(file).lines() {
-            let line = line?;
-            if let Ok(entry) = serde_json::from_str::<Entry>(&line) { current.insert(entry.id.clone(), entry); }
+        let mut reader = BufReader::new(file);
+        let mut line = Vec::new();
+        let mut number = 0;
+        loop {
+            line.clear();
+            if reader.read_until(b'\n', &mut line)? == 0 { break; }
+            number += 1;
+            match serde_json::from_slice::<Entry>(&line) {
+                Ok(entry) => { current.insert(entry.id.clone(), entry); }
+                Err(_) if !line.ends_with(b"\n") => { eprintln!("操作日志末尾残行未完成：第 {number} 行"); break; }
+                Err(error) => return Err(error).with_context(|| format!("操作日志第 {number} 行损坏，拒绝忽略")),
+            }
         }
         Ok(current)
     }
@@ -74,7 +84,11 @@ impl Journal {
         let path = Path::new(&entry.target);
         let parent = path.parent().context("路径无父目录")?.canonicalize()?;
         if !parent.starts_with(root.canonicalize()?) || path.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) { bail!("路径已变化，需人工对账"); }
-        let current = fs::read(path).ok();
+        let current = match fs::read(path) {
+            Ok(bytes) => Some(bytes),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error).context("无法读取文件，不能判定操作未应用"),
+        };
         let expected = entry.after.as_ref().map(|s| s.as_bytes());
         let prior = entry.before.as_ref().map(|s| s.as_bytes());
         let state = if current.as_deref() == expected { "succeeded" }
@@ -133,6 +147,15 @@ pub async fn command(config: &crate::config::Config) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn complete_corrupt_row_is_not_silently_skipped() {
+        let root = tempfile::tempdir().unwrap();
+        let journal = Journal::open(root.path()).unwrap();
+        fs::write(&journal.path, b"{broken}\n").unwrap();
+        assert!(journal.entries().is_err());
+        fs::write(&journal.path, b"{broken").unwrap();
+        assert!(journal.entries().unwrap().is_empty());
+    }
     #[test]
     fn recovers_atomic_write_and_torn_log() {
         let dir = tempfile::tempdir().unwrap();
