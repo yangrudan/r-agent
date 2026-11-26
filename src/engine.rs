@@ -65,6 +65,7 @@ pub async fn run(
                 if running.len() >= configs.len() { break; }
                 let mut config = configs[next_model % configs.len()].clone();
                 config.autopilot = true;
+                config.derived_input = true;
                 next_model += 1;
                 let node_id = node.id.clone();
                 let count = attempts.entry(node_id.clone()).or_insert(0); *count += 1;

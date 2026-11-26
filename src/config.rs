@@ -58,6 +58,9 @@ pub struct Config {
     pub api_key: Option<String>,
     #[arg(skip)]
     pub autopilot: bool,
+    /// Generated node input cannot grant filesystem permissions.
+    #[arg(skip)]
+    pub derived_input: bool,
     #[arg(skip)]
     pub auto_approve_tools: bool,
     /// 将 reasoning_content 实时显示在标准错误中

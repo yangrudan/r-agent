@@ -582,7 +582,7 @@ pub async fn run(
                     .split("\n\n以下是客户端实际读取的本地文件")
                     .next()
                     .unwrap_or(content);
-                sandbox.grant_prompt(user_part);
+                if !user_part.starts_with("Autopilot 计划：") { sandbox.grant_prompt(user_part); }
             }
         }
         let journal = crate::operation::Journal::open(&sandbox.root)?;
@@ -594,7 +594,11 @@ pub async fn run(
                 emit(Event::Status(format!("未确认的操作 {}：{} {}。请先核实外部结果；不会自动重试", entry.id, entry.tool, entry.target)));
             }
         }
-        add_user(prompt, &mut sandbox, &mut history).await?;
+        if config.derived_input {
+            history.push(Message::User(prompt));
+        } else {
+            add_user(prompt, &mut sandbox, &mut history).await?;
+        }
         checkpoint(&history, &mut emit);
         inner(
             &config,
