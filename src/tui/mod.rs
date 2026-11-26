@@ -28,6 +28,7 @@ use std::{
 use tokio::{sync::mpsc, task::JoinHandle};
 
 mod draw;
+mod markdown;
 
 enum Update {
     Agent(u64, AgentEvent),
@@ -97,13 +98,14 @@ struct Turn {
     content: String,
     reasoning: String,
     note: String,
+    markdown_cache: Option<markdown::Cache>,
 }
 
 impl From<&Turn> for DisplayTurn {
     fn from(t: &Turn) -> Self { Self { prompt: t.prompt.clone(), model: t.model.clone(), content: t.content.clone(), reasoning: t.reasoning.clone(), note: t.note.clone() } }
 }
 impl From<DisplayTurn> for Turn {
-    fn from(t: DisplayTurn) -> Self { Self { prompt: t.prompt, model: t.model, content: t.content, reasoning: t.reasoning, note: t.note } }
+    fn from(t: DisplayTurn) -> Self { Self { prompt: t.prompt, model: t.model, content: t.content, reasoning: t.reasoning, note: t.note, markdown_cache: None } }
 }
 
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
@@ -2151,7 +2153,7 @@ mod tests {
     #[test]
     fn dragged_output_selection_extracts_only_selected_text() {
         let mut app = app();
-        app.turns.push(Turn { content: "COPY_TARGET_42".into(), ..Turn::default() });
+        app.turns.push(Turn { content: "**COPY_TARGET_42**".into(), ..Turn::default() });
         let mut terminal = Terminal::new(TestBackend::new(120, 35)).unwrap();
         terminal.draw(|frame| app.draw(frame)).unwrap();
         let buffer = app.screen_buffer.as_ref().unwrap();
@@ -2164,6 +2166,7 @@ mod tests {
         terminal_event(&mut app, mouse(MouseEventKind::Drag(event::MouseButton::Left), x + 13, y)).unwrap();
         terminal_event(&mut app, mouse(MouseEventKind::Up(event::MouseButton::Left), x + 13, y)).unwrap();
         assert_eq!(app.selected_text().unwrap(), "COPY_TARGET_42");
+        assert_eq!(app.turns[0].content, "**COPY_TARGET_42**");
     }
 
     #[test]

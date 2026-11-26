@@ -400,7 +400,7 @@ impl App {
             body
         };
         let mut lines = vec![];
-        for turn in &self.turns {
+        for turn in &mut self.turns {
             lines.push(Line::from("➜ YOU".to_owned()).style(Style::new().fg(GREEN).bold()));
             lines.extend(turn.prompt.lines().map(|s| Line::from(terminal_text(s)).style(Style::new().fg(CREAM))));
             lines.push(Line::from(format!("◆ AGENT · {}", turn.model)).style(Style::new().fg(CYAN).bold()));
@@ -412,13 +412,10 @@ impl App {
                         .map(|s| Line::from(terminal_text(s)).fg(DIM_CYAN)),
                 );
             }
-            lines.extend(turn.content.lines().map(|s| {
-                let color = if s.contains("失败") || s.contains("ERROR") { Color::Rgb(160, 62, 55) }
-                    else if s.contains("成功") || s.contains("PASS") || s.contains("SUCCESS") { GREEN }
-                    else if s.trim_start().starts_with(['$', '➜']) { CYAN }
-                    else { CREAM };
-                Line::from(terminal_text(s)).style(Style::new().fg(color))
-            }));
+            lines.extend(super::markdown::Cache::lines(
+                &mut turn.markdown_cache, &turn.content, chat.width.saturating_sub(2),
+                super::markdown::Theme { text: CREAM, accent: CYAN, muted: DIM_CYAN, code: ORANGE, code_background: PANEL },
+            ).iter().cloned());
             if !turn.note.is_empty() {
                 lines.extend(
                     turn.note
