@@ -608,7 +608,26 @@ fn diff(path: &Path, before: Option<&[u8]>, after: &str) -> String {
     output
 }
 
+async fn mutation_lock(root: &Path) -> Result<File> {
+    use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
+    let directory = root.join(".r-agent");
+    if directory.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) { bail!("运行时目录不能是符号链接"); }
+    fs::create_dir_all(&directory)?;
+    let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(directory.join("mutation.lock"))?;
+    if !file.metadata()?.is_file() { bail!("工作区锁必须是普通文件"); }
+    loop {
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 { return Ok(file); }
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::WouldBlock { return Err(error.into()); }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+}
+
 pub async fn execute(plan: Plan, sandbox: &Sandbox) -> Result<Value> {
+    let _mutation_guard = if matches!(&plan, Plan::Write { .. } | Plan::Shell { .. }) {
+        Some(mutation_lock(&sandbox.root).await?)
+    } else { None };
     match plan {
         Plan::Read(value) => Ok(value),
         Plan::Http {
