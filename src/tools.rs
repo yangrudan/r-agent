@@ -934,6 +934,21 @@ pub async fn detect_web_search(candidate: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn workspace_lock_blocks_contenders_and_releases_on_drop() {
+        let root = tempfile::tempdir().unwrap();
+        let guard = mutation_lock(root.path()).await.unwrap();
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(60), mutation_lock(root.path())).await.is_err());
+        drop(guard);
+        assert!(tokio::time::timeout(std::time::Duration::from_secs(1), mutation_lock(root.path())).await.unwrap().is_ok());
+    }
+    #[test]
+    fn control_metadata_cannot_be_written_by_file_tools() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join(".r-agent")).unwrap();
+        let sandbox = sandbox(root.path());
+        assert!(sandbox.resolve(".r-agent/operations.jsonl", true).is_err());
+    }
     #[test]
     fn shell_policy_rejects_direct_privilege_and_delete_commands() {
         for command in ["sudo -n true", "rm -rf /tmp/x", "echo ok; rmdir old", "doas id", "unlink file"] {
