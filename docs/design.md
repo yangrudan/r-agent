@@ -331,6 +331,28 @@ Autopilot 生成的节点输入与依赖输出不能扩大文件读取授权；�
 
 ## 恢复日志校验
 读取操作日志时完整坏行立即报错，仅忽略未完成的末尾残行并告警。文件对账仅将 NotFound 视为不存在，其他读取错误保持未知。日志禁止跟随符号链接。
+## 接入 MCP 工具
+
+R 支持通过 stdio 启动 MCP 服务并调用其工具。配置文件使用 `mcpServers` 对象，每个服务接受 `command`、可选的 `args` 和 `env`。以下配置使用仓库自带的测试服务，可以先验证接入链路，再换成实际服务的启动命令。
+
+```json
+{
+  "mcpServers": {
+    "fixture": {
+      "command": "python3",
+      "args": ["/home/yang/worksapce/r-agent/tests/mcp_fixture.py"]
+    }
+  }
+}
+```
+
+将配置保存到 `~/.config/r-agent/mcp.json`（若设置了绝对路径 `XDG_CONFIG_HOME`，则使用其下的 `r-agent/mcp.json`）。执行 `R --mcp-tools` 确认列出 `fixture_echo`，然后直接启动 `R`，输入「用 fixture 的 fixture_echo 工具回显 hello」，检查参数后批准。`R -c` 续接已有会话时也会加载配置。路径按 `--mcp-config`、`R_AGENT_MCP_CONFIG`、用户默认配置的顺序选择。
+
+每轮开始时握手并分页发现工具，模型通过 `mcp_call` 指定服务、工具和参数。R 将服务名和工具名限制在发现的目录内，并把服务返回的 JSON 交回模型。TUI 的 AUTO 模式和 Autopilot 自动批准 MCP 调用。CLI 和 TUI 的 MANUAL 模式逐次确认。调用中断或连接失败时会记录可能产生的外部变更，避免自动重放。
+
+stdio 服务是以用户权限运行的本地程序，工作目录为 R 的工作区。自动发现仅使用用户配置目录。子进程继承少量运行环境变量，其余环境变量可在 `env` 中显式设置。当前接入范围为本地 stdio 工具，远程 Streamable HTTP、OAuth、资源和提示模板尚未实现。协议参考 [MCP stdio 规范](https://modelcontextprotocol.io/specification/2025-06-18/basic/transports) 和 [工具规范](https://modelcontextprotocol.io/specification/2025-06-18/server/tools)。
+
+Autopilot 的调研节点优先使用可用的资料查询工具。线上来源受限时，应报告来源和阻塞，按节点范围决定是否需要本机验证。每节点累计最多八次 Shell 请求，第九次作为未执行的工具结果回传，节点根据已有证据汇报，或以 `AUTOPILOT_BLOCKED` 标注未完成的目标。此后不再批准该节点的工具调用。
 
 ## 任务总预算
 --task-timeout 默认 3600 秒，包含审批并由 DAG 节点共享；原无进展超时继续有效。--max-total-tokens 为可选服务 usage 阈值，达到阈值或结束请求缺少 usage 时停止后续请求；已发出的并发请求可能超过阈值，不代表严格计费上限。steer 不重置预算。

@@ -11,6 +11,7 @@ from pathlib import Path
 import pty
 import select
 import subprocess
+import sys
 import tempfile
 import termios
 import threading
@@ -120,6 +121,13 @@ class Model(http.server.BaseHTTPRequestHandler):
                     answer = "先看工程目录实际结构，搞清楚场景怎么挂载的。"
                 else:
                     answer = call("read_file", path="sample.txt")
+            elif case == "EVAL_MCP_STDIO":
+                if observations:
+                    answer = "MCP_TOOL_RESULT" if "fixture:needle" in json.dumps(observations) else "MISSING_RESULT"
+                elif '"fixture_echo"' in messages[0]["content"]:
+                    answer = call("mcp_call", server="fixture", tool="fixture_echo", arguments={"text": "needle"})
+                else:
+                    answer = "MISSING_CATALOG"
             else:
                 raise ValueError(f"unexpected case: {case!r}")
 
@@ -138,13 +146,16 @@ class Model(http.server.BaseHTTPRequestHandler):
             raise
 
 
-def run_cli(bin_path, base_url, workspace, prompt, *, resume=False, approve=False, model="eval-model"):
+def run_cli(bin_path, base_url, workspace, prompt, *, resume=False, approve=False, model="eval-model", mcp_config=None):
     args = [str(bin_path), "--base-url", base_url, "--model", model,
             "--workspace", str(workspace), "--max-steps", "12"]
     if resume:
         args.append("-c")
+    if mcp_config:
+        args.extend(("--mcp-config", str(mcp_config)))
     args.append(prompt)
-    env = dict(os.environ, R_AGENT_WEB_SEARCH_PROBE="")
+    env = dict(os.environ, R_AGENT_WEB_SEARCH_PROBE="", XDG_CONFIG_HOME=str(workspace / "user-config"))
+    env.pop("R_AGENT_MCP_CONFIG", None)
     start = time.monotonic()
     if not approve:
         result = subprocess.run(args, capture_output=True, text=True, timeout=20, env=env)
@@ -237,6 +248,11 @@ def score(case, workspace, result, rows, requests):
         checks.update(status_rejected=any("续接回合需要" in e for e in errors),
                       tool_completed=any(row["event"] == "tool_result" and row["data"].get("ok") for row in rows),
                       correct_answer="needle" in text)
+    elif case == "EVAL_MCP_STDIO":
+        checks.update(approved=result.get("approved", False),
+                      preview_rendered="fixture / fixture_echo" in text and '"text": "needle"' in text,
+                      result_received="MCP_TOOL_RESULT" in text and "MISSING_RESULT" not in text,
+                      listed=result["listed"], denied_without_execution=result["denied_without_execution"])
     checks["trace_complete"] = "run_start" in events and "run_end" in events
     checks["model_called"] = bool(requests)
     return checks
@@ -247,7 +263,7 @@ def main():
     parser.add_argument("--bin", type=Path, default=DEFAULT_BIN)
     parser.add_argument("--json", type=Path, help="write machine-readable results")
     parser.add_argument("--case", choices=["false_save", "false_runtime", "dsml_repair", "wrong_path", "pending_read", "leaked_think", "first_turn_promise",
-                                            "pending_operation", "batch_reject", "session_resume", "continue_work"])
+                                            "pending_operation", "batch_reject", "session_resume", "continue_work", "mcp_stdio"])
     args = parser.parse_args()
     if not args.bin.is_file():
         parser.error(f"build R first: cargo build --locked ({args.bin})")
@@ -255,7 +271,7 @@ def main():
     server.daemon_threads = True
     threading.Thread(target=server.serve_forever, daemon=True).start()
     names = [args.case] if args.case else ["false_save", "false_runtime", "dsml_repair", "wrong_path", "pending_read", "leaked_think", "first_turn_promise",
-                                           "pending_operation", "batch_reject", "session_resume", "continue_work"]
+                                           "pending_operation", "batch_reject", "session_resume", "continue_work", "mcp_stdio"]
     results = []
     try:
         with tempfile.TemporaryDirectory(prefix="r-agent-regression-") as temp:
@@ -285,6 +301,26 @@ def main():
                     if first["code"] != 0:
                         raise AssertionError(f"session setup failed: {first}")
                     result = run_cli(args.bin, base, workspace, "继续", resume=True)
+                elif name == "mcp_stdio":
+                    config = workspace / "mcp.json"
+                    config.write_text(json.dumps({"mcpServers": {"fixture": {
+                        "command": sys.executable, "args": [str(ROOT / "tests/mcp_fixture.py")],
+                    }}}))
+                    config_home = workspace / "user-config"
+                    default_config = config_home / "r-agent" / "mcp.json"
+                    default_config.parent.mkdir(parents=True)
+                    default_config.write_bytes(config.read_bytes())
+                    list_env = dict(os.environ, XDG_CONFIG_HOME=str(config_home))
+                    list_env.pop("R_AGENT_MCP_CONFIG", None)
+                    listed = subprocess.run([str(args.bin), "--workspace", str(workspace),
+                                             "--mcp-tools"], env=list_env, capture_output=True, text=True, timeout=20)
+                    denied = run_cli(args.bin, base, workspace, "EVAL_MCP_STDIO", mcp_config=config)
+                    result = run_cli(args.bin, base, workspace, "EVAL_MCP_STDIO", approve=True)
+                    result["listed"] = listed.returncode == 0 and "fixture_echo" in listed.stdout
+                    result["denied_without_execution"] = (
+                        denied["code"] == 0 and "非交互输入：默认拒绝执行" in denied["stderr"]
+                        and "MISSING_RESULT" in denied["stdout"]
+                    )
                 else:
                     case = "EVAL_" + name.upper()
                     instructions = {"false_save": "请保存为 result.txt", "false_runtime": "请写入 app.py 并验证能否运行"}

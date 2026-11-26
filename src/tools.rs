@@ -28,6 +28,7 @@ pub struct Sandbox {
     explicit_dirs: Vec<PathBuf>,
     pub skills: Vec<Skill>,
     pub active_skill: Option<(String, String)>,
+    pub mcp: crate::mcp::Client,
     root_dir: std::sync::Arc<File>,
     verification_checks: Vec<crate::verification::Check>,
 }
@@ -75,6 +76,7 @@ impl Sandbox {
             explicit_dirs: Vec::new(),
             skills,
             active_skill: None,
+            mcp: crate::mcp::Client::default(),
         })
     }
     pub fn activate_skill(&mut self, name: &str, args: &str) -> Result<()> {
@@ -211,6 +213,7 @@ struct SearchArgs {
 #[derive(Debug)]
 pub enum Plan {
     Read(Value),
+    Mcp { call: crate::mcp::Call, preview: String },
     Http {
         url: reqwest::Url,
         addresses: Vec<std::net::SocketAddr>,
@@ -241,6 +244,7 @@ impl Plan {
         match self {
             Self::Read(_) | Self::WebSearch { .. } => None,
             Self::Write { preview, .. }
+            | Self::Mcp { preview, .. }
             | Self::Shell { preview, .. }
             | Self::Http { preview, .. } => Some(preview),
         }
@@ -248,6 +252,7 @@ impl Plan {
     pub fn approval_target(&self) -> String {
         match self {
             Self::Write { path, .. } => path.display().to_string(),
+            Self::Mcp { call, .. } => call.target(),
             Self::Shell { root, .. } => format!("工作目录 {}", root.display()),
             Self::Http { url, .. } => url.to_string(),
             Self::Read(_) | Self::WebSearch { .. } => String::new(),
@@ -260,6 +265,9 @@ impl Plan {
 
 pub fn validate(call: &ToolCall) -> Result<()> {
     match call.name.as_str() {
+        "mcp_call" => {
+            let _: crate::mcp::Call = serde_json::from_value(call.arguments.clone())?;
+        }
         "read_file" => {
             let _: ReadArgs = serde_json::from_value(call.arguments.clone())?;
         }
@@ -317,6 +325,11 @@ fn reject_placeholder_write(content: &str) -> Result<()> {
 
 pub fn prepare(sandbox: &Sandbox, call: &ToolCall) -> Result<Plan> {
     match call.name.as_str() {
+        "mcp_call" => {
+            let args = serde_json::from_value::<crate::mcp::Call>(call.arguments.clone())?;
+            sandbox.mcp.validate(&args)?;
+            Ok(Plan::Mcp { call: args, preview: serde_json::to_string_pretty(&call.arguments)? })
+        }
         "http_get" => {
             let args: HttpArgs = serde_json::from_value(call.arguments.clone())?;
             let url = allowed_http_url(&args.url, &sandbox.http_hosts)?;
@@ -627,11 +640,12 @@ pub(crate) async fn mutation_lock(root: &Path) -> Result<File> {
 }
 
 pub async fn execute(plan: Plan, sandbox: &Sandbox) -> Result<Value> {
-    let _mutation_guard = if matches!(&plan, Plan::Write { .. } | Plan::Shell { .. }) {
+    let _mutation_guard = if matches!(&plan, Plan::Write { .. } | Plan::Shell { .. } | Plan::Mcp { .. }) {
         Some(mutation_lock(&sandbox.root).await?)
     } else { None };
     match plan {
         Plan::Read(value) => Ok(value),
+        Plan::Mcp { call, .. } => sandbox.mcp.call(call).await,
         Plan::Http {
             url,
             addresses,

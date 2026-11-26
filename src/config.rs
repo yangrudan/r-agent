@@ -111,6 +111,12 @@ pub struct Config {
     /// Agent 工作目录；写操作仅限该目录
     #[arg(long, default_value = ".")]
     pub workspace: std::path::PathBuf,
+    /// MCP 配置文件，默认使用用户配置目录下的 r-agent/mcp.json
+    #[arg(long, env = "R_AGENT_MCP_CONFIG", value_name = "FILE")]
+    pub mcp_config: Option<std::path::PathBuf>,
+    /// 连接已配置的 MCP 服务，列出工具后退出
+    #[arg(long, conflicts_with = "prompt")]
+    pub mcp_tools: bool,
     /// 续接当前工作区最近一次会话
     #[arg(short = 'c', long = "continue", conflicts_with = "resume")]
     pub continue_session: bool,

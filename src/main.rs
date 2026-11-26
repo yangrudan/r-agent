@@ -15,6 +15,7 @@ mod session;
 mod skills;
 mod sse;
 mod tools;
+mod mcp;
 mod trace;
 mod tui;
 mod usage;

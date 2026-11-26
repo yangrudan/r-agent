@@ -11,6 +11,7 @@ use crossterm::{
 };
 use std::{
     io::{self, IsTerminal, Write},
+    path::PathBuf,
     time::Duration,
 };
 use tokio::sync::mpsc;
@@ -19,6 +20,20 @@ fn terminal_text(text: &str) -> String {
     text.chars()
         .filter(|ch| *ch == '\n' || !ch.is_control())
         .collect()
+}
+
+fn default_mcp_config() -> Option<PathBuf> {
+    let config_dir = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute())
+                .map(|home| home.join(".config"))
+        })?;
+    let path = config_dir.join("r-agent/mcp.json");
+    path.exists().then_some(path)
 }
 
 enum Update {
@@ -43,6 +58,9 @@ pub async fn run() -> Result<()> {
     let mut config = Config::from_arg_matches(&matches)?;
     config.initialize(&matches);
     config.load_acceptance_policy()?;
+    if config.mcp_config.is_none() {
+        config.mcp_config = default_mcp_config();
+    }
     if let Some(paths) = &config.perf {
         let [input, output] = paths.as_slice() else {
             unreachable!("clap 要求 --perf 恰好两个路径")
@@ -60,6 +78,21 @@ pub async fn run() -> Result<()> {
     }
     if config.replay.is_some() {
         return crate::replay::run(&config).await;
+    }
+    if config.mcp_tools {
+        let path = config.mcp_config.as_deref().context("未找到用户 MCP 配置，请创建 r-agent/mcp.json 或指定 --mcp-config")?;
+        let workspace = config.workspace.canonicalize()?;
+        let (client, failures) = crate::mcp::Client::discover(path, &workspace).await?;
+        if let Some(catalog) = client.catalog_json() {
+            let catalog: serde_json::Value = serde_json::from_str(&catalog)?;
+            println!("{}", serde_json::to_string_pretty(&catalog)?);
+        } else {
+            println!("没有可用的 MCP 工具");
+        }
+        if !failures.is_empty() {
+            anyhow::bail!("{}", failures.join("\n"));
+        }
+        return Ok(());
     }
     if config.sessions {
         for session in Session::list(&config.workspace)? {

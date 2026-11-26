@@ -158,7 +158,7 @@ pub async fn run(
                     }
                 }
                 let had_side_effect = outcome.history.iter().any(|message| matches!(message,
-                    Message::ToolResult { name, .. } if name == "write_file" || name == "edit_file" || name == "execute_shell"
+                    Message::ToolResult { name, .. } if matches!(name.as_str(), "write_file" | "edit_file" | "execute_shell" | "mcp_call")
                 ));
                 let explicit_block = error.as_deref().is_some_and(|message| message.starts_with("节点受阻："));
                 if error.is_some() && !explicit_block && !*cancelled.borrow() && !had_side_effect && attempts.get(&node).copied().unwrap_or(0) < 2 {

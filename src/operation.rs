@@ -71,7 +71,7 @@ impl Journal {
         Ok(current)
     }
     pub fn unresolved(&self) -> Result<Vec<Entry>> {
-        Ok(self.entries()?.into_values().filter(|e| matches!(e.tool.as_str(), "write_file" | "edit_file" | "execute_shell") && matches!(e.state.as_str(), "in_flight" | "unknown" | "compensating")).collect())
+        Ok(self.entries()?.into_values().filter(|e| matches!(e.tool.as_str(), "write_file" | "edit_file" | "execute_shell" | "mcp_call") && matches!(e.state.as_str(), "in_flight" | "unknown" | "compensating")).collect())
     }
     pub fn update(&self, id: &str, state: &str, detail: Option<String>) -> Result<Entry> {
         let mut entry = self.entries()?.remove(id).context("操作 ID 不存在")?;

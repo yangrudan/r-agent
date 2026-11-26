@@ -815,7 +815,7 @@ impl App {
         self.auto_mode = !self.auto_mode;
         if self.auto_mode {
             if let Some(approval) = &self.approval {
-                if !requires_manual_approval(&approval.tool, &approval.preview) {
+                if self.active_auto_approval.is_none() && !requires_manual_approval(&approval.tool, &approval.preview) {
                     if let Some(tx) = &self.controls {
                         let _ = tx.send(Control::Approve { token: approval.token, allow: true });
                     }
@@ -1255,6 +1255,7 @@ impl App {
         config.workspace = self.config.workspace.clone();
         config.required_node_checks = self.config.required_node_checks.clone();
         config.acceptance_file = self.config.acceptance_file.clone();
+        config.mcp_config = self.config.mcp_config.clone();
         config.trace_file = self.config.trace_file.clone();
         config.trace_content = self.config.trace_content;
         if provider != crate::config::Provider::Maas && config.api_key.is_none() { return None; }
@@ -1954,7 +1955,7 @@ mod tests {
     }
 
     #[test]
-    fn autopilot_approves_regular_tools_and_prompts_for_rm() {
+    fn autopilot_approves_shell_and_mcp_and_prompts_for_rm() {
         let mut app = app();
         let (tx, mut rx) = mpsc::unbounded_channel();
         app.update(Update::AutoControl(app.request_id, "n1".into(), tx));
@@ -1967,6 +1968,11 @@ mod tests {
             token: 2, tool: "execute_shell".into(), target: "workspace".into(), preview: "Shell 命令：rm -rf output".into(),
         }));
         assert!(rx.try_recv().is_err());
+        assert_eq!(app.approval.as_ref().unwrap().token, 2);
+        app.update(Update::AutoEvent(app.request_id, "n1".into(), AgentEvent::Approval {
+            token: 3, tool: "mcp_call".into(), target: "blender / get_scene_info".into(), preview: "{}".into(),
+        }));
+        assert!(matches!(rx.try_recv(), Ok(Control::Approve { token: 3, allow: true })));
         assert_eq!(app.approval.as_ref().unwrap().token, 2);
     }
 
@@ -1986,7 +1992,7 @@ mod tests {
         let mut app = app();
         let (tx, mut rx) = mpsc::unbounded_channel();
         app.controls = Some(tx);
-        app.approval = Some(PendingApproval { token: 7, tool: "execute_shell".into(), target: ".".into(), preview: "python demo.py".into(), scroll: 0, max_scroll: 0 });
+        app.approval = Some(PendingApproval { token: 7, tool: "mcp_call".into(), target: "blender / get_scene_info".into(), preview: "{}".into(), scroll: 0, max_scroll: 0 });
         terminal_event(&mut app, Event::Key(crossterm::event::KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT))).unwrap();
         assert!(app.auto_mode);
         assert!(app.approval.is_none());
@@ -2003,9 +2009,9 @@ mod tests {
         let id = app.request_id;
         app.update(Update::Agent(id, AgentEvent::Approval {
             token: 9,
-            tool: "execute_shell".into(),
-            target: ".".into(),
-            preview: "python demo.py".into(),
+            tool: "mcp_call".into(),
+            target: "blender / get_scene_info".into(),
+            preview: "{}".into(),
         }));
         assert!(app.approval.is_none());
         assert!(matches!(rx.try_recv(), Ok(Control::Approve { token: 9, allow: true })));
