@@ -6,6 +6,7 @@ use std::{
     fs,
     io::Write,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -48,25 +49,25 @@ fn valid_id(id: &str) -> bool {
 
 impl Session {
     pub fn new(workspace: &Path) -> Result<Self> {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
         let workspace = fs::canonicalize(workspace)?;
         let created_ms = now_ms()?;
-        let id = format!("{created_ms}-{}", std::process::id());
         let mut session = Self {
             version: 1,
-            id,
+            id: String::new(),
             workspace,
             created_ms,
             updated_ms: created_ms,
             history: Vec::new(),
             turns: Vec::new(),
         };
-        // A second process in the same millisecond should not overwrite its peer.
-        for suffix in 0..100 {
+        // Allocate distinct IDs even if several drafts exist before any is saved.
+        for _ in 0..100 {
+            let suffix = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+            session.id = format!("{created_ms}-{}-{suffix}", std::process::id());
             if !session.path()?.exists() {
-                session.save()?;
                 return Ok(session);
             }
-            session.id = format!("{created_ms}-{}-{suffix}", std::process::id());
         }
         bail!("无法分配唯一会话 ID")
     }
@@ -75,7 +76,14 @@ impl Session {
         Ok(root(&self.workspace)?.join(format!("{}.json", self.id)))
     }
 
+    fn is_empty(&self) -> bool {
+        self.history.is_empty() && self.turns.is_empty()
+    }
+
     pub fn save(&mut self) -> Result<()> {
+        if self.is_empty() {
+            return Ok(());
+        }
         self.updated_ms = now_ms()?;
         let path = self.path()?;
         let dir = path.parent().unwrap();
@@ -149,9 +157,9 @@ impl Session {
             else {
                 continue;
             };
-            if valid_id(&id) {
-                if let Ok(s) = Self::load(workspace, &id) {
-                    sessions.push(s);
+            if let Ok(session) = Self::load(workspace, &id) {
+                if !session.is_empty() {
+                    sessions.push(session);
                 }
             }
         }
@@ -242,8 +250,13 @@ mod tests {
             Message::tool_result("read_file", ToolOutcome::Failure("失败".into())),
         ];
         first.save().unwrap();
-        let second = Session::new(dir.path()).unwrap();
-        assert_eq!(Session::latest(dir.path()).unwrap().id, second.id);
+        let mut second = Session::new(dir.path()).unwrap();
+        second.save().unwrap();
+        assert!(!second.path().unwrap().exists());
+        second.updated_ms = first.updated_ms + 1;
+        fs::write(second.path().unwrap(), serde_json::to_vec(&second).unwrap()).unwrap();
+        assert_eq!(Session::latest(dir.path()).unwrap().id, first.id);
+        assert_eq!(Session::list(dir.path()).unwrap().len(), 1);
         assert_eq!(
             Session::load(dir.path(), &first.id).unwrap().history,
             first.history

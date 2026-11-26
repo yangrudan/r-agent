@@ -1835,7 +1835,11 @@ mod tests {
         app.input = "/clear".into(); app.submit();
         assert_ne!(app.session.as_ref().unwrap().id, original_id);
         assert!(app.history.is_empty());
-        app.input = format!("/resume {original_id}"); app.submit();
+        app.input = "/resume".into(); app.submit();
+        assert_eq!(app.session_choices.len(), 1);
+        app.select_session();
+        assert_eq!(app.session.as_ref().unwrap().id, original_id);
+        assert_eq!(std::fs::read_dir(dir.path().join(".r-agent/sessions")).unwrap().count(), 1);
         assert_eq!(app.history, vec![Message::User("任务".into())]);
         assert_eq!(app.turns[0].content, "结果");
     }

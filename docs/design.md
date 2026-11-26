@@ -143,6 +143,8 @@ docker run -d -p 8080:8080 searxng/searxng
 
 输入框有旋转状态指示。支持中文和粘贴，多行粘贴合并为空格。对话及工具结果按工作区保存在 `.r-agent/sessions/`，每次历史更新后原子写入；输入框的上下箭头历史仅在当前进程保留。`R -c` 续接最近会话，`R -r` 选择会话，`R -r ID` 按 ID 恢复；TUI 可用 `/session` 和 `/resume`。`/clear` 开始新会话，保留旧会话。别名 `/context`、`/nodes`、`/exit` 仅可手输，不列入命令列表。
 
+新会话首次保存时必须已有消息或可显示的回合。启动 R 或执行 `/clear` 后，直接打开 `/resume` 不会增加历史条目。会话列表和 `R -c` 跳过旧版本留下的空文件，原文件保留在磁盘上。
+
 ## Agent Skills
 
 R 读取项目的 `.agents/skills/<name>/SKILL.md` 和个人的 `~/.agents/skills/<name>/SKILL.md`，同名时项目优先。技能须使用 Agent Skills 的 YAML frontmatter，包含符合小写连字符格式的 `name` 和非空 `description`。模型平时只看到名称、简介和路径；任务相关时可调用现有的 `read_file` 加载正文与引用文件。显式调用会在本轮开始时加载正文；技能说明不能改变工具协议、沙箱边界或审批要求。
