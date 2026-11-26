@@ -23,7 +23,7 @@ pub(crate) fn incomplete_autopilot_result(task: &str, answer: &str, history: &[M
 }
 
 pub async fn run(
-    plan: crate::workflow::Plan,
+    mut plan: crate::workflow::Plan,
     configs: Vec<Config>,
     tx: mpsc::UnboundedSender<Event>,
     run_id: u64,
@@ -31,7 +31,7 @@ pub async fn run(
     previous: Option<crate::workflow::Progress>,
 ) {
     use std::collections::{HashMap, HashSet};
-    if let Err(error) = plan.validate_executable() {
+    if let Err(error) = plan.apply_policy(&configs[0].required_node_checks).and_then(|_| plan.validate_executable()) {
         let _ = tx.send(Event::NodeDone(run_id, "workflow".into(), String::new(), Some(format!("{error:#}"))));
         let _ = tx.send(Event::Done(run_id)); return;
     }
@@ -291,6 +291,16 @@ mod verification_tests {
         while rx.try_recv().is_ok() {}
         server.abort();let saved=Progress::load(root.path()).unwrap().unwrap();
         assert_eq!(saved.nodes["write_tests"].state,"needs_review");assert_eq!(saved.nodes["consumer"].state,"blocked");assert_eq!(requests.load(Ordering::SeqCst),0);
+    }
+    #[test]
+    fn user_rules_are_loaded_once_and_cannot_be_removed_by_plan() {
+        let root=tempfile::tempdir().unwrap();let rules=root.path().join("rules.json");
+        std::fs::write(&rules,r#"{"nodes":{"write_tests":[{"type":"file","path":"test_cli.py","contains":["def test_cli","assert"]}]}}"#).unwrap();
+        let mut config=Config::parse_from(["R","--acceptance-file",rules.to_str().unwrap()]);config.load_acceptance_policy().unwrap();
+        std::fs::write(&rules,r#"{"nodes":{}}"#).unwrap();
+        let mut weaker=plan();weaker.nodes[0].acceptance.clear();weaker.apply_policy(&config.required_node_checks).unwrap();
+        assert_eq!(weaker.nodes[0].acceptance,config.required_node_checks["write_tests"]);assert!(weaker.validate_executable().is_ok());
+        weaker.nodes.remove(0);assert!(weaker.apply_policy(&config.required_node_checks).is_err());
     }
     #[test]
     fn legacy_or_misclassified_plans_are_not_executable() {

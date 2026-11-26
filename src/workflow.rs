@@ -52,6 +52,13 @@ impl Plan {
         for node in &self.nodes { visit(&node.id, &lookup, &mut stack, &mut done)?; }
         Ok(())
     }
+    pub fn apply_policy(&mut self, policy: &std::collections::BTreeMap<String, Vec<crate::verification::Check>>) -> Result<()> {
+        for (id, required) in policy {
+            let node = self.nodes.iter_mut().find(|n| &n.id == id).with_context(|| format!("计划缺少用户规则要求的节点 {id}"))?;
+            for check in required { if !node.acceptance.contains(check) { node.acceptance.push(check.clone()); } }
+        }
+        Ok(())
+    }
     pub fn validate_executable(&self) -> Result<()> {
         self.validate()?;
         for node in &self.nodes {
@@ -59,7 +66,7 @@ impl Plan {
             let appropriate = match node.kind {
                 NodeKind::Unspecified => false,
                 NodeKind::Observe => node.acceptance.iter().all(|c| matches!(c, crate::verification::Check::Read { .. })),
-                NodeKind::Artifact => node.acceptance.iter().any(|c| matches!(c, crate::verification::Check::File { .. })),
+                NodeKind::Artifact => node.acceptance.iter().any(|c| matches!(c, crate::verification::Check::File { .. } | crate::verification::Check::Json { .. })),
                 NodeKind::Run => node.acceptance.iter().any(|c| matches!(c, crate::verification::Check::Command { .. })),
             };
             if !appropriate { bail!("节点 {} 的 kind 与验收条件不匹配，请重新 /plan", node.id); }
@@ -75,15 +82,19 @@ impl Plan {
 }
 
 pub async fn create(config: &Config, task: &str) -> Result<Plan> {
-    let messages = vec![
-        Message::System(r#"你是任务规划器。只输出一个 JSON 对象：{"goal":"...","nodes":[{"id":"n1","task":"具体任务","kind":"observe","depends_on":[],"acceptance":[{"type":"read","path":"SPEC.md"}]}]}。ID 只能用 ASCII 字母、数字和下划线；最多20节点。每节点必须有1-16个冻结验收项，路径仅工作区相对路径，不含 .git 或 .r-agent。每节点 kind 必须为 observe（只读观察）、artifact（文件交付）、run（实际运行）。artifact 必须有 file 验收，run 必须有 command 验收，observe 只能用 read。支持三种验收：read（path；要求节点真实读取）；file（path,contains 非空字符串数组；要求交付文件存在并包含所有内容）；command（command 原样命令,inputs 非空文件/目录列表,output_contains 字符串数组,min_tests 可选整数）。编写代码/测试/文档节点必须用 file 验收交付物，不能只验收 read。纯调研节点使用 read。运行节点使用 command；inputs 声明影响结果的代码/测试/数据路径，不能漏掉测试目录。python3 -m unittest 使用 min_tests>=1 和 output_contains:["OK"]；其他命令用有意义的 output_contains。文件验收内容断言必须来自任务目标，禁止以 TODO 或占位文本作为完成条件。验收项不是待执行工具调用，不要在规划时执行。接口确定后可并发编写实现和测试，最后验证节点必须依赖相关实现和测试节点完成。不要输出 markdown。"#.into()).to_wire(),
+    let mut messages = vec![
+        Message::System(r#"你是任务规划器。只输出一个 JSON 对象：{"goal":"...","nodes":[{"id":"n1","task":"具体任务","kind":"observe","depends_on":[],"acceptance":[{"type":"read","path":"SPEC.md"}]}]}。ID 只能用 ASCII 字母、数字和下划线；最多20节点。每节点必须有1-16个冻结验收项，路径仅工作区相对路径，不含 .git 或 .r-agent。每节点 kind 必须为 observe（只读观察）、artifact（文件交付）、run（实际运行）。artifact 必须有 file 验收，run 必须有 command 验收，observe 只能用 read。支持四种验收：json（path,pointer,equals；解析交付 JSON 并按类型比较实际值），read（path；要求节点真实读取）；file（path,contains 非空字符串数组；要求交付文件存在并包含所有内容）；command（command 原样命令,inputs 非空文件/目录列表,output_contains 字符串数组,min_tests 可选整数）。编写代码/测试/文档节点必须用 file 验收交付物，不能只验收 read。纯调研节点使用 read。运行节点使用 command；inputs 声明影响结果的代码/测试/数据路径，不能漏掉测试目录。python3 -m unittest 使用 min_tests>=1 和 output_contains:["OK"]；其他命令用有意义的 output_contains。文件验收内容断言必须来自任务目标，禁止以 TODO 或占位文本作为完成条件。验收项不是待执行工具调用，不要在规划时执行。接口确定后可并发编写实现和测试，最后验证节点必须依赖相关实现和测试节点完成。不要输出 markdown。"#.into()).to_wire(),
         Message::User(task.into()).to_wire(),
     ];
+    if !config.required_node_checks.is_empty() {
+        messages[0]["content"] = serde_json::json!(format!("{}\n用户固定验收规则：{}。这些节点ID必须原样存在，规则必须全部包含，不能改写或降低；可额外添加依赖和更强断言。JSON值验收格式为 {{\"type\":\"json\",\"path\":\"report.json\",\"pointer\":\"/total\",\"equals\":\"203.53\"}}。", messages[0]["content"].as_str().unwrap_or_default(), serde_json::to_string(config.required_node_checks.as_ref())?));
+    }
     let mut text = String::new();
     let report = api::stream(config, &messages, |delta| { if let Delta::Content(chunk) = delta { text.push_str(&chunk); } Ok(()) }).await?;
     if report.truncated() { bail!("计划生成被截断，请缩小任务或提高 max-tokens"); }
     let trimmed = text.trim().trim_start_matches("```json").trim_start_matches("```").trim_end_matches("```").trim();
-    let plan: Plan = serde_json::from_str(trimmed).with_context(|| format!("模型未返回有效 DAG JSON：{}", trimmed.chars().take(300).collect::<String>()))?;
+    let mut plan: Plan = serde_json::from_str(trimmed).with_context(|| format!("模型未返回有效 DAG JSON：{}", trimmed.chars().take(300).collect::<String>()))?;
+    plan.apply_policy(&config.required_node_checks)?;
     plan.validate_executable()?;
     Ok(plan)
 }

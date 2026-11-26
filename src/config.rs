@@ -60,6 +60,11 @@ pub struct Config {
     pub autopilot: bool,
     #[arg(skip)]
     pub node_checks: Vec<crate::verification::Check>,
+    /// Frozen user-owned per-node acceptance rules; loaded before model execution.
+    #[arg(long, value_name = "JSON")]
+    pub acceptance_file: Option<std::path::PathBuf>,
+    #[arg(skip)]
+    pub required_node_checks: std::sync::Arc<std::collections::BTreeMap<String, Vec<crate::verification::Check>>>,
     /// Generated node input cannot grant filesystem permissions.
     #[arg(skip)]
     pub derived_input: bool,
@@ -169,6 +174,26 @@ pub struct Config {
 }
 
 impl Config {
+    pub fn load_acceptance_policy(&mut self) -> Result<()> {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Policy { nodes: std::collections::BTreeMap<String, Vec<crate::verification::Check>> }
+        if let Some(path) = &self.acceptance_file {
+            use std::{io::Read, os::unix::fs::OpenOptionsExt};
+            let file = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path)?;
+            if !file.metadata()?.is_file() { bail!("用户验收规则必须是普通 JSON 文件"); }
+            let mut bytes = Vec::new(); file.take(65537).read_to_end(&mut bytes)?;
+            if bytes.len() > 65536 { bail!("用户验收规则不能超过 64 KiB"); }
+            let policy: Policy = serde_json::from_slice(&bytes)?;
+            if policy.nodes.is_empty() || policy.nodes.len() > 20 { bail!("用户验收规则必须指定 1-20 个节点"); }
+            for checks in policy.nodes.values() {
+                if checks.is_empty() || checks.len() > 16 { bail!("每个用户节点必须有 1-16 项验收规则"); }
+                for check in checks { check.validate()?; }
+            }
+            self.required_node_checks = std::sync::Arc::new(policy.nodes);
+        }
+        Ok(())
+    }
     pub fn initialize(&mut self, matches: &clap::ArgMatches) {
         use clap::parser::ValueSource;
         if self.provider == Provider::Mimo {

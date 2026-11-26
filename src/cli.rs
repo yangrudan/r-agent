@@ -42,6 +42,7 @@ pub async fn run() -> Result<()> {
     let matches = Config::command().get_matches();
     let mut config = Config::from_arg_matches(&matches)?;
     config.initialize(&matches);
+    config.load_acceptance_policy()?;
     if let Some(paths) = &config.perf {
         let [input, output] = paths.as_slice() else {
             unreachable!("clap 要求 --perf 恰好两个路径")

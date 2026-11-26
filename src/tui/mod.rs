@@ -990,8 +990,8 @@ impl App {
         if let Some(models) = input.strip_prefix("/autopilot ") {
             let (resume, models) = if let Some(rest) = models.strip_prefix("resume ") { (true, rest) } else { (false, models) };
             if self.generation.is_some() { self.status = "请等待当前任务结束".into(); return false; }
-            let Some(plan) = self.plan.clone() else { self.status = "请先用 /plan 任务描述 生成计划".into(); return false; };
-            if let Err(error) = plan.validate_executable() { self.status = format!("{error:#}"); return false; }
+            let Some(mut plan) = self.plan.clone() else { self.status = "请先用 /plan 任务描述 生成计划".into(); return false; };
+            if let Err(error) = plan.apply_policy(&self.config.required_node_checks).and_then(|_| plan.validate_executable()) { self.status = format!("{error:#}"); return false; }
             let selections: Vec<_> = models.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
             if selections.is_empty() { self.status = "请选择至少一个模型".into(); return false; }
             let mut configs = Vec::new();
@@ -1253,6 +1253,8 @@ impl App {
         let mut config = match provider { crate::config::Provider::Maas => self.maas_profile.clone(), crate::config::Provider::Mimo => self.mimo_profile.clone(), crate::config::Provider::DeepSeek => self.deepseek_profile.clone() };
         config.model = model.to_owned(); config.fallback_models.clear();
         config.workspace = self.config.workspace.clone();
+        config.required_node_checks = self.config.required_node_checks.clone();
+        config.acceptance_file = self.config.acceptance_file.clone();
         config.trace_file = self.config.trace_file.clone();
         config.trace_content = self.config.trace_content;
         if provider != crate::config::Provider::Maas && config.api_key.is_none() { return None; }

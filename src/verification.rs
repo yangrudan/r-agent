@@ -10,6 +10,7 @@ use std::{collections::BTreeMap, fs, io::Read, path::{Component, Path}};
 pub enum Check {
     Read { path: String },
     File { path: String, contains: Vec<String> },
+    Json { path: String, pointer: String, equals: serde_json::Value },
     Command { command: String, inputs: Vec<String>, #[serde(default)] output_contains: Vec<String>, #[serde(default)] min_tests: Option<u64> },
 }
 
@@ -29,14 +30,18 @@ impl Check {
                 relative_path(path)?;
                 if contains.is_empty() || contains.len() > 16 || contains.iter().any(|s| s.is_empty() || s.len() > 4096) { bail!("文件验收必须有 1-16 个非空内容断言"); }
             }
+            Self::Json { path, pointer, equals } => {
+                relative_path(path)?;
+                if (!pointer.is_empty() && !pointer.starts_with('/')) || serde_json::to_vec(equals)?.len() > 32768 { bail!("JSON 验收断言无效或过大"); }
+            }
             Self::Command { command, inputs, output_contains, min_tests } => {
                 if command.trim().is_empty() || command.len() > 16384 || command.trim() != command { bail!("验收命令为空、过长或有首尾空白"); }
                 if inputs.is_empty() || inputs.len() > 32 { bail!("命令验收必须声明 1-32 个输入文件或目录"); }
                 for input in inputs { relative_path(input)?; }
                 if output_contains.len() > 16 || output_contains.iter().any(|s| s.is_empty() || s.len() > 4096) { bail!("命令输出断言无效"); }
-                if output_contains.is_empty() && min_tests.is_none() { bail!("命令验收必须声明输出断言或 min_tests"); }
+                if output_contains.is_empty() && min_tests.is_none() && !unittest_command(command) { bail!("命令验收必须声明输出断言或 min_tests"); }
                 if let Some(count) = min_tests {
-                    if *count == 0 || !["python3 -m unittest", "python -m unittest"].iter().any(|p| command == p || command.starts_with(&format!("{p} "))) {
+                    if *count == 0 || !unittest_command(command) {
                         bail!("min_tests 仅支持真实 python unittest 命令且必须大于零");
                     }
                 }
@@ -45,8 +50,18 @@ impl Check {
         Ok(())
     }
     fn paths(&self) -> Vec<String> {
-        match self { Self::Read { path } | Self::File { path, .. } => vec![path.clone()], Self::Command { inputs, .. } => inputs.clone() }
+        match self { Self::Read { path } | Self::File { path, .. } | Self::Json { path, .. } => vec![path.clone()], Self::Command { inputs, .. } => inputs.clone() }
     }
+}
+
+fn unittest_command(command: &str) -> bool {
+    ["python3 -m unittest", "python -m unittest"].iter().any(|p| command == *p || command.starts_with(&format!("{p} ")))
+}
+
+fn json_assertion(sandbox: &Sandbox, path: &str, pointer: &str, expected: &serde_json::Value) -> Result<()> {
+    let value: serde_json::Value = serde_json::from_slice(&file_bytes(sandbox, path)?)?;
+    if value.pointer(pointer) != Some(expected) { bail!("JSON 文件 {path} 在 {pointer} 的实际值与冻结断言不一致"); }
+    Ok(())
 }
 
 pub type Fingerprints = BTreeMap<String, String>;
@@ -125,6 +140,7 @@ pub fn evaluate(checks: &[Check], sandbox: &Sandbox, history: &[Message]) -> Res
                 let text = std::str::from_utf8(&bytes).context("验收交付物不是 UTF-8 文本")?;
                 for marker in contains { if !text.contains(marker) { bail!("交付文件 {path} 缺少必需内容：{marker}"); } }
             }
+            Check::Json { path, pointer, equals } => json_assertion(sandbox, path, pointer, equals)?,
             Check::Read { path } => {
                 let resolved = sandbox.resolve(path, false)?;
                 let bytes = file_bytes(sandbox, path)?;
@@ -158,15 +174,17 @@ pub fn evaluate(checks: &[Check], sandbox: &Sandbox, history: &[Message]) -> Res
                 if evidence["truncated"] == true { bail!("验收命令输出已截断，不能证明完成：{command}"); }
                 let output = format!("{}\n{}", evidence["stdout"].as_str().unwrap_or_default(), evidence["stderr"].as_str().unwrap_or_default());
                 for marker in output_contains { if !output.contains(marker) { bail!("命令输出缺少必需内容：{marker}"); } }
-                if let Some(minimum) = min_tests {
+                // This floor belongs to the executor, not the planning model.
+                let required_tests = if unittest_command(command) { Some(min_tests.unwrap_or(1).max(1)) } else { *min_tests };
+                if let Some(minimum) = required_tests {
                     let count = test_count.captures(&output).and_then(|m| m[1].parse::<u64>().ok()).unwrap_or(0);
-                    if count < *minimum || !test_ok.is_match(&output) { bail!("测试数量不足或未通过：实际 {count}，至少 {minimum}"); }
+                    if count < minimum || !test_ok.is_match(&output) { bail!("测试数量不足或未通过：实际 {count}，至少 {minimum}"); }
                 }
             }
         }
     }
     if initial != capture(sandbox, &paths)? { bail!("验收过程中输入发生变化，需重新验证"); }
-    let strict: Vec<_> = checks.iter().filter(|c| !matches!(c, Check::File { .. })).flat_map(Check::paths).collect();
+    let strict: Vec<_> = checks.iter().filter(|c| !matches!(c, Check::File { .. } | Check::Json { .. })).flat_map(Check::paths).collect();
     Ok(Receipt { checks: checks.to_vec(), fingerprints: initial, strict_fingerprints: capture(sandbox, &strict)? })
 }
 
@@ -174,13 +192,14 @@ pub fn revalidate(receipt: &Receipt, checks: &[Check], sandbox: &Sandbox) -> Res
     if receipt.checks != checks || checks.is_empty() { bail!("验收契约与记录不匹配"); }
     for check in checks {
         check.validate()?;
+        if let Check::Json { path, pointer, equals } = check { json_assertion(sandbox, path, pointer, equals)?; }
         if let Check::File { path, contains } = check {
             let bytes = file_bytes(sandbox, path)?;
             let text = std::str::from_utf8(&bytes)?;
             if contains.iter().any(|marker| !text.contains(marker)) { bail!("文件 {path} 不再满足验收条件"); }
         }
     }
-    let strict: Vec<_> = checks.iter().filter(|c| !matches!(c, Check::File { .. })).flat_map(Check::paths).collect();
+    let strict: Vec<_> = checks.iter().filter(|c| !matches!(c, Check::File { .. } | Check::Json { .. })).flat_map(Check::paths).collect();
     if capture(sandbox, &strict)? != receipt.strict_fingerprints { bail!("已读取或已运行验证的输入发生变化，节点结果失效"); }
     Ok(())
 }
@@ -216,6 +235,9 @@ mod tests {
         let history_for = |command: &str, tests| vec![Message::Assistant(json!({"type":"tool_call","name":"execute_shell","arguments":{"command":command}}).to_string()), result(command,tests)];
         assert!(evaluate(&checks, &sandbox, &history_for("echo OK", 10)).is_err());
         assert!(evaluate(&checks, &sandbox, &history_for("python3 -m unittest discover -s tests -v", 0)).is_err());
+        let mut default_floor = checks.clone();
+        if let Check::Command { min_tests, .. } = &mut default_floor[0] { *min_tests = None; }
+        assert!(evaluate(&default_floor, &sandbox, &history_for("python3 -m unittest discover -s tests -v", 0)).is_err());
         let history = history_for("python3 -m unittest discover -s tests -v", 2);
         let mut failed_later = history.clone();
         failed_later.push(history[0].clone());
@@ -225,6 +247,15 @@ mod tests {
         fs::write(root.path().join("source.py"), "version two").unwrap();
         assert!(evaluate(&checks, &sandbox, &history).is_err());
         assert!(revalidate(&receipt, &checks, &sandbox).is_err());
+    }
+    #[test]
+    fn json_rules_compare_typed_values_in_actual_output() {
+        let root = tempfile::tempdir().unwrap();let sandbox=sandbox(root.path());
+        let checks=vec![Check::Json {path:"report.json".into(),pointer:"/total".into(),equals:json!("203.53")}];
+        fs::write(root.path().join("report.json"),r#"{"total":"203.53"}"#).unwrap();
+        let receipt=evaluate(&checks,&sandbox,&[]).unwrap();
+        fs::write(root.path().join("report.json"),r#"{"total":203.53}"#).unwrap();
+        assert!(evaluate(&checks,&sandbox,&[]).is_err());assert!(revalidate(&receipt,&checks,&sandbox).is_err());
     }
     #[test]
     fn read_checks_require_observation_not_just_an_existing_file() {
