@@ -437,7 +437,7 @@ pub fn prepare(sandbox: &Sandbox, call: &ToolCall) -> Result<Plan> {
                         let entry = entry?;
                         if matches!(
                             entry.file_name().to_str(),
-                            Some(".git" | "target" | "node_modules")
+                            Some(".git" | ".r-agent" | "target" | "node_modules")
                         ) {
                             continue;
                         }
@@ -981,6 +981,20 @@ mod tests {
         assert!(tokio::time::timeout(std::time::Duration::from_millis(60), mutation_lock(root.path())).await.is_err());
         drop(guard);
         assert!(tokio::time::timeout(std::time::Duration::from_secs(1), mutation_lock(root.path())).await.unwrap().is_ok());
+    }
+    #[test]
+    fn root_search_skips_protected_runtime_metadata() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join(".r-agent")).unwrap();
+        fs::write(root.path().join(".r-agent/operations.jsonl"), "needle private").unwrap();
+        fs::write(root.path().join("public.txt"), "needle public").unwrap();
+        let sandbox = sandbox(root.path());
+        let plan = prepare(&sandbox, &call("grep_search", json!({"path":".","pattern":"needle"}))).unwrap();
+        let Plan::Read(value) = plan else { panic!("expected read result") };
+        let matches = value["matches"].as_array().unwrap();
+        assert_eq!(matches.len(), 1);
+        assert!(matches[0]["path"].as_str().unwrap().ends_with("public.txt"));
+        assert!(prepare(&sandbox, &call("grep_search", json!({"path":".r-agent","pattern":"needle"}))).is_err());
     }
     #[test]
     fn control_metadata_cannot_be_written_by_file_tools() {
