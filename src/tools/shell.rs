@@ -51,6 +51,20 @@ pub(super) async fn shell(root: &Path, command: &str, timeout_secs: u64) -> Resu
     .stdout(Stdio::piped())
     .stderr(Stdio::piped())
     .kill_on_drop(true);
+    // Protect control metadata after the writable workspace mount.
+    let mut protected = Vec::new();
+    for name in [".git", ".r-agent"] {
+        let target = root.join(name);
+        if target.exists() { protected.push(target); }
+    }
+    // Insert mounts before the command separator by rebuilding arguments.
+    let arguments: Vec<_> = cmd.as_std().get_args().map(|v| v.to_os_string()).collect();
+    let separator = arguments.iter().position(|v| v == "--").context("missing sandbox separator")?;
+    let mut replacement = Command::new("/usr/bin/bwrap");
+    replacement.args(&arguments[..separator]);
+    for target in &protected { replacement.arg("--ro-bind").arg(target).arg(target); }
+    replacement.args(&arguments[separator..]).env_clear().stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+    cmd = replacement;
     // bwrap is the containment boundary; no fallback to unsandboxed host shell.
     unsafe {
         cmd.pre_exec(move || {

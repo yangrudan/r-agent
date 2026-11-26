@@ -131,8 +131,8 @@ impl Sandbox {
                 resolved.display()
             );
         }
-        if resolved.starts_with(self.root.join(".git")) {
-            bail!("禁止通过工具直接访问工作区 .git 元数据");
+        if [".git", ".r-agent"].iter().any(|name| resolved.starts_with(self.root.join(name))) {
+            bail!("禁止通过工具直接访问工作区 .git 或 .r-agent 元数据");
         }
         Ok(resolved)
     }
