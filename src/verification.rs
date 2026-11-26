@@ -28,7 +28,7 @@ impl Check {
             Self::Read { path } => relative_path(path)?,
             Self::File { path, contains } => {
                 relative_path(path)?;
-                if contains.is_empty() || contains.len() > 16 || contains.iter().any(|s| s.is_empty() || s.len() > 4096) { bail!("文件验收必须有 1-16 个非空内容断言"); }
+                if contains.is_empty() || contains.len() > 16 || contains.iter().any(|s| s.trim().is_empty() || s.len() > 4096) { bail!("文件验收必须有 1-16 个非空内容断言"); }
             }
             Self::Json { path, pointer, equals } => {
                 relative_path(path)?;
@@ -38,7 +38,7 @@ impl Check {
                 if command.trim().is_empty() || command.len() > 16384 || command.trim() != command { bail!("验收命令为空、过长或有首尾空白"); }
                 if inputs.is_empty() || inputs.len() > 32 { bail!("命令验收必须声明 1-32 个输入文件或目录"); }
                 for input in inputs { relative_path(input)?; }
-                if output_contains.len() > 16 || output_contains.iter().any(|s| s.is_empty() || s.len() > 4096) { bail!("命令输出断言无效"); }
+                if output_contains.len() > 16 || output_contains.iter().any(|s| s.trim().is_empty() || s.len() > 4096) { bail!("命令输出断言无效"); }
                 if output_contains.is_empty() && min_tests.is_none() && !unittest_command(command) { bail!("命令验收必须声明输出断言或 min_tests"); }
                 if let Some(count) = min_tests {
                     if *count == 0 || !unittest_command(command) {
@@ -82,11 +82,13 @@ fn file_bytes(sandbox: &Sandbox, path: &str) -> Result<Vec<u8>> {
 /// Bound directory traversal; track membership as well as bytes. No symlink traversal.
 pub fn capture(sandbox: &Sandbox, paths: &[String]) -> Result<Fingerprints> {
     let mut pending = paths.to_vec();
+    let mut seen_paths = std::collections::BTreeSet::new();
     let mut found = BTreeMap::new();
     let mut bytes_left = 16 * 1024 * 1024usize;
     let mut visited = 0;
     while let Some(relative) = pending.pop() {
         relative_path(&relative)?;
+        let canonical = sandbox.resolve(&relative, false)?;
         visited += 1;
         if visited > 512 { bail!("验收输入超出 512 个条目预算"); }
         let candidate = sandbox.root.join(&relative);
@@ -96,12 +98,13 @@ pub fn capture(sandbox: &Sandbox, paths: &[String]) -> Result<Fingerprints> {
             ancestor.push(component);
             if fs::symlink_metadata(&ancestor)?.file_type().is_symlink() { bail!("验收输入不能包含符号链接：{relative}"); }
         }
+        if !seen_paths.insert(canonical) { continue; }
         let path = sandbox.resolve(&relative, false)?;
         if !path.starts_with(&sandbox.root) { bail!("验收输入超出工作区"); }
         let metadata = fs::symlink_metadata(&candidate)?;
         let key = path.strip_prefix(&sandbox.root)?.to_str().context("验收路径不是 UTF-8")?.to_owned();
         if metadata.is_dir() {
-            found.insert(format!("dir:{key}"), "directory".into());
+            if found.insert(format!("dir:{key}"), "directory".into()).is_some() { bail!("验收输入路径指纹键冲突"); }
             for entry in fs::read_dir(path)? {
                 let entry = entry?;
                 if matches!(entry.file_name().to_str(), Some(".git" | ".r-agent" | "__pycache__" | "target" | "node_modules")) { continue; }
@@ -110,10 +113,22 @@ pub fn capture(sandbox: &Sandbox, paths: &[String]) -> Result<Fingerprints> {
         } else if metadata.is_file() {
             let bytes = file_bytes(sandbox, &relative)?;
             bytes_left = bytes_left.checked_sub(bytes.len()).context("验收输入总量超过 16 MiB")?;
-            found.insert(key, format!("{:x}", Sha256::digest(&bytes)));
+            if found.insert(key, format!("{:x}", Sha256::digest(&bytes))).is_some() { bail!("验收输入路径指纹键冲突"); }
         } else { bail!("验收输入必须是普通文件或目录：{relative}"); }
     }
     Ok(found)
+}
+
+fn selected_inputs(sandbox: &Sandbox, paths: &[String], fingerprints: &Fingerprints) -> Result<Fingerprints> {
+    let mut prefixes=Vec::new();
+    for path in paths {
+        let resolved=sandbox.resolve(path,false)?;
+        prefixes.push(resolved.strip_prefix(&sandbox.root)?.to_str().context("验收路径不是 UTF-8")?.to_owned());
+    }
+    Ok(fingerprints.iter().filter(|(key,value)| {
+        let path=if value.as_str()=="directory" { key.strip_prefix("dir:").unwrap_or(key) } else { key.as_str() };
+        prefixes.iter().any(|prefix| prefix.is_empty() || path==prefix || path.starts_with(&format!("{prefix}/")))
+    }).map(|(k,v)|(k.clone(),v.clone())).collect())
 }
 
 pub fn command_inputs(checks: &[Check], command: &str) -> Option<Vec<String>> {
@@ -168,7 +183,8 @@ pub fn evaluate(checks: &[Check], sandbox: &Sandbox, history: &[Message]) -> Res
                 }).with_context(|| format!("缺少验收命令的真实记录：{command}"))?;
                 let Message::ToolResult { name, outcome: ToolOutcome::Success(evidence) } = attempt else { bail!("最近一次验收命令未成功：{command}"); };
                 if name != "execute_shell" || evidence["command"] != command.as_str() { bail!("验收命令结果与调用不匹配"); }
-                if evidence["exit_code"].as_i64() != Some(0) || evidence["verification_inputs_unchanged"] != true || serde_json::from_value::<Fingerprints>(evidence["verification_inputs"].clone()).ok().as_ref() != Some(&current) {
+                let recorded: Fingerprints = serde_json::from_value(evidence["verification_inputs"].clone()).context("命令缺少客户端输入指纹")?;
+                if evidence["exit_code"].as_i64() != Some(0) || evidence["verification_inputs_unchanged"] != true || selected_inputs(sandbox, inputs, &recorded)? != current {
                     bail!("命令验证失败或输入已变化，必须重新运行：{command}");
                 }
                 if evidence["truncated"] == true { bail!("验收命令输出已截断，不能证明完成：{command}"); }
@@ -247,6 +263,21 @@ mod tests {
         fs::write(root.path().join("source.py"), "version two").unwrap();
         assert!(evaluate(&checks, &sandbox, &history).is_err());
         assert!(revalidate(&receipt, &checks, &sandbox).is_err());
+    }
+    #[test]
+    fn overlapping_user_command_rules_share_proof_but_detect_deleted_inputs() {
+        let root=tempfile::tempdir().unwrap();let sandbox=sandbox(root.path());
+        fs::write(root.path().join("app.py"),"source").unwrap();fs::create_dir(root.path().join("tests")).unwrap();fs::write(root.path().join("tests/test_a.py"),"test").unwrap();
+        let command="python3 -m unittest discover -s tests -v";
+        let checks=vec![
+            Check::Command { command:command.into(),inputs:vec!["app.py".into()],output_contains:vec!["OK".into()],min_tests:None },
+            Check::Command { command:command.into(),inputs:vec!["app.py".into(),"tests".into()],output_contains:vec![],min_tests:Some(2) },
+        ];
+        let history=vec![Message::Assistant(json!({"type":"tool_call","name":"execute_shell","arguments":{"command":command}}).to_string()),Message::tool_result("execute_shell",ToolOutcome::Success(json!({"command":command,"exit_code":0,"verification_inputs_unchanged":true,"verification_inputs":capture(&sandbox,&["app.py".into(),"tests".into()]).unwrap(),"stderr":"Ran 2 tests in 0.001s\n\nOK\n"})))];
+        assert!(evaluate(&checks,&sandbox,&history).is_ok());
+        fs::remove_file(root.path().join("tests/test_a.py")).unwrap();assert!(evaluate(&checks,&sandbox,&history).is_err());
+        fs::write(root.path().join("dir:tests"),"file with type-like prefix").unwrap();
+        assert!(capture(&sandbox,&["tests".into(),"dir:tests".into()]).is_err());
     }
     #[test]
     fn json_rules_compare_typed_values_in_actual_output() {

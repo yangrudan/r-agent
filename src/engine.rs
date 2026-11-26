@@ -53,7 +53,11 @@ pub async fn run(
         if let Some(saved) = progress.nodes.get_mut(&node.id) {
             if saved.state == "succeeded" {
                 let valid = saved.verification.as_ref().is_some_and(|receipt| crate::verification::revalidate(receipt, &node.acceptance, &verification_sandbox).is_ok());
-                if !valid { saved.state = "needs_review".into(); saved.result = Some("节点验收证据缺失或文件已变化，请核实后重新规划".into()); }
+                if !valid {
+                    let error="节点验收证据缺失或文件已变化，请核实后重新规划".to_owned();
+                    saved.state="needs_review".into();saved.result=Some(error.clone());
+                    let _=tx.send(Event::NodeDone(run_id,node.id.clone(),String::new(),Some(error)));
+                }
             }
         }
     }
@@ -75,7 +79,8 @@ pub async fn run(
                         if let Some(saved) = progress.nodes.get_mut(dependency) {
                             if saved.verification.as_ref().is_none_or(|r| crate::verification::revalidate(r, contract, &verification_sandbox).is_err()) {
                                 let error = "依赖节点验收证据已失效".to_owned();
-                                saved.state = "needs_review".into(); saved.result = Some(error.clone()); done.insert(dependency.clone(), Err(error));
+                                saved.state = "needs_review".into(); saved.result = Some(error.clone()); done.insert(dependency.clone(), Err(error.clone()));
+                                let _ = tx.send(Event::NodeDone(run_id,dependency.clone(),String::new(),Some(error)));
                             }
                         }
                     }
@@ -288,7 +293,9 @@ mod verification_tests {
         progress.nodes.insert("write_tests".into(),crate::workflow::NodeProgress {state:"succeeded".into(),result:Some("previously done".into()),model:None,verification:Some(receipt)});
         let (tx,mut rx)=mpsc::unbounded_channel();let (_cancel,cancelled)=tokio::sync::watch::channel(false);
         run(plan,vec![config],tx,2,cancelled,Some(progress)).await;
-        while rx.try_recv().is_ok() {}
+        let mut stale_reported=false;
+        while let Ok(event)=rx.try_recv() { if let Event::NodeDone(_,node,_,Some(_))=event { stale_reported|=node=="write_tests"; } }
+        assert!(stale_reported,"失效证据必须向UI报告");
         server.abort();let saved=Progress::load(root.path()).unwrap().unwrap();
         assert_eq!(saved.nodes["write_tests"].state,"needs_review");assert_eq!(saved.nodes["consumer"].state,"blocked");assert_eq!(requests.load(Ordering::SeqCst),0);
     }
