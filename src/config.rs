@@ -154,6 +154,14 @@ pub struct Config {
     /// 连续无进展的超时秒数（含等待模型、工具和人工审批）
     #[arg(long, default_value = "1800", value_parser = clap::value_parser!(u64).range(1..))]
     pub run_timeout: u64,
+    /// Absolute task deadline, shared across workflow nodes (seconds).
+    #[arg(long, default_value = "3600", value_parser = clap::value_parser!(u64).range(1..=86400))]
+    pub task_timeout: u64,
+    /// Server-reported token threshold; stops subsequent requests.
+    #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+    pub max_total_tokens: Option<u64>,
+    #[arg(skip)]
+    pub budget: std::sync::Arc<crate::budget::Budget>,
     /// Prompt；包含空格时请加引号
     pub prompt: Option<String>,
 }

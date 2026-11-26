@@ -1,4 +1,5 @@
 mod agent;
+mod budget;
 mod engine;
 mod api;
 mod cli;

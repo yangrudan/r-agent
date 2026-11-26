@@ -32,6 +32,8 @@ pub async fn run(
 ) {
     use std::collections::{HashMap, HashSet};
     let root = configs[0].workspace.clone();
+    let shared_budget = configs[0].budget.clone();
+    shared_budget.deadline(configs[0].task_timeout);
     let mut progress = previous.unwrap_or_else(|| crate::workflow::Progress { plan: plan.clone(), nodes: HashMap::new(), schema_version: 2 });
     if let Err(error) = progress.save(&root) {
         let _ = tx.send(Event::NodeDone(run_id, "workflow".into(), String::new(), Some(format!("保存进度失败：{error}"))));
@@ -65,6 +67,7 @@ pub async fn run(
                 if running.len() >= configs.len() { break; }
                 let mut config = configs[next_model % configs.len()].clone();
                 config.autopilot = true;
+                config.budget = shared_budget.clone();
                 config.derived_input = true;
                 next_model += 1;
                 let node_id = node.id.clone();

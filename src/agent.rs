@@ -481,6 +481,7 @@ pub async fn run(
     mut controls: mpsc::UnboundedReceiver<Control>,
     emit: impl FnMut(Event),
 ) -> Outcome {
+    if !config.autopilot { config.budget = Default::default(); }
     let trace = match config
         .trace_file
         .as_ref()
@@ -505,6 +506,10 @@ pub async fn run(
         }
         trace.log("run_start", data);
     }
+    static RUN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let budget_run = RUN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let deadline = config.budget.deadline(config.task_timeout);
+    let event_budget = config.budget.clone();
     let mut sink = emit;
     let event_trace = trace.clone();
     let mut phases = crate::trace::PhaseClock::default();
@@ -561,6 +566,9 @@ pub async fn run(
                 _ => {}
             }
         }
+        if let Event::Usage { step, usage, finished: true, .. } = &event {
+            event_budget.record(budget_run, *step, usage.total.or_else(|| usage.input.zip(usage.output).map(|(a,b)| a.saturating_add(b))));
+        }
         sink(event);
     };
     let mut history = history;
@@ -611,13 +619,13 @@ pub async fn run(
         )
         .await
     };
-    let mut error = match until_idle(result, &mut progress_rx, Duration::from_secs(config.run_timeout))
-        .await
+    let mut error = match tokio::time::timeout_at(deadline, until_idle(result, &mut progress_rx, Duration::from_secs(config.run_timeout)))
+        .await.ok().flatten()
     {
         Some(Ok(())) => None,
         Some(Err(error)) => Some(format!("{error:#}")),
         None => Some(format!(
-            "Agent 连续 {} 秒没有进展，执行已停止{}",
+            "Agent 达到任务总时限或连续 {} 秒无进展，执行已停止{}",
             config.run_timeout,
             if active.is_some() { "；进行中的操作可能已产生部分变更" } else { "" }
         )),
@@ -736,6 +744,7 @@ async fn inner(
                 Control::Approve { .. } => {}
             }
         }
+        config.budget.check(config.max_total_tokens)?;
         emit(Event::Phase("构建模型请求"));
         let mut request_config = config.clone();
         if state.protocol_fallback && config.provider == crate::config::Provider::Maas {
