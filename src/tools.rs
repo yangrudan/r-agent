@@ -1391,3 +1391,10 @@ pub fn compensate_created_file(sandbox: &Sandbox, path: &Path, expected: &[u8]) 
     directory.sync_all()?;
     Ok(())
 }
+
+pub(crate) fn requires_manual_approval(tool: &str, preview: &str) -> bool {
+    if tool != "execute_shell" { return false; }
+    static DELETION: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    DELETION.get_or_init(|| regex::Regex::new(r"(?i)(?:^|[^a-z0-9_])(?:rm|rmdir|unlink|shred)(?:$|[^a-z0-9_])|(?:^|\s)-delete(?:\s|$)|os\.(?:remove|unlink|rmdir)|shutil\.rmtree|(?:remove_file|remove_dir|rmSync|unlinkSync)\s*\(|git\s+clean\b").unwrap()).is_match(preview)
+}
+

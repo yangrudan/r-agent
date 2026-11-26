@@ -316,3 +316,6 @@ Autopilot 自动批准一般工具调用。Shell 命令涉及 `rm`、`rmdir`、`
 新增 `tests/agent_regression.py`：本地脚本模型、隔离工作区、trace/文件终态断言与 JSON 报告。首批覆盖假保存、假运行成功、DSML 修正、路径恢复、未确认操作、批量调用拒绝和会话续接。使用方法及评分边界见 [regression.md](regression.md)。
 
 TUI 新增 `/perf` 导出当前 trace，或 `/perf 原文件 目标文件` 导出指定 JSONL；后台转换后显示结果路径。输出仅含阶段、时间、请求/工具关联元数据，省略对话正文与原始 SSE，可由 ui.perfetto.dev 打开。命令行 `R --perf 原文件 目标文件` 继续可用。
+
+## 编排引擎分离
+DAG 调度、重试、取消和结果检查移至独立 engine 模块，通过类型化事件对接 TUI。审批风险判定归入工具模块。Trace 行为保持现状。
