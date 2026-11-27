@@ -31,6 +31,7 @@ pub struct Sandbox {
     pub mcp: crate::mcp::Client,
     root_dir: std::sync::Arc<File>,
     verification_checks: Vec<crate::verification::Check>,
+    search_excluded: Vec<PathBuf>,
 }
 
 impl Sandbox {
@@ -65,7 +66,13 @@ impl Sandbox {
             Ok(None) => None,
             Err(error) => return Err(error).context("--web-search 无效"),
         };
+        let mut search_excluded = vec![root.join("r-agent-trace.jsonl"), root.join("r-agent-perfetto.json")];
+        if let Some(trace) = &config.trace_file {
+            let absolute = if trace.is_absolute() { trace.clone() } else { std::env::current_dir()?.join(trace) };
+            search_excluded.push(absolute.canonicalize().unwrap_or(absolute));
+        }
         Ok(Self {
+            search_excluded,
             root,
             http_hosts: config.http_allow_host.clone(),
             web_search,
@@ -430,6 +437,8 @@ pub fn prepare(sandbox: &Sandbox, call: &ToolCall) -> Result<Plan> {
                 .size_limit(1024 * 1024)
                 .build()?;
             let path = sandbox.resolve(&args.path, false)?;
+            let directory_search = path.is_dir();
+            let mut skipped_runtime_files = 0usize;
             let mut queue = vec![path];
             let mut matches = Vec::new();
             let mut scanned = 0;
@@ -447,6 +456,10 @@ pub fn prepare(sandbox: &Sandbox, call: &ToolCall) -> Result<Plan> {
                     continue;
                 }
                 let path = sandbox.resolve(path.to_str().context("路径不是 UTF-8")?, false)?;
+                if directory_search && sandbox.search_excluded.contains(&path) {
+                    skipped_runtime_files += 1;
+                    continue;
+                }
                 if meta.is_dir() {
                     for entry in fs::read_dir(&path)?.take(2001) {
                         let entry = entry?;
@@ -498,7 +511,7 @@ pub fn prepare(sandbox: &Sandbox, call: &ToolCall) -> Result<Plan> {
                 }
             }
             Ok(Plan::Read(
-                json!({"matches":matches,"truncated":truncated,"scanned_entries":scanned}),
+                json!({"matches":matches,"truncated":truncated,"scanned_entries":scanned,"skipped_runtime_files":skipped_runtime_files}),
             ))
         }
         "write_file" => {
@@ -1008,6 +1021,39 @@ mod tests {
         assert!(tokio::time::timeout(std::time::Duration::from_millis(60), mutation_lock(root.path())).await.is_err());
         drop(guard);
         assert!(tokio::time::timeout(std::time::Duration::from_secs(1), mutation_lock(root.path())).await.unwrap().is_ok());
+    }
+    #[test]
+    fn directory_search_excludes_own_logs_but_keeps_data_and_explicit_diagnostics() {
+        let root=tempfile::tempdir().unwrap();let custom=root.path().join("active.jsonl");
+        fs::write(&custom,"needle private custom trace").unwrap();
+        let mut config=Config::parse_from(["R"]);config.workspace=root.path().into();config.trace_file=Some(custom);
+        let sandbox=Sandbox::new(&config).unwrap();
+        for name in ["r-agent-trace.jsonl","r-agent-perfetto.json"] { fs::write(root.path().join(name),"needle runtime").unwrap(); }
+        fs::write(root.path().join("records.jsonl"),"needle project dataset").unwrap();
+        fs::write(root.path().join("source.rs"),"needle source").unwrap();
+        let Plan::Read(data)=prepare(&sandbox,&call("grep_search",json!({"path":".","pattern":"needle"}))).unwrap() else { panic!("read result") };
+        assert_eq!(data["matches"].as_array().unwrap().len(),2);assert_eq!(data["skipped_runtime_files"],3);
+        let Plan::Read(diagnostic)=prepare(&sandbox,&call("grep_search",json!({"path":"r-agent-trace.jsonl","pattern":"needle"}))).unwrap() else { panic!("read result") };
+        assert_eq!(diagnostic["matches"].as_array().unwrap().len(),1);assert_eq!(diagnostic["skipped_runtime_files"],0);
+    }
+    #[test]
+    fn configured_relative_trace_is_resolved_from_process_cwd() {
+        let root=tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+        fs::write(root.path().join("active.jsonl"),"needle private").unwrap();
+        fs::write(root.path().join("source.rs"),"needle public").unwrap();
+        let mut config=Config::parse_from(["R"]);config.workspace=root.path().into();
+        config.trace_file=Some(root.path().strip_prefix(std::env::current_dir().unwrap()).unwrap().join("active.jsonl"));
+        let sandbox=Sandbox::new(&config).unwrap();
+        let Plan::Read(data)=prepare(&sandbox,&call("grep_search",json!({"pattern":"needle"}))).unwrap() else { panic!("read result") };
+        assert_eq!(data["matches"].as_array().unwrap().len(),1);assert_eq!(data["skipped_runtime_files"],1);
+    }
+    #[test]
+    fn http_host_rejection_does_not_disable_sandboxed_shell_planning() {
+        let root=tempfile::tempdir().unwrap();let sandbox=sandbox(root.path());
+        let error=prepare(&sandbox,&call("http_get",json!({"url":"https://github.com/example/example-repo"}))).unwrap_err().to_string();
+        assert!(error.contains("仅适用于 http_get"));
+        let plan=prepare(&sandbox,&call("execute_shell",json!({"command":"git ls-remote https://github.com/example/example-repo"}))).unwrap();
+        assert!(matches!(plan,Plan::Shell {..}));assert!(plan.preview().is_some(),"Shell 仍必须通过审批链路");
     }
     #[test]
     fn root_search_skips_protected_runtime_metadata() {

@@ -59,7 +59,7 @@ pub(super) fn allowed_http_url(raw: &str, hosts: &[String]) -> Result<reqwest::U
             }
         });
     if !allowed {
-        bail!("HTTP 目标 {host} 不在白名单。允许回环地址与配置的域名；其他目标请用 --http-allow-host 明确配置。不能根据域名推断它是公网或内网");
+        bail!("HTTP 目标 {host} 不在白名单。允许回环地址与配置的域名；其他目标请用 --http-allow-host 明确配置。不能根据域名推断它是公网或内网。此域名限制仅适用于 http_get；Shell 仍按独立网络策略、沙箱和用户授权处理，不代表已尝试 Shell 命令或其已失败");
     }
     Ok(url)
 }
