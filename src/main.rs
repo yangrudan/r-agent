@@ -22,6 +22,7 @@ mod usage;
 mod workflow;
 mod verification;
 mod recovery;
+mod source_evidence;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {

@@ -404,7 +404,7 @@ pub fn prepare(sandbox: &Sandbox, call: &ToolCall) -> Result<Plan> {
                 bail!("单行超过 32 KiB，请用其他方式处理该文件");
             }
             Ok(Plan::Read(
-                json!({"path":path,"content":content,"next_line":next_line,"last_scanned_line":reached}),
+                json!({"path":path,"content":content,"content_sha256":format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(content.as_bytes())),"next_line":next_line,"last_scanned_line":reached}),
             ))
         }
         "list_dir" => {

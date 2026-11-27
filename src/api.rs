@@ -7,6 +7,7 @@ use tokio::time::timeout;
 
 #[derive(Debug)]
 pub enum Delta {
+    Model(String),
     Content(String),
     Reasoning(String),
     Started,
@@ -219,6 +220,7 @@ pub async fn stream(
             json!({"elapsed_ms":started.elapsed().as_millis(),"status":response.status().as_u16(),"endpoint":response.url().as_str()}),
         );
     }
+    emit(Delta::Model(config.model.clone()))?;
     emit(Delta::Status(format!("实际模型：{}", config.model)))?;
     observation.phase = "waiting_first_event";
     emit(Delta::Phase("等待模型首个事件"))?;

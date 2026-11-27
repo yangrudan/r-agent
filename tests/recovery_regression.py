@@ -1,0 +1,104 @@
+"""Replay generation failures and source completion gates against a local SSE model."""
+import argparse
+import http.server
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import threading
+
+ROOT = Path(__file__).resolve().parents[1]
+
+class Model(http.server.BaseHTTPRequestHandler):
+    case = ''
+    requests = []
+    def log_message(self, *_args):
+        pass
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+        self.requests.append(body)
+        n = len(self.requests)
+        content, reasoning, finish = '', '', 'stop'
+        if self.case == 'thinking':
+            if n == 1:
+                reasoning, finish = 'thinking only', 'length'
+            else:
+                content = 'RECOVERED'
+        elif self.case == 'degenerate':
+            content = '<｜end▁of▁repo▁name｜>invalid'
+        elif self.case == 'protocol_then_thinking':
+            if n <= 2:
+                content = '<｜DSML｜tool_calls><｜DSML｜invoke name="read_file">'
+            else:
+                reasoning, finish = 'thinking only', 'length'
+        elif self.case == 'truncated':
+            content, finish = 'partial valid prose', 'length'
+        elif self.case == 'source':
+            observations = [m['content'] for m in body['messages'] if m['content'].startswith('{"tool_result"')]
+            if not observations:
+                content = json.dumps({'type':'tool_call','name':'read_file','arguments':{'path':'guide.md'}})
+            elif len(observations) == 1:
+                feedback = body['messages'][0]['content']
+                content = (json.dumps({'type':'tool_call','name':'read_file','arguments':{'path':'a.py'}})
+                           if '源码证据不足' in feedback else 'DONE WITHOUT SOURCE')
+            else:
+                content = 'a.py:1 defines run; a.py:2 returns 42.'
+        self.send_response(200)
+        self.send_header('Content-Type','text/event-stream')
+        self.end_headers()
+        try:
+            for delta in ({'reasoning_content':reasoning,'content':content}, {}):
+                payload = {'choices':[{'delta':delta}]}
+                if not delta:
+                    payload['choices'][0]['finish_reason'] = finish
+                    payload['usage'] = {'prompt_tokens':100, 'completion_tokens':8192 if finish == 'length' else 10}
+                self.wfile.write(('data: '+json.dumps(payload, ensure_ascii=False)+'\n\n').encode())
+                self.wfile.flush()
+            self.wfile.write(b'data: [DONE]\n\n')
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--bin', type=Path, default=ROOT/'target/debug/R')
+    parser.add_argument('--json', type=Path)
+    args = parser.parse_args()
+    server = http.server.ThreadingHTTPServer(('127.0.0.1',0), Model)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    results = []
+    try:
+        with tempfile.TemporaryDirectory(prefix='r-agent-recovery-') as tmp:
+            for case, count, success in [('thinking',2,True), ('degenerate',2,False), ('protocol_then_thinking',3,False), ('truncated',2,False), ('source',4,True)]:
+                Model.case, Model.requests = case, []
+                workspace = Path(tmp)/case
+                workspace.mkdir()
+                (workspace/'guide.md').write_text('Only documentation\n')
+                (workspace/'a.py').write_text('def run():\n    return 42\n')
+                prompt = '请阅读代码，分析 a.py' if case == 'source' else 'answer briefly'
+                env = dict(os.environ, R_AGENT_WEB_SEARCH_PROBE='', XDG_CONFIG_HOME=str(workspace/'config'))
+                env.pop('R_AGENT_MCP_CONFIG', None)
+                result = subprocess.run([str(args.bin.resolve()), '--provider','maas', '--base-url',f'http://127.0.0.1:{server.server_port}/v1','--model','primary','--fallback-models','backup', '--workspace', str(workspace),'--max-steps','12',prompt],env=env,capture_output=True,text=True,timeout=15)
+                requests = Model.requests
+                checks = {'count':len(requests)==count, 'outcome':(result.returncode==0)==success,
+                          'budget_fixed':all(r['max_tokens']==8192 for r in requests)}
+                if case in ('thinking','degenerate','protocol_then_thinking'):
+                    checks['models'] = [r['model'] for r in requests] == (['primary','primary','backup'] if case=='protocol_then_thinking' else ['primary','backup'])
+                if case == 'source':
+                    checks['gate'] = 'a.py:1' in result.stdout and 'DONE WITHOUT SOURCE' not in result.stdout
+                    checks['no_model_switch'] = all(r['model']=='primary' for r in requests)
+                if case == 'degenerate':
+                    checks['not_in_history'] = not any('end▁of▁repo' in m['content'] for r in requests[1:] for m in r['messages'])
+                ok = all(checks.values())
+                results.append({'case':case,'pass':ok,'checks':checks,'requests':len(requests),'stderr':result.stderr[-1500:]})
+                print(f"{'PASS' if ok else 'FAIL'} {case} ({len(requests)} requests)",flush=True)
+                if not ok:
+                    print(result.stdout[-1500:], result.stderr[-1500:], checks)
+    finally:
+        server.shutdown()
+    if args.json:
+        args.json.write_text(json.dumps(results,ensure_ascii=False,indent=2))
+    print(f"RESULT {sum(r['pass'] for r in results)}/{len(results)}",flush=True)
+    raise SystemExit(0 if all(r['pass'] for r in results) else 1)
+if __name__ == '__main__':
+    main()
