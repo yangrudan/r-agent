@@ -21,6 +21,7 @@ mod tui;
 mod usage;
 mod workflow;
 mod verification;
+mod recovery;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
