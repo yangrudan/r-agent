@@ -179,6 +179,25 @@ fn request_messages(
                 }
             }
         }
+        if recovery > 0 {
+            // Bound stale prose and shell output on the request copy, preserving users,
+            // paths, success/failure metadata and authoritative observations.
+            match &mut message {
+                Message::Assistant(text) if text.len() > 4096 => {
+                    *text = format!("{}\n[客户端：旧回复已节选]", text.chars().take(1024).collect::<String>());
+                }
+                Message::ToolResult { name, outcome: ToolOutcome::Success(data) }
+                    if name == "execute_shell" => {
+                    for key in ["stdout", "stderr", "output"] {
+                        if let Some(text) = data.get(key).and_then(Value::as_str).filter(|s| s.len() > 4096) {
+                            data[key] = json!(format!("{}\n[客户端：输出已节选]", text.chars().take(1024).collect::<String>()));
+                            data["content_is_excerpt"] = json!(true);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
         messages.push(message);
     }
     if recovery > 0 {

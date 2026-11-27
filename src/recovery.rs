@@ -57,6 +57,15 @@ mod tests {
         assert_eq!(classify("", &r), None);
         assert!(!anomalous(&"中文 English русский\n".repeat(20)));
     }
+    #[test] fn detects_split_template_tokens_and_repetition_without_language_heuristics() {
+        let mut chunks = String::from("text <｜end▁of▁repo");
+        assert!(!anomalous(&chunks));
+        chunks.push_str("▁name｜>garbage");
+        assert!(anomalous(&chunks));
+        assert!(anomalous(&"long invalid repeated output of at least forty bytes\n".repeat(8)));
+        assert!(anomalous(&"�".repeat(600)));
+        assert!(!anomalous("中文解释 English API пример ответа"));
+    }
     #[test] fn shared_limits_and_one_continuation() {
         let mut b = Budget::default(); b.recover(Failure::Empty).unwrap(); b.recover(Failure::Anomalous).unwrap();
         assert!(b.recover(Failure::Deadline).is_err());
