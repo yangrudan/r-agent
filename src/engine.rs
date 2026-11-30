@@ -275,7 +275,8 @@ pub async fn run(
     lifecycle.finish(serde_json::json!({"status":if *cancelled.borrow(){"cancelled"}else if states.values().all(|s|s=="succeeded"){"succeeded"}else{"failed"},"nodes":states}));
     if let Some(t)=&workflow_trace {if let Err(error)=t.check_async().await {let _=tx.send(Event::NodeDone(run_id,"trace".into(),String::new(),Some(format!("诊断记录失败，节点持久化结果保持原状：{error:#}"))));}}
     if let Some(path)=configs[0].trace_file.clone() {
-        match tokio::task::spawn_blocking(move||crate::trace_summary::export(&path)).await {
+        let expected=workflow_trace.as_ref().map(|t|t.execution_id().to_owned());
+        match tokio::task::spawn_blocking(move||crate::trace_summary::export_for(&path,expected.as_deref())).await {
             Ok(Ok((json,markdown)))=>{let _=tx.send(Event::Report(run_id,format!("执行摘要：{} · {}",markdown.display(),json.display())));},
             error=>{let _=tx.send(Event::Report(run_id,format!("执行摘要生成失败：{error:?}")));},
         }

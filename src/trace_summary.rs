@@ -432,10 +432,15 @@ pub fn markdown(summary: &Summary) -> String {
     text
 }
 
+#[cfg(test)]
 pub fn export(path: &Path) -> Result<(std::path::PathBuf, std::path::PathBuf)> {
+    export_for(path,None)
+}
+pub fn export_for(path: &Path, expected:Option<&str>) -> Result<(std::path::PathBuf, std::path::PathBuf)> {
     use std::io::Write;
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     let summary = inspect(path)?;
+    if expected.is_some_and(|id|!summary.executions.contains_key(id)){anyhow::bail!("Trace路径已切换，当前文件不含本工作流；请读取归档文件，不能导出其他任务的摘要");}
     let json_path = path.with_extension("summary.json");
     let markdown_path = path.with_extension("summary.md");
     for (target, bytes) in [
@@ -508,6 +513,7 @@ mod tests {
         assert!(!serde_json::to_string(&result)
             .unwrap()
             .contains("PRIVATE_BODY"));
+        assert!(export_for(&path,Some("another_workflow")).is_err());
         let (json_path, md_path) = export(&path).unwrap();
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(

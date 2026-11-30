@@ -179,7 +179,7 @@ struct Sink {
 }
 impl Drop for Sink {
     fn drop(&mut self) {
-        // 取走 Sender 即关闭通道；写线程排空队列后退出，join 保证无丢失写入。
+        // 正常路径用 check_async 排空；关闭通道后仅有界等待，异常磁盘不能挂住退出。
         self.tx.lock().unwrap().take();
         if let Some(handle) = self.thread.lock().unwrap().take() {
             let deadline=std::time::Instant::now()+std::time::Duration::from_millis(250);
@@ -288,6 +288,7 @@ impl Trace {
             key,
         })
     }
+    pub fn execution_id(&self)->&str {&self.run_id}
     pub fn workflow(mut self) -> Self {
         self.workflow_id = Some(self.run_id.clone());
         self
@@ -454,7 +455,7 @@ pub struct Lifecycle { trace: Option<Trace>, kind: &'static str, started: std::t
 impl Lifecycle {
     pub fn start(trace: Option<Trace>, kind: &'static str, data: Value) -> Self {
         if let Some(t)=&trace {t.log(&format!("{kind}_started"),data);}
-        Self {trace,kind,started:std::time::Instant::now(),finished:false}
+        Self {trace:trace.map(|t|t.snapshot()),kind,started:std::time::Instant::now(),finished:false}
     }
     pub fn finish(&mut self, mut data: Value) {
         if self.finished{return;}
@@ -495,8 +496,9 @@ mod tests {
     #[test]
     fn trace_lifecycle_closes_cancelled_scopes() {
         let dir=tempfile::tempdir().unwrap();let path=dir.path().join("trace.jsonl");let trace=Trace::open(&path,false,None).unwrap().workflow();
-        {let _scope=Lifecycle::start(Some(trace.clone()),"planning",json!({}));}
+        {let _scope=Lifecycle::start(Some(trace.clone()),"planning",json!({}));trace.set_step(4);trace.begin_request();}
         trace.check().unwrap();let rows:Vec<Value>=std::fs::read_to_string(path).unwrap().lines().map(|s|serde_json::from_str(s).unwrap()).collect();
+        assert_eq!(rows[0]["span_id"],rows[1]["span_id"]);
         assert_eq!(rows[1]["event"],"planning_finished");assert_eq!(rows[1]["data"]["status"],"interrupted");
         println!("TRACE_LIFECYCLE: dropped planning closes as interrupted");
     }

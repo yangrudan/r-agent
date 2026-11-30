@@ -471,3 +471,7 @@ inputs_bound记录输入绑定、上游版本和数据摘要；outputs_committed
 R --trace-summary 文件.jsonl离线输出Markdown，追加--trace-summary-json输出结构化JSON。摘要按Workflow/Node汇总状态、模型、尝试、耗时、验收通过/失败、恢复原因及阻塞根因。服务用量按request_id去重，保留已报告小计和覆盖率；未知不填0。业务失败与日志完整性分开，缺生命周期或截断明确标记不完整。读取上限单行20 MiB、文件256 MiB，排除对话与SSE正文。
 
 调度结束会自动原子导出同目录*.summary.json和*.summary.md（0600），TUI保留路径；导出失败独立报告，不改写节点结果。计划生成和执行使用plan摘要关联。w3:pA验证用量去重、阻塞根因、正文排除、半截日志及四节点实际执行器摘要。
+
+最终端到端验证：w3:pA的新R实际生成两节点计划并用DeepSeek执行seed=42→consume=43；计划/整图各1对开始结束、2对节点开始结束、4次验收通过、2次输入绑定与输出提交。自动摘要完整，planning与execution的plan_digest一致；证据 /tmp/r-agent-trace-live-proof.json，摘要 /tmp/r-agent-trace-live.summary.md。生命周期span额外冻结，避免规划请求改变结束事件的父作用域；w3:pA专门测试通过。全套183个单元测试、13条工具回归、5条恢复回归和严格clippy通过。
+
+摘要导出额外核对当前文件中存在预期workflow_id；并发新启动切换默认路径时不会误导出另一任务的摘要，而是明确提示读取归档。该保护与生命周期冻结均在w3:pA补充验证。
