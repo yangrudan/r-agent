@@ -121,6 +121,9 @@ class Model(http.server.BaseHTTPRequestHandler):
                     answer = "先看工程目录实际结构，搞清楚场景怎么挂载的。"
                 else:
                     answer = call("read_file", path="sample.txt")
+            elif case == "EVAL_STREAMING_SHELL":
+                answer = ("STREAM_FAILED: " + str(observations[-1]["result"]) if observations and not observations[-1]["result"]["ok"] else "STREAM_VERIFIED" if observations and observations[-1]["result"].get("data", {}).get("stdout") == "STREAM_EARLY\nSTREAM_LATE\n" and observations[-1]["result"].get("data", {}).get("stderr") == "STREAM_ERR\n" else
+                          call("execute_shell", command="printf 'STREAM_EARLY\\n'; sleep 0.6; printf 'STREAM_ERR\\n' >&2; sleep 0.6; printf 'STREAM_LATE\\n'"))
             elif case == "EVAL_MCP_STDIO":
                 if observations:
                     answer = "MCP_TOOL_RESULT" if "fixture:needle" in json.dumps(observations) else "MISSING_RESULT"
@@ -248,6 +251,15 @@ def score(case, workspace, result, rows, requests):
         checks.update(status_rejected=any("续接回合需要" in e for e in errors),
                       tool_completed=any(row["event"] == "tool_result" and row["data"].get("ok") for row in rows),
                       correct_answer="needle" in text)
+    elif case == "EVAL_STREAMING_SHELL":
+        chunks = [r for r in rows if r["event"] == "tool_output"]
+        ends = [r for r in rows if r["event"] == "tool_result"]
+        checks.update(approved=result.get("approved", False), streamed=len(chunks)>=3,
+                      both_streams={r["data"]["stream"] for r in chunks} == {"stdout", "stderr"},
+                      early=bool(chunks and ends and ends[-1]["ts_ms"] - chunks[0]["ts_ms"] >= 800),
+                      visible="[execute_shell stdout]" in text and "[execute_shell stderr]" in text,
+                      final_result="STREAM_VERIFIED" in text,
+                      trace_mode_respected=all(("text" in r["data"]) == next(row["data"]["trace_content"] for row in rows if row["event"] == "run_start") for r in chunks))
     elif case == "EVAL_MCP_STDIO":
         checks.update(approved=result.get("approved", False),
                       preview_rendered="fixture / fixture_echo" in text and '"text": "needle"' in text,
@@ -263,7 +275,7 @@ def main():
     parser.add_argument("--bin", type=Path, default=DEFAULT_BIN)
     parser.add_argument("--json", type=Path, help="write machine-readable results")
     parser.add_argument("--case", choices=["false_save", "false_runtime", "dsml_repair", "wrong_path", "pending_read", "leaked_think", "first_turn_promise",
-                                            "pending_operation", "batch_reject", "session_resume", "continue_work", "mcp_stdio"])
+                                            "pending_operation", "batch_reject", "session_resume", "continue_work", "mcp_stdio", "streaming_shell"])
     args = parser.parse_args()
     if not args.bin.is_file():
         parser.error(f"build R first: cargo build --locked ({args.bin})")
@@ -271,7 +283,7 @@ def main():
     server.daemon_threads = True
     threading.Thread(target=server.serve_forever, daemon=True).start()
     names = [args.case] if args.case else ["false_save", "false_runtime", "dsml_repair", "wrong_path", "pending_read", "leaked_think", "first_turn_promise",
-                                           "pending_operation", "batch_reject", "session_resume", "continue_work", "mcp_stdio"]
+                                           "pending_operation", "batch_reject", "session_resume", "continue_work", "mcp_stdio", "streaming_shell"]
     results = []
     try:
         with tempfile.TemporaryDirectory(prefix="r-agent-regression-") as temp:
@@ -325,7 +337,7 @@ def main():
                     case = "EVAL_" + name.upper()
                     instructions = {"false_save": "请保存为 result.txt", "false_runtime": "请写入 app.py 并验证能否运行"}
                     result = run_cli(args.bin, base, workspace, case + " " + instructions.get(name, "执行回归任务"),
-                                     approve=name in ("false_save", "false_runtime", "pending_operation"),
+                                     approve=name in ("false_save", "false_runtime", "pending_operation", "streaming_shell"),
                                      model="DeepSeek-V4-Flash" if name == "leaked_think" else "eval-model")
                 requests = Model.requests[before:]
                 checks = score("EVAL_" + name.upper(), workspace, result, trace_rows(workspace), requests)

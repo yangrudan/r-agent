@@ -98,14 +98,15 @@ struct Turn {
     content: String,
     reasoning: String,
     note: String,
+    tool_output: String,
     markdown_cache: Option<markdown::Cache>,
 }
 
 impl From<&Turn> for DisplayTurn {
-    fn from(t: &Turn) -> Self { Self { prompt: t.prompt.clone(), model: t.model.clone(), content: t.content.clone(), reasoning: t.reasoning.clone(), note: t.note.clone() } }
+    fn from(t: &Turn) -> Self { Self { prompt: t.prompt.clone(), model: t.model.clone(), content: t.content.clone(), reasoning: t.reasoning.clone(), note: t.note.clone(), tool_output: t.tool_output.clone() } }
 }
 impl From<DisplayTurn> for Turn {
-    fn from(t: DisplayTurn) -> Self { Self { prompt: t.prompt, model: t.model, content: t.content, reasoning: t.reasoning, note: t.note, markdown_cache: None } }
+    fn from(t: DisplayTurn) -> Self { Self { prompt: t.prompt, model: t.model, content: t.content, reasoning: t.reasoning, note: t.note, tool_output: t.tool_output, markdown_cache: None } }
 }
 
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
@@ -595,6 +596,9 @@ impl App {
                             turn.content.push_str(&text);
                         }
                     }
+                    AgentEvent::ToolOutput { tool, chunk } => {
+                        if let Some(turn) = self.turns.last_mut() { crate::tools::append_output(&mut turn.tool_output, &tool, &chunk); }
+                    }
                     AgentEvent::Reasoning(text) => {
                         if let Some(turn) = self.turns.last_mut() {
                             turn.reasoning.push_str(&text);
@@ -672,6 +676,9 @@ impl App {
                         }
                     }
                     AgentEvent::Status(text) => self.status = format!("节点 {node}：{text}"),
+                    AgentEvent::ToolOutput { tool, chunk } => {
+                        if let Some(turn) = self.turns.last_mut() { crate::tools::append_output(&mut turn.tool_output, &format!("节点 {node} {tool}"), &chunk); }
+                    }
                     _ => {}
                 }
             }
@@ -2363,6 +2370,28 @@ mod tests {
             )]),
         ));
         assert!(matches!(&app.history[0], Message::ToolResult { name, .. } if name == "actual"));
+    }
+
+    #[tokio::test]
+    async fn tool_stream_is_literal_persistent_and_ignores_stale_runs() {
+        let mut app = app();
+        app.turns.push(Turn::default());
+        app.generation = Some(tokio::spawn(std::future::pending()));
+        app.request_id = 2;
+        let event = || AgentEvent::ToolOutput { tool: "execute_shell".into(), chunk: crate::tools::OutputChunk { stream: crate::tools::OutputStream::Stderr, text: "**literal tool log**\n".into() } };
+        app.update(Update::Agent(1, event()));
+        assert!(app.turns[0].tool_output.is_empty());
+        app.update(Update::Agent(2, event()));
+        app.update(Update::Agent(2, AgentEvent::Reset));
+        assert!(app.turns[0].content.is_empty());
+        assert!(app.history.is_empty());
+        assert!(app.turns[0].tool_output.contains("[execute_shell stderr]"));
+        let saved = DisplayTurn::from(&app.turns[0]);
+        assert!(Turn::from(saved).tool_output.contains("**literal tool log**"));
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let screen: String = terminal.backend().buffer().content.iter().map(|cell| cell.symbol()).collect();
+        assert!(screen.contains("**literal tool log**"));
     }
 
     #[test]

@@ -17,6 +17,8 @@ pub struct DisplayTurn {
     pub content: String,
     pub reasoning: String,
     pub note: String,
+    #[serde(default)]
+    pub tool_output: String,
 }
 
 #[derive(Clone, Serialize, Deserialize)]

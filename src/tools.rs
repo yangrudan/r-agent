@@ -15,6 +15,34 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// Display-only deltas. These never replace the authoritative final tool result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutputStream { Stdout, Stderr }
+impl OutputStream {
+    pub fn label(self) -> &'static str { match self { Self::Stdout => "stdout", Self::Stderr => "stderr" } }
+}
+#[derive(Debug, Clone)]
+pub struct OutputChunk { pub stream: OutputStream, pub text: String }
+
+/// Bound per-turn display history independently from final stdout/stderr capture.
+pub fn append_output(buffer: &mut String, tool: &str, chunk: &OutputChunk) {
+    const LIMIT: usize = 128 * 1024;
+    if buffer.len() >= LIMIT {
+        if buffer.len() == LIMIT { buffer.push_str("\n[工具显示日志达到128 KiB上限，后续不再显示]\n"); }
+        return;
+    }
+    let text: String = chunk.text.replace('\r', "\n").chars().filter(|c| *c == '\n' || *c == '\t' || !c.is_control()).collect();
+    let entry = format!("[{tool} {}]\n{text}", chunk.stream.label());
+    let available = LIMIT - buffer.len();
+    if entry.len() <= available { buffer.push_str(&entry); }
+    else {
+        let mut end = available;
+        while !entry.is_char_boundary(end) { end -= 1; }
+        buffer.push_str(&entry[..end]);
+        buffer.push_str("\n[工具显示日志达到128 KiB上限，后续不再显示]\n");
+    }
+}
+
 pub const OUTPUT_LIMIT: usize = 32 * 1024;
 const FILE_LIMIT: u64 = 256 * 1024;
 
@@ -653,6 +681,12 @@ pub(crate) async fn mutation_lock(root: &Path) -> Result<File> {
 }
 
 pub async fn execute(plan: Plan, sandbox: &Sandbox) -> Result<Value> {
+    execute_streaming(plan, sandbox, &mut |_| {}).await
+}
+
+pub async fn execute_streaming(
+    plan: Plan, sandbox: &Sandbox, output: &mut (dyn FnMut(OutputChunk) + Send),
+) -> Result<Value> {
     let _mutation_guard = if matches!(&plan, Plan::Write { .. } | Plan::Shell { .. } | Plan::Mcp { .. }) {
         Some(mutation_lock(&sandbox.root).await?)
     } else { None };
@@ -694,7 +728,7 @@ pub async fn execute(plan: Plan, sandbox: &Sandbox) -> Result<Value> {
         Plan::Shell { root, command, timeout_secs, .. } => {
             let inputs = crate::verification::command_inputs(&sandbox.verification_checks, &command);
             let before = inputs.as_ref().map(|paths| crate::verification::capture(sandbox, paths)).transpose()?;
-            let mut value = shell(&root, &command, timeout_secs).await?;
+            let mut value = shell(&root, &command, timeout_secs, output).await?;
             value["command"] = json!(command);
             if let Some(paths) = inputs {
                 let after = crate::verification::capture(sandbox, &paths)?;

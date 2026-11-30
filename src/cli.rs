@@ -181,6 +181,11 @@ pub async fn run() -> Result<()> {
                             if let Some(turn) = session.turns.last_mut() { turn.content.push_str(&text); }
                             stdout.write_all(text.as_bytes())?; stdout.flush()?;
                         }
+                        Event::ToolOutput { tool, chunk } => {
+                            if let Some(turn) = session.turns.last_mut() { crate::tools::append_output(&mut turn.tool_output, &tool, &chunk); }
+                            writeln!(stderr, "[{} {}]", terminal_text(&tool), chunk.stream.label())?;
+                            stderr.write_all(terminal_text(&chunk.text.replace('\r', "\n")).as_bytes())?; stderr.flush()?;
+                        }
                         Event::Reasoning(text) => {
                             if let Some(turn) = session.turns.last_mut() { turn.reasoning.push_str(&text); }
                             if show_reasoning { stderr.write_all(terminal_text(&text).as_bytes())?; stderr.flush()?; }
