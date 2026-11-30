@@ -141,13 +141,45 @@ pub fn command_inputs(checks: &[Check], command: &str) -> Option<Vec<String>> {
     (!inputs.is_empty()).then_some(inputs)
 }
 
+#[cfg(test)]
 pub fn evaluate(checks: &[Check], sandbox: &Sandbox, history: &[Message]) -> Result<Receipt> {
+    evaluate_traced(checks, sandbox, history, None, "untraced")
+}
+pub fn evaluate_traced(checks: &[Check], sandbox: &Sandbox, history: &[Message], trace: Option<&crate::trace::Trace>, gate: &str) -> Result<Receipt> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let owned=trace.map(|t|t.child_span(&format!("verification:{id}")));
+    let trace=owned.as_ref();
+    let started = std::time::Instant::now();
+    if let Some(t) = trace { t.log("verification_started", serde_json::json!({"verification_id":id,"gate":gate,"checks":checks.len()})); }
+    let result = evaluate_impl(checks, sandbox, history, trace, id);
+    if let Some(t) = trace {
+        let mut data = serde_json::json!({"verification_id":id,"gate":gate,"duration_ms":started.elapsed().as_millis(),"ok":result.is_ok()});
+        if let Err(error) = &result { data["error"] = serde_json::json!(format!("{error:#}")); }
+        if let Ok(receipt) = &result { data["fingerprints"] = serde_json::json!(receipt.fingerprints); }
+        t.log(if result.is_ok() { "verification_passed" } else { "verification_failed" }, data);
+    }
+    result
+}
+fn evaluate_impl(checks: &[Check], sandbox: &Sandbox, history: &[Message], trace: Option<&crate::trace::Trace>, id: u64) -> Result<Receipt> {
     if checks.is_empty() { bail!("节点没有冻结的验收条件，请重新 /plan"); }
     let paths: Vec<_> = checks.iter().flat_map(Check::paths).collect();
-    let initial = capture(sandbox, &paths).context("验收输入或交付文件不存在/不可访问")?;
+    let initial = capture(sandbox, &paths).inspect_err(|error| {
+        if let Some(t) = trace {
+            let index = checks.iter().position(|check| capture(sandbox, &check.paths()).is_err());
+            t.log("verification_check_failed", serde_json::json!({"verification_id":id,"check_index":index,"stage":"capture","error":format!("{error:#}")}));
+        }
+    }).context("验收输入或交付文件不存在/不可访问")?;
     let test_count = regex::Regex::new(r"(?m)^Ran (\d+) tests? in ")?;
     let test_ok = regex::Regex::new(r"(?m)^OK(?:\s|$)")?;
-    for check in checks {
+    for (index, check) in checks.iter().enumerate() {
+        let mut detail = serde_json::to_value(check)?;
+        if trace.is_none_or(|t| !t.content_enabled()) {
+            detail.as_object_mut().unwrap().retain(|key,_| matches!(key.as_str(), "type"|"path"|"pointer"));
+        }
+        let started = std::time::Instant::now();
+        if let Some(t)=trace { t.log("verification_check_started",serde_json::json!({"verification_id":id,"check_index":index,"check":detail})); }
+        let result = (|| -> Result<()> {
         check.validate()?;
         match check {
             Check::File { path, contains } => {
@@ -198,6 +230,14 @@ pub fn evaluate(checks: &[Check], sandbox: &Sandbox, history: &[Message]) -> Res
                 }
             }
         }
+        Ok(())
+        })();
+        if let Some(t)=trace {
+            let mut data=serde_json::json!({"verification_id":id,"check_index":index,"duration_ms":started.elapsed().as_millis(),"check":detail});
+            if let Err(error)=&result { data["error"]=serde_json::json!(format!("{error:#}")); }
+            t.log(if result.is_ok(){"verification_check_passed"}else{"verification_check_failed"},data);
+        }
+        result?;
     }
     if initial != capture(sandbox, &paths)? { bail!("验收过程中输入发生变化，需重新验证"); }
     let strict: Vec<_> = checks.iter().filter(|c| !matches!(c, Check::File { .. } | Check::Json { .. })).flat_map(Check::paths).collect();
@@ -230,6 +270,22 @@ mod tests {
         config.workspace = root.into(); Sandbox::new(&config).unwrap()
     }
     fn file(path: &str) -> Check { Check::File { path: path.into(), contains: vec!["def test_".into()] } }
+    #[test]
+    fn trace_verification_records_exact_failed_check() {
+        let root=tempfile::tempdir().unwrap();let sandbox=sandbox(root.path());let path=root.path().join("trace.jsonl");
+        let trace=crate::trace::Trace::open(&path,false,None).unwrap();
+        let checks=vec![Check::Json{path:"report.json".into(),pointer:"/ok".into(),equals:serde_json::json!(true)}];
+        std::fs::write(root.path().join("report.json"),r#"{"ok":false}"#).unwrap();
+        assert!(evaluate_traced(&checks,&sandbox,&[],Some(&trace),"executor").is_err());
+        std::fs::write(root.path().join("report.json"),r#"{"ok":true}"#).unwrap();
+        evaluate_traced(&checks,&sandbox,&[],Some(&trace),"executor").unwrap();trace.check().unwrap();
+        let rows:Vec<serde_json::Value>=std::fs::read_to_string(path).unwrap().lines().map(|s|serde_json::from_str(s).unwrap()).collect();
+        let failed=rows.iter().find(|r|r["event"]=="verification_check_failed").unwrap();
+        assert_eq!(failed["data"]["check_index"],0);assert_eq!(failed["data"]["check"]["pointer"],"/ok");
+        assert!(failed["data"]["check"].get("equals").is_none());
+        assert!(rows.iter().any(|r|r["event"]=="verification_passed" && r["data"]["gate"]=="executor"));
+        println!("TRACE_VERIFICATION: exact check, failure, repair, pass, metadata mode");
+    }
     #[test]
     fn english_promise_and_missing_artifact_cannot_satisfy_contract() {
         let root = tempfile::tempdir().unwrap(); let sandbox = sandbox(root.path());

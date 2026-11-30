@@ -92,6 +92,18 @@ pub fn validate_contract(outputs: &BTreeMap<String, Output>) -> Result<()> {
     Ok(())
 }
 
+pub fn collect_traced(id: &str, specs: &BTreeMap<String, Output>, sandbox: &Sandbox, dependencies: BTreeMap<String, String>, trace: Option<&crate::trace::Trace>) -> Result<State> {
+    let started=std::time::Instant::now();
+    if let Some(t)=trace { t.log("outputs_verification_started",json!({"outputs":specs})); }
+    let result=collect(id,specs,sandbox,dependencies);
+    if let Some(t)=trace {
+        let mut data=json!({"ok":result.is_ok(),"duration_ms":started.elapsed().as_millis()});
+        if let Err(error)=&result {data["error"]=json!(format!("{error:#}"));}
+        t.log(if result.is_ok(){"outputs_verification_passed"}else{"outputs_verification_failed"},data);
+    }
+    result
+}
+
 pub fn collect(
     id: &str,
     specs: &BTreeMap<String, Output>,

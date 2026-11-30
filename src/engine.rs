@@ -152,16 +152,17 @@ pub async fn run(
                 started.insert(node_id.clone());
                 running.spawn(async move {
                     let initial = vec![Message::tool_result("dag_inputs", crate::message::ToolOutcome::Success(input_state))];
+                    let attempt_trace = config.trace.clone();
                     let outcome = agent::run(config, initial, prompt, control_rx, |event| {
                         let _ = task_tx.send(Event::Agent(run_id, node_id.clone(), event));
                     }).await;
-                    (node_id, outcome, input_versions)
+                    (node_id, outcome, input_versions, attempt_trace)
                 });
             }
         }
         if running.is_empty() { break; }
         match running.join_next().await {
-            Some(Ok((node, outcome, input_versions))) => {
+            Some(Ok((node, outcome, input_versions, attempt_trace))) => {
                 let answer = outcome.history.iter().rev().find_map(|message| {
                     if let Message::Assistant(text) = message { Some(text.clone()) } else { None }
                 }).unwrap_or_default();
@@ -179,10 +180,10 @@ pub async fn run(
                     let checked = async {
                         let _guard = crate::tools::mutation_lock(&root).await?;
                         if *cancelled.borrow() { anyhow::bail!("验收被取消"); }
-                        let receipt = crate::verification::evaluate(contract, &verification_sandbox, &outcome.history)?;
+                        let receipt = crate::verification::evaluate_traced(contract, &verification_sandbox, &outcome.history, attempt_trace.as_ref(), "executor")?;
                         let (_, versions) = crate::node_state::inputs(current_node, &plan, &progress, &verification_sandbox)?;
                         if versions != input_versions { anyhow::bail!("节点执行期间上游结构化状态发生变化"); }
-                        let mut data = crate::node_state::collect(&node, &current_node.outputs, &verification_sandbox, input_versions.clone())?;
+                        let mut data = crate::node_state::collect_traced(&node, &current_node.outputs, &verification_sandbox, input_versions.clone(), attempt_trace.as_ref())?;
                         data.inputs = crate::node_state::bindings(current_node, &progress)?;
                         Ok::<_, anyhow::Error>((receipt, data))
                     };

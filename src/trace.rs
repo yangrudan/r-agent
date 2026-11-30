@@ -167,6 +167,7 @@ pub struct Trace {
     node_id: Option<String>,
     attempt_id: Option<String>,
     root_parent: Option<String>,
+    span_override: Option<(String, String)>,
     include_content: bool,
     key: Option<String>,
     key_pattern: Option<regex::bytes::Regex>,
@@ -232,7 +233,7 @@ impl Trace {
             scope: Arc::new(Mutex::new(Scope::default())),
             requests: Arc::new(AtomicU64::new(0)),
             started: std::time::Instant::now(),
-            workflow_id: None, node_id: None, attempt_id: None, root_parent: None,
+            workflow_id: None, node_id: None, attempt_id: None, root_parent: None, span_override: None,
             include_content,
             key_pattern: key
                 .as_deref()
@@ -257,6 +258,13 @@ impl Trace {
         child.started = std::time::Instant::now();
         child.key_pattern = key.as_deref().filter(|k| !k.is_empty()).map(|k| regex::bytes::Regex::new(&regex::escape(k)).expect("escaped key"));
         child.key = key;
+        child
+    }
+    pub fn child_span(&self, name: &str) -> Self {
+        let mut child=self.snapshot();
+        let scope=self.scope.lock().unwrap();
+        let parent=self.span_override.as_ref().map(|(id,_)|id.clone()).or_else(||scope.tool_call_id.clone()).or_else(||scope.request_id.clone()).unwrap_or_else(||self.run_id.clone());
+        child.span_override=Some((format!("{}:{name}",self.run_id),parent));
         child
     }
     pub fn set_step(&self, step: u64) {
@@ -293,6 +301,7 @@ impl Trace {
             (request.clone(), Some(step_id.clone()))
         } else if scope.step > 0 { (step_id.clone(), Some(self.run_id.clone())) }
         else { (self.run_id.clone(), self.root_parent.clone()) };
+        let (span_id,parent_span_id)=self.span_override.as_ref().map(|(id,parent)|(id.clone(),Some(parent.clone()))).unwrap_or((span_id,parent_span_id));
         let row = json!({"v":3,"ts_ms":now(),"elapsed_ms":self.started.elapsed().as_millis(),
             "workflow_id":self.workflow_id,"node_id":self.node_id,"attempt_id":self.attempt_id,
             "span_id":span_id,"parent_span_id":parent_span_id,

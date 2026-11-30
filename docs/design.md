@@ -443,3 +443,7 @@ Agent 在最终回答前检查输出文件、Pointer 和类型，允许本节点
 ### Trace 改进1：执行层级（2026-11-30）
 
 Trace v3 增加 workflow_id、node_id、attempt_id、span_id 和 parent_span_id。DAG共享写入器，各节点尝试拥有独立作用域与请求计数，phase snapshot仍冻结原关联。普通单轮保留run/request/tool标识，无DAG字段为null。四节点并行集成检查不依赖Prompt反推身份。w3:pA执行层级隔离测试及真实执行器的四节点集成测试通过。
+
+### Trace 改进2：独立验收（2026-11-30）
+
+验收批次独立span和verification_id；逐项记录检查开始/通过/失败、check_index、类别、路径、Pointer和耗时，批次结果记录指纹。捕获源文件失败也关联到具体检查。Agent final门槛和调度器独立验收分别以agent_final/executor标识，结构化输出提取另记outputs_verification事件。元数据模式不记录预期业务值。w3:pA验证JSON字段失败→修正→通过及元数据裁剪。

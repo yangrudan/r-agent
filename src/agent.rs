@@ -999,9 +999,9 @@ async fn inner(
             if let Action::Final(answer) = &action {
                 crate::source_evidence::evaluate(history, task_start, sandbox, answer)?;
                 if config.autopilot && !answer.trim_start().starts_with("AUTOPILOT_BLOCKED:") {
-                    crate::verification::evaluate(&config.node_checks, sandbox, history)
+                    crate::verification::evaluate_traced(&config.node_checks, sandbox, history, config.trace.as_ref(), "agent_final")
                         .context("节点独立验收未通过，请完成缺失操作后再汇报；不能用承诺代替交付")?;
-                    crate::node_state::collect("current", &config.node_outputs, sandbox, Default::default())
+                    crate::node_state::collect_traced("current", &config.node_outputs, sandbox, Default::default(), config.trace.as_ref())
                         .context("结构化输出验收未通过，请修正实际JSON文件而非最终回答")?;
                 }
                 if unsupported_save_claim(answer, history) {
