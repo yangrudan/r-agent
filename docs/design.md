@@ -423,3 +423,19 @@ Agent 在执行等待中同时处理控制输入和日志事件，结束时排�
 Trace tool_output 遵循现有 content_enabled 开关：元数据模式仅记录工具名、通道和字节数，正文模式才记录日志。当前启动入口沿用既有完整 Trace 默认行为，本次不调整。运行程序若自行缓冲仍需 flush，例如 Python -u；客户端不擅自修改命令或借助宿主执行绕过沙箱。
 
 验证：171个单元测试与严格clippy通过。p9 使用安装后的 R + DeepSeek-V4.1-Flash 实际运行8秒Shell测试，三个日志事件间隔约4秒，首条stdout早于最终结果8006ms；stdout/stderr分开展示，退出码0，run_end.error=null。证据见 /tmp/r-agent-p9-streaming-result.json。
+
+### DAG 结构化状态（2026-11-30）
+
+节点最终回答继续作为 UI 总结，不能再作为下游输入。Plan.Node 新增 outputs 和 inputs：outputs 将具名输出绑定到工作区 JSON 文件的 JSON Pointer，并声明 string/number/integer/boolean/object/array/null 类型；inputs 将本地输入名绑定到直接依赖的具名输出，规划阶段检查边存在、输出存在及类型一致。字段缺失和数字字符串不做类型补全或隐式转换。
+
+示例：生产节点声明 `"outputs":{"total":{"path":"report.json","pointer":"/total","value_type":"integer"}}`；消费节点声明 `"depends_on":["producer"],"inputs":{"amount":{"node":"producer","output":"total","value_type":"integer"}}`。执行器从实际文件提取42，下游收到 JSON 数字42，而非从总结猜测。业务语义仍由原有 acceptance 校验；类型正确本身不等于业务正确。
+
+Agent 在最终回答前检查输出文件、Pointer 和类型，允许本节点修正实际文件。调度器独立复验后写入 NodeProgress.data：节点ID、结构化输入/输出、冻结输出合同、源文件指纹和上游版本摘要。下游使用客户端注入的 dag_inputs 工具结果（不可调用、视为环境数据），用户任务与上游数据分离，防止把输出字符串当作授权指令。没有具名输出的旧计划仍传递空 outputs 和验收文件元数据，不退回自然语言。
+
+源文件最多1 MiB、每节点输出最多64 KiB、单次依赖输入最多256 KiB；超限明确失败，不截断业务值。JSON Pointer 支持 RFC6901 的 ~0/~1 转义。写入及验收的既有路径、沙箱、审批与快照规则保持有效。调度前、节点完成、恢复和整图结束时检查上游版本和输出指纹；祖先变更会使下游状态失效，即使下游文件本身未变。
+
+进度 schema 升至4，不升级程序版本。旧计划中未声明 inputs/outputs 的字段默认空对象；旧进度缺少结构化来源，拒绝直接恢复，不把旧总结迁移成可信数据。新进度保留可恢复的原始 JSON 类型及依赖版本。
+
+验证：四节点 fan-out/fan-in 集成测试先故意写入字符串"42"，验证类型门槛会要求修正为数字42；下游分别计算43、44，汇总87。模型总结故意写入999也不进入下游。测试覆盖有效恢复不调用模型、祖先结构化值变更使整条消费链失效、未知/运行中/旧版状态在任何模型调用或进度覆写前拒绝。p9 使用真实 /plan 和双MaaS模型执行相同DAG，四节点全部 succeeded，输入快照及最终输出{"total":87,"ok":true}通过核对；证据位于 /tmp/r-agent-p9-structured-result.json。规划提示也改为 JSON 数据优先使用语义验收，避免把序列化空白误当业务值。
+
+最终检查：177个单元测试、13条工具回归、5条恢复回归和严格clippy通过。p9 重启新版本 R 后执行 /autopilot resume，四节点结构化状态复验成功，未产生新的推理请求。

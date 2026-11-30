@@ -1015,7 +1015,7 @@ impl App {
             let same = previous.as_ref().is_some_and(|p| serde_json::to_value(&p.plan).ok() == serde_json::to_value(&plan).ok());
             if resume {
                 if !same { self.status = "没有可恢复的同一计划".into(); return false; }
-                if previous.as_ref().is_some_and(|p| p.schema_version < 3) { self.status = "旧版进度缺少独立验收记录，不能安全恢复；请核实后重新 /plan".into(); return false; }
+                if previous.as_ref().is_some_and(|p| p.schema_version != crate::node_state::PROGRESS_SCHEMA) { self.status = "旧版进度缺少结构化状态或独立验收记录，不能安全恢复；请核实后重新 /plan".into(); return false; }
                 if previous.as_ref().is_some_and(|p| p.nodes.values().any(|n| n.state == "running" || n.state == "needs_review")) {
                     self.status = "存在运行中或副作用结果待核实的节点；先对账，再规划剩余工作".into(); return false;
                 }
@@ -1916,10 +1916,10 @@ mod tests {
         app.config.workspace = dir.path().to_path_buf();
         let model = app.config.model.clone();
         app.models = vec![model.clone()];
-        let plan = crate::workflow::Plan { goal: "demo".into(), nodes: vec![crate::workflow::Node { id: "n1".into(), task: "work".into(), depends_on: vec![], kind: crate::workflow::NodeKind::Observe, acceptance: vec![crate::verification::Check::Read { path: "SPEC.md".into() }] }] };
+        let plan = crate::workflow::Plan { goal: "demo".into(), nodes: vec![crate::workflow::Node { id: "n1".into(), task: "work".into(), depends_on: vec![], kind: crate::workflow::NodeKind::Observe, acceptance: vec![crate::verification::Check::Read { path: "SPEC.md".into() }], outputs: Default::default(), inputs: Default::default() }] };
         app.plan = Some(plan.clone());
-        let mut progress = crate::workflow::Progress { plan, nodes: std::collections::HashMap::new(), schema_version: 3 };
-        progress.nodes.insert("n1".into(), crate::workflow::NodeProgress { state: "needs_review".into(), result: Some("shell result unknown".into()), model: None, verification: None });
+        let mut progress = crate::workflow::Progress { plan, nodes: std::collections::HashMap::new(), schema_version: crate::node_state::PROGRESS_SCHEMA };
+        progress.nodes.insert("n1".into(), crate::workflow::NodeProgress { state: "needs_review".into(), result: Some("shell result unknown".into()), model: None, verification: None, data: None });
         progress.save(dir.path()).unwrap();
         app.input = format!("/autopilot resume {model}");
         app.submit();
@@ -1930,7 +1930,7 @@ mod tests {
         app.submit();
         assert!(app.generation.is_none(), "旧版 failed 不能视为无副作用");
         progress.nodes.get_mut("n1").unwrap().state = "stopped".into();
-        progress.schema_version = 3;
+        progress.schema_version = crate::node_state::PROGRESS_SCHEMA;
         progress.save(dir.path()).unwrap();
         app.submit();
         assert!(app.workflow_active);
@@ -2046,7 +2046,7 @@ mod tests {
         app.models = app.maas_models.clone();
         let preferred = app.default_maas_models();
         assert_eq!(preferred, vec!["DeepSeek-V4.1-Flash", "DeepSeek-V4-Flash"]);
-        app.plan = Some(crate::workflow::Plan { goal: "demo".into(), nodes: vec![crate::workflow::Node { id: "n1".into(), task: "work".into(), depends_on: vec![], kind: crate::workflow::NodeKind::Observe, acceptance: vec![crate::verification::Check::Read { path: "SPEC.md".into() }] }] });
+        app.plan = Some(crate::workflow::Plan { goal: "demo".into(), nodes: vec![crate::workflow::Node { id: "n1".into(), task: "work".into(), depends_on: vec![], kind: crate::workflow::NodeKind::Observe, acceptance: vec![crate::verification::Check::Read { path: "SPEC.md".into() }], outputs: Default::default(), inputs: Default::default() }] });
         app.plan_model_offer = Some(preferred.clone());
         app.auto_model_selection = preferred.iter().cloned().collect();
         terminal_event(&mut app, arrow(KeyCode::Tab)).unwrap();
@@ -2064,7 +2064,7 @@ mod tests {
     #[tokio::test]
     async fn plan_offer_no_opens_picker_instead_of_chat() {
         let mut app = app();
-        app.plan = Some(crate::workflow::Plan { goal: "demo".into(), nodes: vec![crate::workflow::Node { id: "n1".into(), task: "work".into(), depends_on: vec![], kind: crate::workflow::NodeKind::Observe, acceptance: vec![crate::verification::Check::Read { path: "SPEC.md".into() }] }] });
+        app.plan = Some(crate::workflow::Plan { goal: "demo".into(), nodes: vec![crate::workflow::Node { id: "n1".into(), task: "work".into(), depends_on: vec![], kind: crate::workflow::NodeKind::Observe, acceptance: vec![crate::verification::Check::Read { path: "SPEC.md".into() }], outputs: Default::default(), inputs: Default::default() }] });
         app.models = vec![app.config.model.clone()];
         app.plan_model_offer = Some(vec![app.config.model.clone()]);
         app.input = "n".into();
@@ -2080,7 +2080,7 @@ mod tests {
         app.config.workspace = dir.path().to_path_buf();
         app.maas_models = vec!["DeepSeek-V4.1-Flash".into(), "DeepSeek-V4-Flash".into()];
         app.models = app.maas_models.clone();
-        app.plan = Some(crate::workflow::Plan { goal: "demo".into(), nodes: vec![crate::workflow::Node { id: "n1".into(), task: "work".into(), depends_on: vec![], kind: crate::workflow::NodeKind::Observe, acceptance: vec![crate::verification::Check::Read { path: "SPEC.md".into() }] }] });
+        app.plan = Some(crate::workflow::Plan { goal: "demo".into(), nodes: vec![crate::workflow::Node { id: "n1".into(), task: "work".into(), depends_on: vec![], kind: crate::workflow::NodeKind::Observe, acceptance: vec![crate::verification::Check::Read { path: "SPEC.md".into() }], outputs: Default::default(), inputs: Default::default() }] });
         app.plan_model_offer = Some(app.maas_models.clone());
         app.auto_model_selection = app.maas_models.iter().cloned().collect();
         terminal_event(&mut app, arrow(KeyCode::Tab)).unwrap();
@@ -2097,7 +2097,7 @@ mod tests {
         let mut app = app();
         app.config.workspace = dir.path().to_path_buf();
         app.models = vec!["DeepSeek-V4.1-Flash".into(), "DeepSeek-V4-Flash".into()];
-        app.plan = Some(crate::workflow::Plan { goal: "demo".into(), nodes: vec![crate::workflow::Node { id: "n1".into(), task: "read docs".into(), depends_on: vec![], kind: crate::workflow::NodeKind::Observe, acceptance: vec![crate::verification::Check::Read { path: "SPEC.md".into() }] }] });
+        app.plan = Some(crate::workflow::Plan { goal: "demo".into(), nodes: vec![crate::workflow::Node { id: "n1".into(), task: "read docs".into(), depends_on: vec![], kind: crate::workflow::NodeKind::Observe, acceptance: vec![crate::verification::Check::Read { path: "SPEC.md".into() }], outputs: Default::default(), inputs: Default::default() }] });
         app.input = "│/autopilot  DeepSeek-V4.1-Flash, DeepSeek-V4-Flash".into();
         assert!(!app.submit());
         assert!(app.workflow_active, "必须进入 DAG 调度，而不是普通聊天");

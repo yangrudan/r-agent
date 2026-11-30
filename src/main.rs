@@ -20,6 +20,7 @@ mod trace;
 mod tui;
 mod usage;
 mod workflow;
+mod node_state;
 mod verification;
 mod recovery;
 mod source_evidence;

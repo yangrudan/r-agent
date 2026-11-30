@@ -1,0 +1,37 @@
+{
+  "goal": "Propagate typed values through fan-out and fan-in",
+  "nodes": [
+    {
+      "id": "seed", "task": "Write seed.json with amount 42 and enabled true", "kind": "artifact", "depends_on": [],
+      "acceptance": [{"type": "file", "path": "seed.json", "contains": ["amount", "enabled"]}],
+      "outputs": {
+        "amount": {"path": "seed.json", "pointer": "/amount", "value_type": "integer"},
+        "enabled": {"path": "seed.json", "pointer": "/enabled", "value_type": "boolean"}
+      }
+    },
+    {
+      "id": "left", "task": "Use bound amount plus 1; write left.json with value", "kind": "artifact", "depends_on": ["seed"],
+      "acceptance": [{"type": "file", "path": "left.json", "contains": ["value"]}],
+      "inputs": {"amount": {"node": "seed", "output": "amount", "value_type": "integer"}},
+      "outputs": {"value": {"path": "left.json", "pointer": "/value", "value_type": "integer"}}
+    },
+    {
+      "id": "right", "task": "Use bound amount plus 2; write right.json with value", "kind": "artifact", "depends_on": ["seed"],
+      "acceptance": [{"type": "file", "path": "right.json", "contains": ["value"]}],
+      "inputs": {"amount": {"node": "seed", "output": "amount", "value_type": "integer"}},
+      "outputs": {"value": {"path": "right.json", "pointer": "/value", "value_type": "integer"}}
+    },
+    {
+      "id": "merge", "task": "Add bound left and right; write merged.json with total and ok true", "kind": "artifact", "depends_on": ["left", "right"],
+      "acceptance": [{"type": "json", "path": "merged.json", "pointer": "/total", "equals": 87}],
+      "inputs": {
+        "left": {"node": "left", "output": "value", "value_type": "integer"},
+        "right": {"node": "right", "output": "value", "value_type": "integer"}
+      },
+      "outputs": {
+        "total": {"path": "merged.json", "pointer": "/total", "value_type": "integer"},
+        "ok": {"path": "merged.json", "pointer": "/ok", "value_type": "boolean"}
+      }
+    }
+  ]
+}

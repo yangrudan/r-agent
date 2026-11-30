@@ -9,7 +9,15 @@ pub enum NodeKind { #[default] Unspecified, Observe, Artifact, Run }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Node { pub id: String, pub task: String, #[serde(default)] pub kind: NodeKind, #[serde(default)] pub depends_on: Vec<String>, #[serde(default)] pub acceptance: Vec<crate::verification::Check> }
+pub struct Node {
+    pub id: String,
+    pub task: String,
+    #[serde(default)] pub kind: NodeKind,
+    #[serde(default)] pub depends_on: Vec<String>,
+    #[serde(default)] pub acceptance: Vec<crate::verification::Check>,
+    #[serde(default)] pub outputs: std::collections::BTreeMap<String, crate::node_state::Output>,
+    #[serde(default)] pub inputs: std::collections::BTreeMap<String, crate::node_state::Input>,
+}
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Plan { pub goal: String, pub nodes: Vec<Node> }
@@ -48,6 +56,16 @@ impl Plan {
             }
             stack.remove(id); done.insert(id); Ok(())
         }
+        for node in &self.nodes {
+            crate::node_state::validate_contract(&node.outputs)?;
+            if node.inputs.len() > 16 { bail!("节点 {} 最多16个输入绑定", node.id); }
+            if node.depends_on.iter().collect::<HashSet<_>>().len() != node.depends_on.len() { bail!("节点 {} 的依赖重复", node.id); }
+            for (key, input) in &node.inputs {
+                if !crate::node_state::name(key) || !node.depends_on.contains(&input.node) { bail!("节点 {} 输入 {key} 必须绑定显式直接依赖", node.id); }
+                let spec = lookup.get(input.node.as_str()).and_then(|n| n.outputs.get(&input.output)).with_context(|| format!("输入 {key} 引用了不存在的节点输出"))?;
+                if spec.value_type != input.value_type { bail!("输入 {key} 与上游输出类型不匹配"); }
+            }
+        }
         let (mut stack, mut done) = (HashSet::new(), HashSet::new());
         for node in &self.nodes { visit(&node.id, &lookup, &mut stack, &mut done)?; }
         Ok(())
@@ -76,14 +94,14 @@ impl Plan {
     }
     pub fn display(&self) -> String {
         let mut out = format!("计划：{}\n", self.goal);
-        for node in &self.nodes { out.push_str(&format!("{} ← [{}]：{}\n", node.id, node.depends_on.join(", "), node.task)); out.push_str(&format!("  验收：{}\n", serde_json::to_string(&node.acceptance).unwrap_or_default())); }
+        for node in &self.nodes { out.push_str(&format!("{} ← [{}]：{}\n", node.id, node.depends_on.join(", "), node.task)); out.push_str(&format!("  验收：{}\n", serde_json::to_string(&node.acceptance).unwrap_or_default())); if !node.outputs.is_empty() || !node.inputs.is_empty() { out.push_str(&format!("  输出：{}\n  输入：{}\n", serde_json::to_string(&node.outputs).unwrap_or_default(), serde_json::to_string(&node.inputs).unwrap_or_default())); } }
         out
     }
 }
 
 pub async fn create(config: &Config, task: &str) -> Result<Plan> {
     let mut messages = vec![
-        Message::System(r#"你是任务规划器。只输出一个 JSON 对象：{"goal":"...","nodes":[{"id":"n1","task":"具体任务","kind":"observe","depends_on":[],"acceptance":[{"type":"read","path":"SPEC.md"}]}]}。ID 只能用 ASCII 字母、数字和下划线；最多20节点。每节点必须有1-16个冻结验收项，路径仅工作区相对路径，不含 .git 或 .r-agent。每节点 kind 必须为 observe（只读观察）、artifact（文件交付）、run（实际运行）。artifact 必须有 file 验收，run 必须有 command 验收，observe 只能用 read。支持四种验收：json（path,pointer,equals；解析交付 JSON 并按类型比较实际值），read（path；要求节点真实读取）；file（path,contains 非空字符串数组；要求交付文件存在并包含所有内容）；command（command 原样命令,inputs 非空文件/目录列表,output_contains 字符串数组,min_tests 可选整数）。编写代码/测试/文档节点必须用 file 验收交付物，不能只验收 read。纯调研节点使用 read。运行节点使用 command；inputs 声明影响结果的代码/测试/数据路径，不能漏掉测试目录。python3 -m unittest 使用 min_tests>=1 和 output_contains:["OK"]；其他命令用有意义的 output_contains。文件验收内容断言必须来自任务目标，禁止以 TODO 或占位文本作为完成条件。验收项不是待执行工具调用，不要在规划时执行。接口确定后可并发编写实现和测试，最后验证节点必须依赖相关实现和测试节点完成。不要输出 markdown。"#.into()).to_wire(),
+        Message::System(r#"你是任务规划器。只输出一个 JSON 对象：{"goal":"...","nodes":[{"id":"n1","task":"具体任务","kind":"observe","depends_on":[],"acceptance":[{"type":"read","path":"SPEC.md"}]}]}。ID 只能用 ASCII 字母、数字和下划线；最多20节点。每节点必须有1-16个冻结验收项，路径仅工作区相对路径，不含 .git 或 .r-agent。每节点 kind 必须为 observe（只读观察）、artifact（文件交付）、run（实际运行）。artifact 必须有 file 或 json 验收；JSON数据优先使用json验收字段类型和值，不要用file.contains匹配包含空白格式假设的序列化JSON片段。run 必须有 command 验收，observe 只能用 read。支持四种验收：json（path,pointer,equals；解析交付 JSON 并按类型比较实际值），read（path；要求节点真实读取）；file（path,contains 非空字符串数组；要求交付文件存在并包含所有内容）；command（command 原样命令,inputs 非空文件/目录列表,output_contains 字符串数组,min_tests 可选整数）。编写代码/测试/文档节点必须用 file 验收交付物，不能只验收 read。纯调研节点使用 read。运行节点使用 command；inputs 声明影响结果的代码/测试/数据路径，不能漏掉测试目录。python3 -m unittest 使用 min_tests>=1 和 output_contains:["OK"]；其他命令用有意义的 output_contains。文件验收内容断言必须来自任务目标，禁止以 TODO 或占位文本作为完成条件。验收项不是待执行工具调用，不要在规划时执行。接口确定后可并发编写实现和测试，最后验证节点必须依赖相关实现和测试节点完成。节点间使用结构化状态，不传递自然语言总结。可选 outputs 为具名输出对象，例如 {"total":{"path":"report.json","pointer":"/total","value_type":"number"}}；执行器从实际JSON文件提取，不能在最终回答里虚构输出。可选 inputs 为输入绑定，例如 {"amount":{"node":"producer","output":"total","value_type":"number"}}，producer必须是直接depends_on依赖，类型与其输出声明一致。类型支持 string,number,integer,boolean,object,array,null；下游需要上游计算值或调研字段时必须声明 outputs/inputs，禁止只在task或最终总结中描述要传递的数据。没有业务数据时使用空对象。需要传值的生产节点必须先产出相应JSON文件；文件仍需适当验收，观察节点只能从已有JSON读取。不要输出 markdown。"#.into()).to_wire(),
         Message::User(task.into()).to_wire(),
     ];
     if !config.required_node_checks.is_empty() {
@@ -105,11 +123,11 @@ mod tests {
     #[test]
     fn plan_and_progress_survive_restart() {
         let root = tempfile::tempdir().unwrap();
-        let plan = Plan { goal: "goal".into(), nodes: vec![Node { id: "one".into(), task: "task".into(), depends_on: vec![], kind: crate::workflow::NodeKind::Observe, acceptance: vec![crate::verification::Check::Read { path: "SPEC.md".into() }] }] };
+        let plan = Plan { goal: "goal".into(), nodes: vec![Node { id: "one".into(), task: "task".into(), depends_on: vec![], kind: crate::workflow::NodeKind::Observe, acceptance: vec![crate::verification::Check::Read { path: "SPEC.md".into() }], outputs: Default::default(), inputs: Default::default() }] };
         plan.save(root.path()).unwrap();
         assert_eq!(Plan::load(root.path()).unwrap().unwrap().nodes[0].id, "one");
         let mut progress = Progress { plan: plan.clone(), nodes: HashMap::new(), schema_version: 2 };
-        progress.nodes.insert("one".into(), NodeProgress { state: "running".into(), result: None, model: Some("m".into()), verification: None });
+        progress.nodes.insert("one".into(), NodeProgress { state: "running".into(), result: None, model: Some("m".into()), verification: None, data: None });
         progress.save(root.path()).unwrap();
         assert_eq!(Progress::load(root.path()).unwrap().unwrap().nodes["one"].state, "running");
         plan.save(root.path()).unwrap();
@@ -118,8 +136,8 @@ mod tests {
     #[test]
     fn rejects_cycle_and_missing_dependencies() {
         let plan = Plan { goal: "goal".into(), nodes: vec![
-            Node { id: "a".into(), task: "A".into(), depends_on: vec!["b".into()], kind: crate::workflow::NodeKind::Observe, acceptance: vec![] },
-            Node { id: "b".into(), task: "B".into(), depends_on: vec!["a".into()], kind: crate::workflow::NodeKind::Observe, acceptance: vec![] },
+            Node { id: "a".into(), task: "A".into(), depends_on: vec!["b".into()], kind: crate::workflow::NodeKind::Observe, acceptance: vec![], outputs: Default::default(), inputs: Default::default() },
+            Node { id: "b".into(), task: "B".into(), depends_on: vec!["a".into()], kind: crate::workflow::NodeKind::Observe, acceptance: vec![], outputs: Default::default(), inputs: Default::default() },
         ] };
         assert!(plan.validate().is_err());
         let mut missing = plan.clone(); missing.nodes[1].depends_on = vec!["missing".into()];
@@ -132,7 +150,14 @@ mod tests {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Progress { pub plan: Plan, pub nodes: HashMap<String, NodeProgress>, #[serde(default)] pub schema_version: u8 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct NodeProgress { pub state: String, pub result: Option<String>, pub model: Option<String>, #[serde(default)] pub verification: Option<crate::verification::Receipt> }
+pub struct NodeProgress {
+    pub state: String,
+    /// Human-facing summary or diagnostic; never used as DAG input.
+    pub result: Option<String>,
+    pub model: Option<String>,
+    #[serde(default)] pub verification: Option<crate::verification::Receipt>,
+    #[serde(default)] pub data: Option<crate::node_state::State>,
+}
 impl Progress {
     pub fn path(root: &Path) -> std::path::PathBuf { root.join(".r-agent/autopilot.json") }
     pub fn load(root: &Path) -> Result<Option<Self>> {
