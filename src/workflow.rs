@@ -110,7 +110,7 @@ pub async fn create(config: &Config, task: &str) -> Result<Plan> {
         if let Some(t)=&local.trace {t.value_event("plan_created",serde_json::json!({"nodes":plan.nodes.len()}),serde_json::to_value(plan)?);}
     }
     lifecycle.finish(data);
-    if let Some(t)=&local.trace {t.check()?;}
+    if let Some(t)=&local.trace {t.check_async().await?;}
     result
 }
 async fn create_impl(config: &Config, task: &str) -> Result<Plan> {

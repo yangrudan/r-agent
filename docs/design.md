@@ -455,3 +455,9 @@ inputs_bound记录输入绑定、上游版本和数据摘要；outputs_committed
 ### Trace 改进4：整图生命周期（2026-11-30）
 
 记录planning_started/finished、plan_created、workflow_started/finished、node_ready/waiting/started/finished、重试和resume_skipped；取消或scope异常退出由RAII结束事件标记interrupted。Perfetto按Workflow分组、节点分泳道，保留层级关联。w3:pA验证整图结束、四节点生命周期、恢复和取消作用域；证据 /tmp/r-agent-trace-step4/structured.trace.jsonl。
+
+### Trace 改进5：存储边界与跨启动留存（2026-11-30）
+
+写队列同时限制256项与32 MiB，入队不阻塞；过载明确标记记录不完整并由现有检查报错，不静默丢弃后宣称完整。单文件128 MiB上限，flock等待250ms、刷新等待2s；异步路径使用spawn_blocking同步，不占tokio工作线程。关闭写线程等待有界，异常I/O不能无限挂住退出。整图最终诊断失败单独向UI报告，不改写已持久化节点结果。
+
+默认新启动先将旧文件归档到工作区.r-agent/traces/，新文件独立inode，已有写入者不会被截断。保留0600、拒绝路径链接和归档目录链接；不修改完整内容默认开关。归档保留，不自动删除，尚未设置全局历史磁盘配额。w3:pA验证字节队列压力、单文件限额、锁超时期间事件循环仍可响应及旧日志留存。

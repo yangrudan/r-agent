@@ -174,7 +174,7 @@ pub async fn stream(
             data["conversation"] = json!(messages);
         }
         trace.log("model_request", data);
-        trace.check()?;
+        trace.check_async().await?;
     }
     let mut payload = json!({"model":config.model,"messages":messages,"stream":true,"max_tokens":config.max_tokens});
     if !config.no_stream_usage {
@@ -370,7 +370,7 @@ where
                         data["normalized_reasoning"] = json!(normalized_reasoning);
                     }
                     trace.log("model_response", data);
-                    trace.check()?;
+                    trace.check_async().await?;
                 }
                 emit(Delta::Usage {
                     usage: report.usage.clone(),

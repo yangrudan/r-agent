@@ -271,7 +271,7 @@ pub async fn run(
     }
     let states:std::collections::BTreeMap<_,_>=progress.nodes.iter().map(|(id,n)|(id.clone(),n.state.clone())).collect();
     lifecycle.finish(serde_json::json!({"status":if *cancelled.borrow(){"cancelled"}else if states.values().all(|s|s=="succeeded"){"succeeded"}else{"failed"},"nodes":states}));
-    if let Some(t)=&workflow_trace {let _=t.check();}
+    if let Some(t)=&workflow_trace {if let Err(error)=t.check_async().await {let _=tx.send(Event::NodeDone(run_id,"trace".into(),String::new(),Some(format!("诊断记录失败，节点持久化结果保持原状：{error:#}"))));}}
     let _ = tx.send(Event::Done(run_id));
 }
 

@@ -7,12 +7,25 @@ use std::{
     os::unix::{fs::{MetadataExt, OpenOptionsExt, PermissionsExt}, io::AsRawFd},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicU64, Ordering},
-        mpsc::{channel, sync_channel, Sender, SyncSender},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+        mpsc::{sync_channel, SyncSender},
         Arc, Mutex,
     },
     time::{SystemTime, UNIX_EPOCH},
 };
+
+const MAX_QUEUE_BYTES:usize=32*1024*1024;
+const MAX_FILE_BYTES:u64=128*1024*1024;
+fn lock_deadline(fd:std::os::fd::RawFd,kind:libc::c_int)->std::io::Result<()> {
+    let deadline=std::time::Instant::now()+std::time::Duration::from_millis(250);
+    loop {
+        if unsafe{libc::flock(fd,kind|libc::LOCK_NB)}==0{return Ok(());}
+        let error=std::io::Error::last_os_error();
+        if error.kind()!=std::io::ErrorKind::WouldBlock{return Err(error);}
+        if std::time::Instant::now()>=deadline{return Err(std::io::Error::new(std::io::ErrorKind::TimedOut,"trace文件锁超时"));}
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
 
 /// Start a new trace for one interactive/CLI launch. Later agent turns append to it.
 pub fn reset_default_trace(workspace: &Path) -> Result<PathBuf> {
@@ -34,12 +47,18 @@ pub fn reset_default_trace(workspace: &Path) -> Result<PathBuf> {
         anyhow::bail!("默认 trace 必须是独立的普通文件：{}", path.display());
     }
     let fd = file.as_raw_fd();
-    if unsafe { libc::flock(fd, libc::LOCK_EX) } != 0 {
-        return Err(std::io::Error::last_os_error()).context("锁定默认 trace 失败");
-    }
-    file.set_len(0)?;
+    lock_deadline(fd,libc::LOCK_EX).context("锁定默认 trace 失败")?;
     file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    let current=path.symlink_metadata()?;
+    if current.ino()!=metadata.ino() || current.dev()!=metadata.dev(){anyhow::bail!("默认Trace在启动期间已被替换，请重试");}
+    let directory=workspace.canonicalize()?.join(".r-agent/traces");
+    std::fs::create_dir_all(&directory)?;
+    if !directory.canonicalize()?.starts_with(workspace.canonicalize()?) {anyhow::bail!("Trace归档目录越出工作区");}
+    let archive=directory.join(format!("{}-{}-{}.jsonl",now(),std::process::id(),NEXT_RUN.fetch_add(1,Ordering::Relaxed)));
+    std::fs::rename(&path,archive)?;
     file.sync_all()?;
+    let fresh=OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(&path)?;
+    fresh.sync_all()?;
     Ok(path)
 }
 
@@ -154,7 +173,8 @@ enum Job {
 
 /// 专用写线程：flock 与磁盘 I/O 不占用调用线程（含 tokio worker）。
 struct Sink {
-    tx: Mutex<Option<Sender<Job>>>,
+    tx: Mutex<Option<SyncSender<Job>>>,
+    queued_bytes: Arc<AtomicUsize>,
     thread: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 impl Drop for Sink {
@@ -162,7 +182,11 @@ impl Drop for Sink {
         // 取走 Sender 即关闭通道；写线程排空队列后退出，join 保证无丢失写入。
         self.tx.lock().unwrap().take();
         if let Some(handle) = self.thread.lock().unwrap().take() {
-            let _ = handle.join();
+            let deadline=std::time::Instant::now()+std::time::Duration::from_millis(250);
+            while !handle.is_finished() && std::time::Instant::now()<deadline {std::thread::sleep(std::time::Duration::from_millis(2));}
+            if handle.is_finished(){let _=handle.join();}
+            // A stuck filesystem must not hold shutdown forever. Normal exits
+            // explicitly await check_async before releasing their final trace.
         }
     }
 }
@@ -199,7 +223,9 @@ impl Trace {
         use std::os::unix::fs::PermissionsExt;
         file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
         let failure = Arc::new(Mutex::new(None));
-        let (tx, rx) = channel::<Job>();
+        let (tx, rx) = sync_channel::<Job>(256);
+        let queued_bytes=Arc::new(AtomicUsize::new(0));
+        let writer_bytes=queued_bytes.clone();
         let writer_failure = Arc::clone(&failure);
         let thread = std::thread::Builder::new()
             .name("trace-writer".into())
@@ -209,16 +235,23 @@ impl Trace {
                 let fd = file.as_raw_fd();
                 while let Ok(job) = rx.recv() {
                     let result = match job {
-                        Job::Write(bytes) => (|| -> std::io::Result<()> {
-                            if unsafe { libc::flock(fd, libc::LOCK_EX) } != 0 {
-                                return Err(std::io::Error::last_os_error());
+                        Job::Write(bytes) => {
+                            let result=(|| -> std::io::Result<()> {
+                            if writer_failure.lock().unwrap().is_some(){return Ok(());}
+                            lock_deadline(fd,libc::LOCK_EX)?;
+                            if file.metadata()?.len().saturating_add(bytes.len() as u64)>MAX_FILE_BYTES {
+                                unsafe{libc::flock(fd,libc::LOCK_UN);}
+                                return Err(std::io::Error::other("trace超过128 MiB上限，记录不完整"));
                             }
                             let result = file.write_all(&bytes).and_then(|_| file.flush());
                             unsafe {
                                 libc::flock(fd, libc::LOCK_UN);
                             }
                             result
-                        })(),
+                        })();
+                            writer_bytes.fetch_sub(bytes.len(),Ordering::Relaxed);
+                            result
+                        },
                         Job::Flush(ack) => {
                             let _ = ack.send(());
                             continue;
@@ -233,6 +266,7 @@ impl Trace {
         Ok(Self {
             sink: Arc::new(Sink {
                 tx: Mutex::new(Some(tx)),
+                queued_bytes,
                 thread: Mutex::new(Some(thread)),
             }),
             failure,
@@ -336,15 +370,14 @@ impl Trace {
             }
         };
         bytes.push(b'\n');
-        if self
-            .sink
-            .tx
-            .lock()
-            .unwrap()
-            .as_ref()
-            .is_none_or(|tx| tx.send(Job::Write(bytes)).is_err())
-        {
-            *self.failure.lock().unwrap() = Some("trace 写线程已退出".into());
+        let len=bytes.len();
+        if self.sink.queued_bytes.fetch_update(Ordering::Relaxed,Ordering::Relaxed,|old|old.checked_add(len).filter(|n|*n<=MAX_QUEUE_BYTES)).is_err(){
+            *self.failure.lock().unwrap()=Some("trace队列超过32 MiB，记录不完整".into());return;
+        }
+        let queued=self.sink.tx.lock().unwrap().as_ref().is_some_and(|tx|tx.try_send(Job::Write(bytes)).is_ok());
+        if !queued {
+            self.sink.queued_bytes.fetch_sub(len,Ordering::Relaxed);
+            *self.failure.lock().unwrap()=Some("trace队列已满或写线程退出，记录不完整".into());
         }
     }
     /// 等待已提交的行全部落盘（写线程串行处理，收到 ack 即完成）。
@@ -356,10 +389,10 @@ impl Trace {
             .lock()
             .unwrap()
             .as_ref()
-            .is_some_and(|tx| tx.send(Job::Flush(ack)).is_ok())
+            .is_some_and(|tx| tx.try_send(Job::Flush(ack)).is_ok())
         {
-            let _ = done.recv();
-        }
+            if done.recv_timeout(std::time::Duration::from_secs(2)).is_err(){*self.failure.lock().unwrap()=Some("trace落盘等待超时，记录不完整".into());}
+        } else {*self.failure.lock().unwrap()=Some("trace刷新队列已满，记录不完整".into());}
     }
     pub fn check(&self) -> Result<()> {
         self.flush();
@@ -367,6 +400,9 @@ impl Trace {
             anyhow::bail!("trace 写入失败：{error}");
         }
         Ok(())
+    }
+    pub async fn check_async(&self) -> Result<()> {
+        let trace=self.clone();tokio::task::spawn_blocking(move||trace.check()).await.context("trace同步线程失败")?
     }
     /// Redact over the entire wire, including credentials split across network chunks.
     pub fn wire_hex(&self, wire: &[u8]) -> String {
@@ -439,6 +475,23 @@ fn now() -> u128 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn trace_storage_bounds_and_lock_do_not_block_runtime() {
+        let dir=tempfile::tempdir().unwrap();let path=dir.path().join("trace.jsonl");let trace=Trace::open(&path,false,None).unwrap();
+        let locked=OpenOptions::new().write(true).open(&path).unwrap();assert_eq!(unsafe{libc::flock(locked.as_raw_fd(),libc::LOCK_EX)},0);
+        trace.log("test",json!({}));
+        let sync=trace.check_async();tokio::pin!(sync);
+        tokio::select!{_ = tokio::time::sleep(std::time::Duration::from_millis(10))=>{}, _ = &mut sync=>panic!("writer should still wait for lock")}
+        assert!(sync.await.is_err());unsafe{libc::flock(locked.as_raw_fd(),libc::LOCK_UN);}
+        let other=Trace::open(&dir.path().join("other.jsonl"),false,None).unwrap();
+        other.sink.queued_bytes.store(MAX_QUEUE_BYTES,Ordering::Relaxed);other.log("pressure",json!({}));
+        assert!(other.check_async().await.is_err());
+        assert_eq!(other.sink.queued_bytes.load(Ordering::Relaxed),MAX_QUEUE_BYTES);
+        let capped=dir.path().join("capped.jsonl");let file=File::create(&capped).unwrap();file.set_len(MAX_FILE_BYTES).unwrap();
+        let capped_trace=Trace::open(&capped,false,None).unwrap();capped_trace.log("over_limit",json!({}));assert!(capped_trace.check_async().await.is_err());
+        assert_eq!(std::fs::metadata(capped).unwrap().len(),MAX_FILE_BYTES);
+        println!("TRACE_STORAGE: byte-bounded queue, lock deadline, async runtime remains responsive");
+    }
     #[test]
     fn trace_lifecycle_closes_cancelled_scopes() {
         let dir=tempfile::tempdir().unwrap();let path=dir.path().join("trace.jsonl");let trace=Trace::open(&path,false,None).unwrap().workflow();
@@ -470,6 +523,11 @@ mod tests {
         std::fs::write(&path, "old run\n").unwrap();
         assert_eq!(reset_default_trace(dir.path()).unwrap(), path);
         assert_eq!(std::fs::read(&path).unwrap(), b"");
+        let archives:Vec<_>=std::fs::read_dir(dir.path().join(".r-agent/traces")).unwrap().map(|e|e.unwrap().path()).collect();
+        assert!(archives.iter().any(|p|std::fs::read(p).unwrap()==b"old run\n"));
+        println!("TRACE_STORAGE: old launch is archived, not destroyed");
+        let archive=std::fs::read_dir(dir.path().join(".r-agent/traces")).unwrap().next().unwrap().unwrap().path();
+        assert_eq!(std::fs::read_to_string(archive).unwrap(),"old run\n");
         assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
         std::fs::write(&path, "new run\n").unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "new run\n");

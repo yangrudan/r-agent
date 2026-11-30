@@ -725,7 +725,7 @@ pub async fn run(
     drop(emit); // Close the final monotonic phase span before run_end.
     if let Some(trace) = &trace {
         trace.log("run_end",json!({"cancelled":cancelled,"error":error,"pending":pending.len(),"history_messages":history.len()}));
-        if let Err(trace_error) = trace.check() {
+        if let Err(trace_error) = trace.check_async().await {
             error = Some(format!("{trace_error:#}"));
         }
     }
@@ -826,7 +826,7 @@ async fn inner(
     'decision: for step in 1..=config.max_steps {
         if let Some(trace) = &config.trace {
             trace.set_step(step);
-            trace.check()?;
+            trace.check_async().await?;
         }
         while let Ok(control) = controls.try_recv() {
             match control {
