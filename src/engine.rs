@@ -39,9 +39,10 @@ pub async fn run(
         Ok(trace) => trace,
         Err(error) => { let _=tx.send(Event::NodeDone(run_id,"workflow".into(),String::new(),Some(format!("{error:#}"))));let _=tx.send(Event::Done(run_id));return; }
     };
+    let mut lifecycle=crate::trace::Lifecycle::start(workflow_trace.clone(),"workflow",serde_json::json!({"resume":previous.is_some(),"nodes":plan.nodes.iter().map(|n|serde_json::json!({"id":n.id,"depends_on":n.depends_on})).collect::<Vec<_>>()}));
     if let Err(error) = plan.apply_policy(&configs[0].required_node_checks).and_then(|_| plan.validate_executable()) {
         let _ = tx.send(Event::NodeDone(run_id, "workflow".into(), String::new(), Some(format!("{error:#}"))));
-        let _ = tx.send(Event::Done(run_id)); return;
+        let _ = tx.send(Event::Done(run_id)); lifecycle.finish(serde_json::json!({"status":"failed","reason":"startup_or_persistence_error"})); return;
     }
     if let Some(saved) = &previous {
         let unsafe_state = saved.nodes.iter().any(|(id, entry)| {
@@ -50,13 +51,14 @@ pub async fn run(
         });
         if unsafe_state || saved.schema_version != crate::node_state::PROGRESS_SCHEMA || serde_json::to_value(&saved.plan).ok() != serde_json::to_value(&plan).ok() {
             let _ = tx.send(Event::NodeDone(run_id, "workflow".into(), String::new(), Some("恢复状态版本、节点状态或冻结计划不匹配；运行中状态须先对账，不能用旧总结代替结构化状态".into())));
-            let _ = tx.send(Event::Done(run_id)); return;
+            let _ = tx.send(Event::Done(run_id)); lifecycle.finish(serde_json::json!({"status":"failed","reason":"startup_or_persistence_error"})); return;
         }
     }
+    if let Some(t)=&workflow_trace {t.value_event("plan_loaded",serde_json::json!({"resume":previous.is_some()}),serde_json::to_value(&plan).expect("serializable plan"));}
     let root = configs[0].workspace.clone();
     let verification_sandbox = match crate::tools::Sandbox::new(&configs[0]) {
         Ok(sandbox) => sandbox,
-        Err(error) => { let _ = tx.send(Event::NodeDone(run_id, "workflow".into(), String::new(), Some(format!("{error:#}")))); let _ = tx.send(Event::Done(run_id)); return; }
+        Err(error) => { let _ = tx.send(Event::NodeDone(run_id, "workflow".into(), String::new(), Some(format!("{error:#}")))); let _ = tx.send(Event::Done(run_id)); lifecycle.finish(serde_json::json!({"status":"failed","reason":"startup_or_persistence_error"})); return; }
     };
     let shared_budget = configs[0].budget.clone();
     shared_budget.deadline(configs[0].task_timeout);
@@ -64,7 +66,7 @@ pub async fn run(
     if let Err(error) = progress.save(&root) {
         let _ = tx.send(Event::NodeDone(run_id, "workflow".into(), String::new(), Some(format!("保存进度失败：{error}"))));
         let _ = tx.send(Event::Done(run_id));
-        return;
+        lifecycle.finish(serde_json::json!({"status":"failed","reason":"startup_or_persistence_error"})); return;
     }
     // Revalidate persisted success before permitting any resumed dependent work.
     for node in &plan.nodes {
@@ -88,6 +90,8 @@ pub async fn run(
     let mut attempts: HashMap<String, u8> = HashMap::new();
     let mut running = tokio::task::JoinSet::new();
     let mut next_model = 0usize;
+    let mut ready=HashSet::new();
+    let mut attempt_times=HashMap::new();
     'schedule: while done.len() < plan.nodes.len() {
         if !*cancelled.borrow() {
             for node in &plan.nodes {
@@ -105,6 +109,7 @@ pub async fn run(
                 if node.depends_on.iter().any(|dep| done.get(dep).is_some_and(|r| r.is_err())) {
                     let message = "依赖节点失败，未执行".to_owned();
                     done.insert(node.id.clone(), Err(message.clone()));
+                    if let Some(t)=&workflow_trace {t.node_event(&node.id,0,"node_finished",serde_json::json!({"state":"blocked","reason":"dependency_failed","dependencies":node.depends_on}));}
                     progress.nodes.insert(node.id.clone(), crate::workflow::NodeProgress { state: "blocked".into(), result: Some(message.clone()), model: None, verification: None, data: None });
                     if let Err(error) = progress.save(&root) {
                         let _ = tx.send(Event::NodeDone(run_id, "workflow".into(), String::new(), Some(format!("保存阻塞状态失败：{error}"))));
@@ -114,7 +119,11 @@ pub async fn run(
                     continue;
                 }
                 if !node.depends_on.iter().all(|dep| done.get(dep).is_some_and(|r| r.is_ok())) { continue; }
-                if running.len() >= configs.len() { break; }
+                if ready.insert(node.id.clone()) {if let Some(t)=&workflow_trace {t.node_event(&node.id,0,"node_ready",serde_json::json!({"dependencies":node.depends_on}));}}
+                if running.len() >= configs.len() {
+                    if let Some(t)=&workflow_trace {t.node_event(&node.id,0,"node_waiting",serde_json::json!({"reason":"worker_capacity"}));}
+                    break;
+                }
                 let mut config = configs[next_model % configs.len()].clone();
                 config.workspace = root.clone();
                 config.autopilot = true;
@@ -126,6 +135,8 @@ pub async fn run(
                 let node_id = node.id.clone();
                 let count = attempts.entry(node_id.clone()).or_insert(0); *count += 1;
                 config.trace = workflow_trace.as_ref().map(|t| t.node_attempt(&node_id, *count, config.api_key.clone()));
+                attempt_times.insert(node.id.clone(),std::time::Instant::now());
+                if let Some(t)=&config.trace {t.log("node_started",serde_json::json!({"model":config.model,"attempt":*count}));}
                 let (input_state, input_versions) = match crate::node_state::inputs(node, &plan, &progress, &verification_sandbox) {
                     Ok(value) => value,
                     Err(error) => {
@@ -151,7 +162,7 @@ pub async fn run(
                 if let Err(error) = progress.save(&root) {
                     let _ = tx.send(Event::NodeDone(run_id, node_id, String::new(), Some(format!("保存进度失败：{error}"))));
                     let _ = tx.send(Event::Done(run_id));
-                    return;
+                    lifecycle.finish(serde_json::json!({"status":"failed","reason":"startup_or_persistence_error"})); return;
                 }
                 started.insert(node_id.clone());
                 running.spawn(async move {
@@ -203,6 +214,7 @@ pub async fn run(
                 let explicit_block = error.as_deref().is_some_and(|message| message.starts_with("节点受阻："));
                 if error.is_some() && !explicit_block && !*cancelled.borrow() && !had_side_effect && attempts.get(&node).copied().unwrap_or(0) < 2 {
                     started.remove(&node);
+                    if let Some(t)=&workflow_trace {t.node_event(&node,attempts[&node],"node_retry_scheduled",serde_json::json!({"error":error,"delay_ms":1000}));}
                     progress.nodes.insert(node.clone(), crate::workflow::NodeProgress { state: "retrying".into(), result: error, model: None, verification: None, data: None });
                     if let Err(save_error) = progress.save(&root) {
                         let _ = tx.send(Event::NodeDone(run_id, node, String::new(), Some(format!("保存重试状态失败：{save_error}"))));
@@ -224,6 +236,7 @@ pub async fn run(
                         t.node_attempt(&node,attempts.get(&node).copied().unwrap_or(0),configs[0].api_key.clone()).value_event("outputs_committed",serde_json::json!({"output_contract":state.output_contract,"fingerprints":state.fingerprints,"dependency_versions":state.dependencies}),serde_json::json!(state.outputs));
                     }
                 }
+                if let Some(t)=&workflow_trace {t.node_event(&node,attempts[&node],"node_finished",serde_json::json!({"state":state,"error":error,"duration_ms":attempt_times.get(&node).map(|at|at.elapsed().as_millis())}));}
                 let _ = tx.send(Event::NodeDone(run_id, node.clone(), answer.clone(), error.clone()));
                 done.insert(node, error.map_or(Ok(()), Err));
             }
@@ -238,6 +251,7 @@ pub async fn run(
         if !done.contains_key(&node.id) && !started.contains(&node.id) {
             let message = if *cancelled.borrow() { "用户停止，未执行" } else { "依赖未完成，未执行" };
             progress.nodes.insert(node.id.clone(), crate::workflow::NodeProgress { state: "stopped".into(), result: Some(message.into()), model: None, verification: None, data: None });
+            if let Some(t)=&workflow_trace {t.node_event(&node.id,0,"node_finished",serde_json::json!({"state":"stopped","reason":message}));}
             let _ = tx.send(Event::NodeDone(run_id, node.id.clone(), String::new(), Some(message.into())));
         }
     }
@@ -255,6 +269,9 @@ pub async fn run(
     if let Err(error) = progress.save(&root) {
         let _ = tx.send(Event::NodeDone(run_id, "workflow".into(), String::new(), Some(format!("保存最终进度失败：{error}"))));
     }
+    let states:std::collections::BTreeMap<_,_>=progress.nodes.iter().map(|(id,n)|(id.clone(),n.state.clone())).collect();
+    lifecycle.finish(serde_json::json!({"status":if *cancelled.borrow(){"cancelled"}else if states.values().all(|s|s=="succeeded"){"succeeded"}else{"failed"},"nodes":states}));
+    if let Some(t)=&workflow_trace {let _=t.check();}
     let _ = tx.send(Event::Done(run_id));
 }
 
@@ -455,12 +472,17 @@ mod structured_tests {
         let trace_rows: Vec<Value> = std::fs::read_to_string(config.trace_file.as_ref().unwrap()).unwrap().lines().map(|s|serde_json::from_str(s).unwrap()).collect();
         let workflows: std::collections::HashSet<_> = trace_rows.iter().map(|r|r["workflow_id"].as_str().unwrap()).collect();
         assert_eq!(workflows.len(),1);
-        let nodes: std::collections::HashSet<_> = trace_rows.iter().map(|r|r["node_id"].as_str().unwrap()).collect();
+        let nodes: std::collections::HashSet<_> = trace_rows.iter().filter_map(|r|r["node_id"].as_str()).collect();
         assert_eq!(nodes.len(),4);
-        assert!(trace_rows.iter().all(|r|r["attempt_id"].is_string()));
+        assert!(trace_rows.iter().filter(|r|r["node_id"].is_string()).all(|r|r["attempt_id"].is_string()));
         assert_eq!(trace_rows_count(&trace_rows, "inputs_bound"),4);
         assert_eq!(trace_rows_count(&trace_rows, "outputs_committed"),4);
         assert!(trace_rows.iter().filter(|r|r["event"]=="inputs_bound" || r["event"]=="outputs_committed").all(|r|r["data"].get("values").is_none() && r["data"]["value_digest"].is_string()));
+        assert_eq!(trace_rows_count(&trace_rows,"workflow_started"),1);
+        assert_eq!(trace_rows_count(&trace_rows,"workflow_finished"),1);
+        assert_eq!(trace_rows_count(&trace_rows,"node_ready"),4);
+        assert_eq!(trace_rows_count(&trace_rows,"node_finished"),4);
+        println!("TRACE_LIFECYCLE: workflow start/end, 4 ready/start/end nodes, resume and invalidation");
         println!("TRACE_DATA: 4 bindings, 4 committed outputs, typed contracts and versions, no metadata body leakage");
         println!("TRACE_HIERARCHY: 4 DAG nodes, isolated attempts, one workflow");
         let saved=crate::workflow::Progress::load(root.path()).unwrap().unwrap();

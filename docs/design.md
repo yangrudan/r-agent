@@ -451,3 +451,7 @@ Trace v3 增加 workflow_id、node_id、attempt_id、span_id 和 parent_span_id�
 ### Trace 改进3：结构化数据因果（2026-11-30）
 
 inputs_bound记录输入绑定、上游版本和数据摘要；outputs_committed仅在验收及进度保存成功后记录输出合同与指纹。业务值仅正文模式记录，元数据模式保留SHA256。恢复、调度和最终复验记录dependency_invalidated及影响节点。w3:pA四节点验证得到4次绑定、4次提交及祖先变更后的4次失效；保留 /tmp/r-agent-trace-step3/structured.trace.jsonl。
+
+### Trace 改进4：整图生命周期（2026-11-30）
+
+记录planning_started/finished、plan_created、workflow_started/finished、node_ready/waiting/started/finished、重试和resume_skipped；取消或scope异常退出由RAII结束事件标记interrupted。Perfetto按Workflow分组、节点分泳道，保留层级关联。w3:pA验证整图结束、四节点生命周期、恢复和取消作用域；证据 /tmp/r-agent-trace-step4/structured.trace.jsonl。

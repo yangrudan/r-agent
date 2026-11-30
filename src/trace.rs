@@ -79,8 +79,10 @@ pub fn export_perfetto(input: &Path, output: &Path) -> Result<()> {
     let origin = rows.iter().filter_map(|r| r["ts_ms"].as_u64()).min().unwrap_or(0);
     let mut runs = std::collections::HashMap::<String, usize>::new();
     let mut events = Vec::new();
+    let mut lanes = std::collections::HashMap::<(usize,String),usize>::new();
     for row in &rows {
         let Some(run_id) = row["run_id"].as_str() else { continue };
+        let run_id=row["workflow_id"].as_str().unwrap_or(run_id);
         let pid = if let Some(pid) = runs.get(run_id) { *pid } else {
             let pid = runs.len() + 1;
             runs.insert(run_id.to_owned(), pid);
@@ -97,10 +99,20 @@ pub fn export_perfetto(input: &Path, output: &Path) -> Result<()> {
             "phase_end" => 1,
             "model_request" | "model_response" | "model_selected" | "response_headers" => 2,
             "parser_error" | "parser_decision" => 3,
-            "approval_requested" | "approval_decision" | "approval_closed" | "tool_result" => 4,
+            "approval_requested" | "approval_decision" | "approval_closed" | "tool_result" | "tool_output" => 4,
+            name if name.starts_with("verification_") || name.starts_with("outputs_verification_") => 6,
             _ => 5,
         };
+        let tid=if let Some(node)=row["node_id"].as_str() {
+            let key=(pid,node.to_owned());let next=lanes.len()+1;
+            let lane=*lanes.entry(key).or_insert(next);
+            let tid=lane*10+tid;
+            events.push(json!({"ph":"M","name":"thread_name","pid":pid,"tid":tid,"args":{"name":format!("{node} / lane {}",tid%10)}}));
+            tid
+        } else {tid};
         let args = json!({
+            "workflow_id":row["workflow_id"],"node_id":row["node_id"],"attempt_id":row["attempt_id"],
+            "span_id":row["span_id"],"parent_span_id":row["parent_span_id"],
             "step":step,
             "request_id":row["request_id"],
             "tool_call_id":row["tool_call_id"],
@@ -401,6 +413,22 @@ impl Trace {
         }
     }
 }
+/// Terminal lifecycle event is emitted even when a future is cancelled or panics.
+pub struct Lifecycle { trace: Option<Trace>, kind: &'static str, started: std::time::Instant, finished: bool }
+impl Lifecycle {
+    pub fn start(trace: Option<Trace>, kind: &'static str, data: Value) -> Self {
+        if let Some(t)=&trace {t.log(&format!("{kind}_started"),data);}
+        Self {trace,kind,started:std::time::Instant::now(),finished:false}
+    }
+    pub fn finish(&mut self, mut data: Value) {
+        if self.finished{return;}
+        self.finished=true;
+        data["duration_ms"]=json!(self.started.elapsed().as_millis());
+        if let Some(t)=&self.trace {t.log(&format!("{}_finished",self.kind),data);}
+    }
+}
+impl Drop for Lifecycle {fn drop(&mut self){self.finish(json!({"status":"interrupted","reason":"scope_dropped"}));}}
+
 fn now() -> u128 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -411,6 +439,14 @@ fn now() -> u128 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn trace_lifecycle_closes_cancelled_scopes() {
+        let dir=tempfile::tempdir().unwrap();let path=dir.path().join("trace.jsonl");let trace=Trace::open(&path,false,None).unwrap().workflow();
+        {let _scope=Lifecycle::start(Some(trace.clone()),"planning",json!({}));}
+        trace.check().unwrap();let rows:Vec<Value>=std::fs::read_to_string(path).unwrap().lines().map(|s|serde_json::from_str(s).unwrap()).collect();
+        assert_eq!(rows[1]["event"],"planning_finished");assert_eq!(rows[1]["data"]["status"],"interrupted");
+        println!("TRACE_LIFECYCLE: dropped planning closes as interrupted");
+    }
     #[test]
     fn trace_hierarchy_isolates_parallel_nodes_and_attempts() {
         let dir=tempfile::tempdir().unwrap(); let path=dir.path().join("trace.jsonl");

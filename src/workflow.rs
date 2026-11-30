@@ -100,6 +100,20 @@ impl Plan {
 }
 
 pub async fn create(config: &Config, task: &str) -> Result<Plan> {
+    let mut local=config.clone();
+    local.trace=config.trace_file.as_ref().map(|p|crate::trace::Trace::open(p,config.trace_content,config.api_key.clone()).map(crate::trace::Trace::workflow)).transpose()?;
+    let mut lifecycle=crate::trace::Lifecycle::start(local.trace.clone(),"planning",serde_json::json!({"task_bytes":task.len()}));
+    let result=create_impl(&local,task).await;
+    let mut data=serde_json::json!({"status":if result.is_ok(){"succeeded"}else{"failed"}});
+    if let Err(error)=&result {data["error"]=serde_json::json!(format!("{error:#}"));}
+    if let Ok(plan)=&result {
+        if let Some(t)=&local.trace {t.value_event("plan_created",serde_json::json!({"nodes":plan.nodes.len()}),serde_json::to_value(plan)?);}
+    }
+    lifecycle.finish(data);
+    if let Some(t)=&local.trace {t.check()?;}
+    result
+}
+async fn create_impl(config: &Config, task: &str) -> Result<Plan> {
     let mut messages = vec![
         Message::System(r#"你是任务规划器。只输出一个 JSON 对象：{"goal":"...","nodes":[{"id":"n1","task":"具体任务","kind":"observe","depends_on":[],"acceptance":[{"type":"read","path":"SPEC.md"}]}]}。ID 只能用 ASCII 字母、数字和下划线；最多20节点。每节点必须有1-16个冻结验收项，路径仅工作区相对路径，不含 .git 或 .r-agent。每节点 kind 必须为 observe（只读观察）、artifact（文件交付）、run（实际运行）。artifact 必须有 file 或 json 验收；JSON数据优先使用json验收字段类型和值，不要用file.contains匹配包含空白格式假设的序列化JSON片段。run 必须有 command 验收，observe 只能用 read。支持四种验收：json（path,pointer,equals；解析交付 JSON 并按类型比较实际值），read（path；要求节点真实读取）；file（path,contains 非空字符串数组；要求交付文件存在并包含所有内容）；command（command 原样命令,inputs 非空文件/目录列表,output_contains 字符串数组,min_tests 可选整数）。编写代码/测试/文档节点必须用 file 验收交付物，不能只验收 read。纯调研节点使用 read。运行节点使用 command；inputs 声明影响结果的代码/测试/数据路径，不能漏掉测试目录。python3 -m unittest 使用 min_tests>=1 和 output_contains:["OK"]；其他命令用有意义的 output_contains。文件验收内容断言必须来自任务目标，禁止以 TODO 或占位文本作为完成条件。验收项不是待执行工具调用，不要在规划时执行。接口确定后可并发编写实现和测试，最后验证节点必须依赖相关实现和测试节点完成。节点间使用结构化状态，不传递自然语言总结。可选 outputs 为具名输出对象，例如 {"total":{"path":"report.json","pointer":"/total","value_type":"number"}}；执行器从实际JSON文件提取，不能在最终回答里虚构输出。可选 inputs 为输入绑定，例如 {"amount":{"node":"producer","output":"total","value_type":"number"}}，producer必须是直接depends_on依赖，类型与其输出声明一致。类型支持 string,number,integer,boolean,object,array,null；下游需要上游计算值或调研字段时必须声明 outputs/inputs，禁止只在task或最终总结中描述要传递的数据。没有业务数据时使用空对象。需要传值的生产节点必须先产出相应JSON文件；文件仍需适当验收，观察节点只能从已有JSON读取。不要输出 markdown。"#.into()).to_wire(),
         Message::User(task.into()).to_wire(),
