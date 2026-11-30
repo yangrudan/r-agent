@@ -267,6 +267,15 @@ impl Trace {
         child.span_override=Some((format!("{}:{name}",self.run_id),parent));
         child
     }
+    pub fn node_event(&self, node: &str, attempt: u8, event: &str, data: Value) {
+        self.node_attempt(node, attempt, self.key.clone()).log(event, data);
+    }
+    pub fn value_event(&self, event: &str, mut metadata: Value, value: Value) {
+        use sha2::{Digest, Sha256};
+        metadata["value_digest"]=json!(format!("{:x}",Sha256::digest(value.to_string().as_bytes())));
+        if self.content_enabled() { metadata["values"]=value; }
+        self.log(event,metadata);
+    }
     pub fn set_step(&self, step: u64) {
         *self.scope.lock().unwrap() = Scope {
             step,

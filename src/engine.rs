@@ -68,11 +68,11 @@ pub async fn run(
     }
     // Revalidate persisted success before permitting any resumed dependent work.
     for node in &plan.nodes {
-        let validity = crate::node_state::validate_success(&node.id, &plan, &progress, &verification_sandbox).is_ok();
+        let validity = crate::node_state::validate_success(&node.id, &plan, &progress, &verification_sandbox);
         if let Some(saved) = progress.nodes.get_mut(&node.id) {
             if saved.state == "succeeded" {
-                let valid = validity;
-                if !valid {
+                if let Err(failure) = validity {
+                    if let Some(t)=&workflow_trace { t.node_event(&node.id,0,"dependency_invalidated",serde_json::json!({"stage":"resume","reason":"receipt_or_output_changed","error":format!("{failure:#}")})); }
                     let error="节点验收证据缺失或文件已变化，请核实后重新规划".to_owned();
                     saved.state="needs_review".into();saved.result=Some(error.clone());
                     let _=tx.send(Event::NodeDone(run_id,node.id.clone(),String::new(),Some(error)));
@@ -96,6 +96,7 @@ pub async fn run(
                     if done.get(dependency).is_some_and(|r| r.is_ok())
                         && crate::node_state::validate_success(dependency, &plan, &progress, &verification_sandbox).is_err() {
                             let error = "依赖节点验收或结构化状态已失效".to_owned();
+                            if let Some(t)=&workflow_trace { t.node_event(dependency,0,"dependency_invalidated",serde_json::json!({"stage":"schedule","affected_node":node.id,"reason":"receipt_or_output_changed"})); }
                             if let Some(saved) = progress.nodes.get_mut(dependency) { saved.state = "needs_review".into(); saved.result = Some(error.clone()); }
                             done.insert(dependency.clone(), Err(error.clone()));
                             let _ = tx.send(Event::NodeDone(run_id, dependency.clone(), String::new(), Some(error)));
@@ -135,6 +136,9 @@ pub async fn run(
                         continue;
                     }
                 };
+                if let Some(t)=&config.trace {
+                    t.value_event("inputs_bound",serde_json::json!({"bindings":node.inputs,"dependency_versions":input_versions}),input_state["bindings"].clone());
+                }
                 let prompt = serde_json::json!({
                     "workflow_goal":plan.goal,
                     "node":{"id":node.id,"task":node.task,"kind":node.kind,"acceptance":node.acceptance,"outputs":node.outputs},
@@ -215,6 +219,11 @@ pub async fn run(
                     let _ = tx.send(Event::NodeDone(run_id, "workflow".into(), String::new(), Some(format!("保存进度失败：{save_error}"))));
                     break;
                 }
+                if error.is_none() {
+                    if let (Some(t),Some(state))=(&workflow_trace,progress.nodes[&node].data.as_ref()) {
+                        t.node_attempt(&node,attempts.get(&node).copied().unwrap_or(0),configs[0].api_key.clone()).value_event("outputs_committed",serde_json::json!({"output_contract":state.output_contract,"fingerprints":state.fingerprints,"dependency_versions":state.dependencies}),serde_json::json!(state.outputs));
+                    }
+                }
                 let _ = tx.send(Event::NodeDone(run_id, node.clone(), answer.clone(), error.clone()));
                 done.insert(node, error.map_or(Ok(()), Err));
             }
@@ -236,6 +245,7 @@ pub async fn run(
         let valid = crate::node_state::validate_success(&node.id, &plan, &progress, &verification_sandbox).is_ok();
         if let Some(saved) = progress.nodes.get_mut(&node.id) {
             if saved.state == "succeeded" && !valid {
+                if let Some(t)=&workflow_trace { t.node_event(&node.id,0,"dependency_invalidated",serde_json::json!({"stage":"final","reason":"receipt_or_output_changed"})); }
                 saved.state = "needs_review".into();
                 let error = "后续变更使节点验收证据失效，请重新验证".to_owned(); saved.result = Some(error.clone());
                 let _ = tx.send(Event::NodeDone(run_id, node.id.clone(), String::new(), Some(error)));
@@ -362,6 +372,8 @@ mod structured_tests {
     use std::sync::{Arc, Mutex};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    fn trace_rows_count(rows: &[Value], event: &str) -> usize { rows.iter().filter(|r|r["event"]==event).count() }
+
     #[tokio::test]
     async fn rejects_unsafe_resume_before_any_model_or_disk_write() {
         let root = tempfile::tempdir().unwrap();
@@ -446,6 +458,10 @@ mod structured_tests {
         let nodes: std::collections::HashSet<_> = trace_rows.iter().map(|r|r["node_id"].as_str().unwrap()).collect();
         assert_eq!(nodes.len(),4);
         assert!(trace_rows.iter().all(|r|r["attempt_id"].is_string()));
+        assert_eq!(trace_rows_count(&trace_rows, "inputs_bound"),4);
+        assert_eq!(trace_rows_count(&trace_rows, "outputs_committed"),4);
+        assert!(trace_rows.iter().filter(|r|r["event"]=="inputs_bound" || r["event"]=="outputs_committed").all(|r|r["data"].get("values").is_none() && r["data"]["value_digest"].is_string()));
+        println!("TRACE_DATA: 4 bindings, 4 committed outputs, typed contracts and versions, no metadata body leakage");
         println!("TRACE_HIERARCHY: 4 DAG nodes, isolated attempts, one workflow");
         let saved=crate::workflow::Progress::load(root.path()).unwrap().unwrap();
         assert_eq!(saved.schema_version,crate::node_state::PROGRESS_SCHEMA);
@@ -473,6 +489,12 @@ mod structured_tests {
         while let Ok(event)=rx.try_recv(){assert!(!matches!(event,Event::Agent(..)),"stale data must block before any model call");}
         let stale=crate::workflow::Progress::load(root.path()).unwrap().unwrap();
         assert!(stale.nodes.values().all(|n|n.state=="needs_review"));
+        if let Ok(directory)=std::env::var("R_AGENT_TRACE_EVAL_DIR") {
+            std::fs::create_dir_all(&directory).unwrap();
+            std::fs::copy(root.path().join("structured.trace.jsonl"),std::path::Path::new(&directory).join("structured.trace.jsonl")).unwrap();
+            println!("TRACE_ARTIFACT: {directory}/structured.trace.jsonl");
+        }
+
 
     }
 }
