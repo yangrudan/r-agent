@@ -12,6 +12,7 @@ pub enum Failure {
     Deadline,
 }
 impl Failure {
+    pub fn code(self)-> &'static str {match self {Self::Empty=>"empty",Self::ThinkingExhausted=>"thinking_exhausted",Self::Truncated=>"truncated",Self::Anomalous=>"anomalous",Self::Deadline=>"deadline"}}
     pub fn label(self) -> &'static str {
         match self {
             Self::Empty => "空正文",

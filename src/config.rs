@@ -92,6 +92,8 @@ pub struct Config {
     pub trace_content: bool,
     #[arg(skip)]
     pub trace: Option<crate::trace::Trace>,
+    #[arg(skip)]
+    pub trace_execution: serde_json::Value,
     /// 离线回放详细 trace 中的一次响应（不联网、不执行工具）
     #[arg(long, conflicts_with_all=["prompt", "trace_file"])]
     pub replay: Option<std::path::PathBuf>,

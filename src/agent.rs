@@ -794,17 +794,24 @@ fn recover_generation(
     state: &mut LoopState, emit: &mut impl FnMut(Event),
 ) -> Result<()> {
     emit(Event::Reset);
-    budget.recover(failure)?;
+    if let Err(error)=budget.recover(failure) {
+        if let Some(t)=&config.trace {t.log("generation_recovery",json!({"failure":failure.code(),"action":"stop","error":format!("{error:#}")}));}
+        return Err(error);
+    }
     if failure.needs_switch() {
         rejected.insert(current.to_owned());
         let next = next_healthy_model(config, rejected);
-        let Some(next) = next else { bail!("恢复止损：{}；没有尚未失败的备用模型，禁止重复请求异常模型", failure.label()); };
+        let Some(next) = next else {
+            if let Some(t)=&config.trace {t.log("generation_recovery",json!({"failure":failure.code(),"action":"stop","reason":"no_healthy_model"}));}
+            bail!("恢复止损：{}；没有尚未失败的备用模型，禁止重复请求异常模型", failure.label());
+        };
         state.protocol_fallback = true;
         state.recovery_model = Some(next.clone());
         emit(Event::Status(format!("{}；切换模型 {next}，恢复 {}/2，剩余 {} 秒；不增加输出预算", failure.label(), budget.attempts, budget.remaining().as_secs())));
     } else {
         emit(Event::Status(format!("{}；压缩上下文并重写完整短答，恢复 {}/2；不增加输出预算", failure.label(), budget.attempts)));
     }
+    if let Some(t)=&config.trace {t.log("generation_recovery",json!({"failure":failure.code(),"action":if failure.needs_switch(){"switch_model"}else{"short_rewrite"},"current_model":current,"next_model":state.recovery_model,"attempt":budget.attempts}));}
     state.inference_retries = budget.attempts;
     Ok(())
 }
@@ -884,6 +891,7 @@ async fn inner(
         let mut visible = false;
         let mut preview_sent = 0;
         let mut actual_model = request_config.model.clone();
+        request_config.trace_execution=json!({"protocol_repairs":state.repairs,"generation_retries":state.inference_retries,"recovery_attempts":recovery_budget.attempts,"source_required":source_required,"must_retry_tool":state.must_retry_tool});
         let request_started = std::time::Instant::now();
         let mut abnormal = false;
         let result = {
@@ -1081,6 +1089,7 @@ async fn inner(
                         .context("协议恢复止损：没有尚未失败的备用模型")?;
                     recovery_budget.recover(crate::recovery::Failure::Anomalous)?;
                     state.protocol_fallback = true;
+                    if let Some(t)=&config.trace {t.log("protocol_recovery",json!({"failure":"protocol","action":"switch_model","from":actual_model,"to":next}));}
                     state.recovery_model = Some(next);
                 }
                 // The invalid call is recorded in the trace when content capture is enabled.
