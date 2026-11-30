@@ -172,7 +172,7 @@ pub async fn stream(
         let mut data = json!({"model":config.model,"endpoint":config.endpoint()?.to_string(),"messages":messages.len(),"request_bytes":serde_json::to_vec(messages)?.len(),"max_tokens":config.max_tokens});
         data["execution_context"]=config.trace_execution.clone();
         if trace.content_enabled() {
-            data["execution_contract"]=json!({"autopilot":config.autopilot,"acceptance":config.node_checks,"outputs":config.node_outputs});
+            data["execution_contract"]=json!({"autopilot":config.autopilot,"acceptance":config.node_checks,"outputs":config.node_outputs,"review":config.review});
             data["conversation"] = json!(messages);
         }
         trace.log("model_request", data);

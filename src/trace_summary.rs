@@ -273,6 +273,9 @@ pub fn inspect(path: &Path) -> Result<Summary> {
                     entry.checks_failed += 1;
                     entry.failures.insert("verification_failed".into());
                 }
+                "review_verification_failed" => {
+                    entry.failures.insert("review_contract_failed".into());
+                }
                 "outputs_verification_failed" => {
                     entry.failures.insert("output_contract_failed".into());
                 }

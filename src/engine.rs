@@ -39,7 +39,7 @@ pub async fn run(
         Ok(trace) => trace,
         Err(error) => { let _=tx.send(Event::NodeDone(run_id,"workflow".into(),String::new(),Some(format!("{error:#}"))));let _=tx.send(Event::Done(run_id));return; }
     };
-    let mut lifecycle=crate::trace::Lifecycle::start(workflow_trace.clone(),"workflow",serde_json::json!({"resume":previous.is_some(),"nodes":plan.nodes.iter().map(|n|serde_json::json!({"id":n.id,"depends_on":n.depends_on})).collect::<Vec<_>>()}));
+    let mut lifecycle=crate::trace::Lifecycle::start(workflow_trace.clone(),"workflow",serde_json::json!({"resume":previous.is_some(),"mode":if plan.nodes.iter().any(|n|n.review.is_some()){"review"}else{"plan"},"nodes":plan.nodes.iter().map(|n|serde_json::json!({"id":n.id,"depends_on":n.depends_on})).collect::<Vec<_>>()}));
     if let Err(error) = plan.apply_policy(&configs[0].required_node_checks).and_then(|_| plan.validate_executable()) {
         let _ = tx.send(Event::NodeDone(run_id, "workflow".into(), String::new(), Some(format!("{error:#}"))));
         let _ = tx.send(Event::Done(run_id)); lifecycle.finish(serde_json::json!({"status":"failed","reason":"startup_or_persistence_error"})); return;
@@ -61,7 +61,10 @@ pub async fn run(
         Ok(sandbox) => sandbox,
         Err(error) => { let _ = tx.send(Event::NodeDone(run_id, "workflow".into(), String::new(), Some(format!("{error:#}")))); let _ = tx.send(Event::Done(run_id)); lifecycle.finish(serde_json::json!({"status":"failed","reason":"startup_or_persistence_error"})); return; }
     };
-    let shared_budget = configs[0].budget.clone();
+    let shared_budget = if previous.is_none() && plan.nodes.iter().any(|n| n.review.is_some()) {
+        Default::default()
+    } else { configs[0].budget.clone()
+    };
     shared_budget.deadline(configs[0].task_timeout);
     let mut progress = previous.unwrap_or_else(|| crate::workflow::Progress { plan: plan.clone(), nodes: HashMap::new(), schema_version: crate::node_state::PROGRESS_SCHEMA });
     if let Err(error) = progress.save(&root) {
@@ -131,6 +134,11 @@ pub async fn run(
                 config.autopilot = true;
                 config.node_checks = node.acceptance.clone();
                 config.node_outputs = node.outputs.clone();
+                config.review = node.review.clone();
+                if config.review.is_some() {
+                    config.mcp_config = None;
+                    config.web_search = None;
+                }
                 config.budget = shared_budget.clone();
                 config.derived_input = true;
                 next_model += 1;
@@ -168,7 +176,28 @@ pub async fn run(
                 }
                 started.insert(node_id.clone());
                 running.spawn(async move {
-                    let initial = vec![Message::tool_result("dag_inputs", crate::message::ToolOutcome::Success(input_state))];
+                    let mut initial = vec![Message::tool_result("dag_inputs", crate::message::ToolOutcome::Success(input_state))];
+                    if config.review.is_some() {
+                        let reader = config.clone();
+                        match tokio::task::spawn_blocking(move || crate::review::prefetch(&reader))
+                            .await
+                        {
+                            Ok(Ok(history)) => initial.extend(history),
+                            error => {
+                                return (
+                                    node_id,
+                                    agent::Outcome {
+                                        history: initial,
+                                        error: Some(format!("审查源码预读失败：{error:?}")),
+                                        cancelled: false,
+                                        pending: vec![],
+                                    },
+                                    input_versions,
+                                    config.trace.clone(),
+                                )
+                            }
+                        }
+                    }
                     let attempt_trace = config.trace.clone();
                     let outcome = agent::run(config, initial, prompt, control_rx, |event| {
                         let _ = task_tx.send(Event::Agent(run_id, node_id.clone(), event));
@@ -197,6 +226,15 @@ pub async fn run(
                     let checked = async {
                         let _guard = crate::tools::mutation_lock(&root).await?;
                         if *cancelled.borrow() { anyhow::bail!("验收被取消"); }
+                        if let Some(review) = &current_node.review {
+                            crate::review::evaluate_traced(
+                                review,
+                                &verification_sandbox,
+                                &outcome.history,
+                                attempt_trace.as_ref(),
+                                "executor",
+                            )?;
+                        }
                         let receipt = crate::verification::evaluate_traced(contract, &verification_sandbox, &outcome.history, attempt_trace.as_ref(), "executor")?;
                         let (_, versions) = crate::node_state::inputs(current_node, &plan, &progress, &verification_sandbox)?;
                         if versions != input_versions { anyhow::bail!("节点执行期间上游结构化状态发生变化"); }
@@ -211,7 +249,7 @@ pub async fn run(
                     }
                 }
                 let had_side_effect = outcome.history.iter().any(|message| matches!(message,
-                    Message::ToolResult { name, .. } if matches!(name.as_str(), "write_file" | "edit_file" | "execute_shell" | "mcp_call")
+                    Message::ToolResult { name, .. } if matches!(name.as_str(), "write_file" | "edit_file" | "submit_review" | "execute_shell" | "mcp_call")
                 ));
                 let explicit_block = error.as_deref().is_some_and(|message| message.starts_with("节点受阻："));
                 if error.is_some() && !explicit_block && !*cancelled.borrow() && !had_side_effect && attempts.get(&node).copied().unwrap_or(0) < 2 {
@@ -239,6 +277,19 @@ pub async fn run(
                     }
                 }
                 if let Some(t)=&workflow_trace {t.node_event(&node,attempts[&node],"node_finished",serde_json::json!({"state":state,"error":error,"duration_ms":attempt_times.get(&node).map(|at|at.elapsed().as_millis())}));}
+                if error.is_none() {
+                    if let Some(contract) = plan
+                        .nodes
+                        .iter()
+                        .find(|n| n.id == node)
+                        .and_then(|n| n.review.as_ref())
+                        .filter(|c| c.dimension == crate::review::Dimension::Synthesis)
+                    {
+                        if let Some(data) = progress.nodes[&node].data.as_ref() {
+                            let report = &data.outputs["report"];
+                            let _=tx.send(Event::Report(run_id,format!("审查报告：{}；静态审查，实际读取{}/{}个冻结文件；未运行测试或性能基准。",root.join(&contract.report).display(),report["reviewed_files"].as_array().map_or(0,Vec::len),report["scope_file_count"])));
+                        }
+                    }}
                 let _ = tx.send(Event::NodeDone(run_id, node.clone(), answer.clone(), error.clone()));
                 done.insert(node, error.map_or(Ok(()), Err));
             }
@@ -287,8 +338,8 @@ pub async fn run(
 #[cfg(test)]
 mod verification_tests {
     use super::*;
-    use clap::Parser;
     use crate::{verification::Check, workflow::{Node, NodeKind, Plan, Progress}};
+    use clap::Parser;
     use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -323,8 +374,10 @@ mod verification_tests {
         (format!("http://{address}/v1"),requests,server)
     }
     fn plan() -> Plan { Plan { goal: "Write and inspect integration tests".into(), nodes: vec![
-        Node { id:"write_tests".into(),task:"Write integration tests".into(),kind:NodeKind::Artifact,depends_on:vec![],acceptance:vec![Check::File { path:"test_cli.py".into(),contains:vec!["def test_cli".into()] }], outputs: Default::default(), inputs: Default::default() },
-        Node { id:"consumer".into(),task:"Inspect the delivered tests".into(),kind:NodeKind::Observe,depends_on:vec!["write_tests".into()],acceptance:vec![Check::Read { path:"test_cli.py".into() }], outputs: Default::default(), inputs: Default::default() },
+        Node { id:"write_tests".into(),task:"Write integration tests".into(),kind:NodeKind::Artifact,depends_on:vec![],acceptance:vec![Check::File { path:"test_cli.py".into(),contains:vec!["def test_cli".into()] }], outputs: Default::default(), inputs: Default::default(),
+                    review: None },
+        Node { id:"consumer".into(),task:"Inspect the delivered tests".into(),kind:NodeKind::Observe,depends_on:vec!["write_tests".into()],acceptance:vec![Check::Read { path:"test_cli.py".into() }], outputs: Default::default(), inputs: Default::default(),
+                    review: None },
     ] } }
     async fn exercise(recover: bool) -> (Progress, usize, bool) {
         let root = tempfile::tempdir().unwrap();let (url,requests,server)=scripted_model(recover).await;

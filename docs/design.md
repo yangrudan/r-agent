@@ -481,3 +481,21 @@ R --trace-summary 文件.jsonl离线输出Markdown，追加--trace-summary-json�
 原菜单在输入/后的第一个字符就关闭，导致/m没有提示。现在命令菜单按输入前缀持续筛选，/m显示/model与/mouse；退格重新筛选，粘贴同样触发，空白参数或无匹配时关闭。Tab只填入选中命令，不执行；Enter复用原命令分发与审批守卫。菜单长度、绘制与选择共用同一匹配列表，避免筛选后索引错位。
 
 w3:pA恢复原会话后实际输入/m，确认两个候选可见并保留该输入供查看。184个单元测试、完整TUI PTY冒烟和严格clippy通过，已安装新R。
+
+### /review：独立节点审查 DAG（2026-11-30）
+
+`/review`审查当前工作区，`/review src`或带引号的路径审查工作区内子目录/文件。客户端确定性构建四个Review节点：review_performance、review_functional、review_architecture互无依赖且默认用当前模型的三个独立worker并行；review_synthesis必须等待三者验收成功，通过具名Object输入绑定取得完整报告，随后交叉核实、去重和排序。每个worker独立历史、节点身份、输出合同、审批及Trace；不是同一模型回合内的角色模拟。命令直接启动，不增加模型确认步骤，支持原有停止及/autopilot resume。
+
+维度使用不同报告合同：性能需resource/mechanism/validation_plan，功能需scenario/expected_behavior/observed_behavior，架构需boundary/coupling/consequence。所有发现必须有严重性、置信类别、影响、建议及实际read_file覆盖的证据行；所有reviewed_files也须有真实读取。汇总source_ids引用真实上游维度:id，每条上游发现必须且只能保留/合并一次或有理由驳回，不能静默丢弃或伪造来源。
+
+每个worker启动前，执行器独立预读最多6个冻结文件的前200行，真实read_file结果进入该节点历史并留下review_source_prefetched事件；超出部分仍需worker继续读取。专用submit_review接收结构化report对象，由执行器固定落盘路径，复用Diff、原子写入及操作日志，减少嵌套JSON字符串造成的协议错误。提交前拒绝错误维度、伪运行状态及普通节点伪造上游来源；普通节点不适用的source_ids可省略并按空数组处理，汇总仍强制有效非空来源；嵌套字段错误定位到report.findings[index]，避免修正时把finding字段错放到根对象。
+
+Review执行器只允许冻结范围的读取与当前节点JSON报告写入，禁止Shell/MCP/网页工具、源码写入和其他节点报告写入；AUTO/Autopilot不绕过。目录grep仅扫描冻结清单。输出在review-reports/独立运行目录/下；报告最多24KiB，每维最多12项发现。开始时冻结最多128个文件/8MiB，跳过构建产物、隐藏目录和旧审查报告；报告记录范围计数、截断、实际读取清单及保守的行覆盖标志。节点完成、调度依赖、恢复和整图完成重查源码指纹，源码变化则旧结论失效。
+
+汇总指令要求合并重叠发现、短句和紧凑报告，避免重复上游全文耗尽生成预算；原有生成超时止损和来源完整性检查继续生效。
+
+初版为静态审查：analysis_mode=static、runtime_verified=false，必须保留限制说明，不把推断说成已运行的测试或性能测量。类型/证据/来源校验不保证分析语义正确；缺陷置信区分code_evidence与needs_runtime_validation。最终UI保留规范JSON报告路径与覆盖信息，Trace记录review_verification以及模式，旧普通Plan的review字段默认None。
+
+DAG运行时Enter或/steer补充要求会发送给当前活动节点；节点切换时无可用控制通道则保留输入并明确提示，不再静默丢弃。不会改变冻结的工具边界与验收规则。
+
+验证：191项Rust测试、严格Clippy、13项Agent回归、5项恢复回归和PTY TUI冒烟通过；并发mock使用三方Barrier证明3个独立请求同时就绪。Herdr w3:pA使用MiMo在双文件Python缓存服务上完成4/4节点，10条上游发现逐条核对后合并为6条，源码SHA256保持一致；断点恢复重新核验并跳过3个已成功节点。实测也覆盖了错误报告拒绝、长报告120秒止损及紧凑汇总恢复；本轮MaaS DeepSeek复杂JSON协议输出仍不稳定，不能宣称所有模型均通过。

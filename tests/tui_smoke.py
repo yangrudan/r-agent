@@ -13,6 +13,7 @@ import time
 import tempfile
 
 requests = []
+completed = []
 try:
     import pyte
     screen = pyte.Screen(100, 30)
@@ -51,6 +52,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             time.sleep(0.15)
         self.wfile.write(b'data: [DONE]\n\n')
         self.wfile.flush()
+        completed.append(body)
 
 
 server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
@@ -96,12 +98,14 @@ try:
     send('\x1b[B')  # Down
     send('\r')
     send('hello\r')
-    pump(0.5)
+    assert wait_for(lambda: len(completed) >= 1), 'first response did not finish'
+    pump(0.3)
     assert requests[0]['model'] == 'Second', requests
     assert requests[0]['stream'] is True
     assert requests[0]['messages'] == [{'role': 'user', 'content': 'hello'}]
     send('followup\r')
-    pump(0.5)
+    assert wait_for(lambda: len(completed) >= 2), 'response 2 did not finish'
+    pump(0.2)
     assert requests[1]['messages'] == [
         {'role': 'user', 'content': 'hello'},
         {'role': 'assistant', 'content': '你好'},
@@ -110,29 +114,34 @@ try:
     send('draft')
     send('\x1b[A')  # Recall latest submitted prompt.
     send('\r')
-    pump(0.5)
+    assert wait_for(lambda: len(completed) >= 3), 'response 3 did not finish'
+    pump(0.2)
     assert requests[2]['messages'][-1]['content'] == 'followup'
     send('draft')
     send('\x1b[A')
     send('\x1b[B')  # Return to the original draft.
     send('\r')
-    pump(0.5)
+    assert wait_for(lambda: len(completed) >= 4), 'response 4 did not finish'
+    pump(0.2)
     assert requests[3]['messages'][-1]['content'] == 'draft'
     send('/clear\r')
     send('fresh\r')
-    pump(0.5)
+    assert wait_for(lambda: len(completed) >= 5), 'response 5 did not finish'
+    pump(0.2)
     assert requests[4]['messages'] == [{'role': 'user', 'content': 'fresh'}]
     with tempfile.TemporaryDirectory(prefix='r-agent-files-') as directory:
         path = os.path.join(directory, 'sample.py')
         with open(path, 'w') as file:
             file.write('print(12345)')
         send('/read ' + path + '\r')
-        pump(0.5)
+        assert wait_for(lambda: len(completed) >= 6), 'response 6 did not finish'
+        pump(0.2)
         attached = requests[-1]['messages'][-1]['content']
         assert 'print(12345)' in attached and path in attached
         os.remove(path)
         send('解释刚才的代码\r')
-        pump(0.5)
+        assert wait_for(lambda: len(completed) >= 7), 'response 7 did not finish'
+        pump(0.2)
         assert requests[-1]['messages'][-3]['content'] == attached, 'file content must survive in context'
         before_failed = len(requests)
         send('/read /not-found-r-agent.py\r')
@@ -144,11 +153,13 @@ try:
     send('\x1b[D' * 4 + '\x0b')  # Move left, kill suffix.
     send('\x01new-')
     send('\x05!\r')  # Ctrl+E, append, submit.
-    pump(0.5)
+    assert wait_for(lambda: len(completed) >= 8), 'response 8 did not finish'
+    pump(0.2)
     assert requests[-1]['messages'][-1]['content'] == 'new-keep!'
     send('/clear\r')
     send('scroll-test\r')
-    pump(0.5)
+    assert wait_for(lambda: len(completed) >= 9), 'response 9 did not finish'
+    pump(0.2)
     output.clear()
     send('\x1b[<64;5;5M' * 40)  # SGR wheel up over chat.
     if screen is not None:

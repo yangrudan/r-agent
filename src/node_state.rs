@@ -197,6 +197,9 @@ pub fn validate_success(
         if saved.state != "succeeded" {
             bail!("依赖 {id} 尚未成功");
         }
+        if let Some(review) = &node.review {
+            crate::review::revalidate(review, sandbox)?;
+        }
         let receipt = saved.verification.as_ref().context("缺少节点验收凭据")?;
         verification::revalidate(receipt, &node.acceptance, sandbox)?;
         let data = saved

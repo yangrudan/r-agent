@@ -37,6 +37,7 @@ enum Update {
     Monitor(Result<Vec<MonitorModel>, String>),
     Terminal(Event),
     Planned(u64, Result<crate::workflow::Plan, String>),
+    Reviewed(u64, Result<crate::workflow::Plan, String>),
     AutoControl(u64, String, mpsc::UnboundedSender<Control>),
     AutoEvent(u64, String, AgentEvent),
     AutoNodeDone(u64, String, String, Option<String>),
@@ -135,6 +136,7 @@ const COMMANDS: &[&str] = &[
     "/trace",
     "/perf",
     "/plan",
+    "/review",
     "/autopilot",
     "/quit",
 ];
@@ -494,9 +496,9 @@ impl App {
                     _ => "Agent 执行中",
                 }
             };
-            format!(" {spinner} {phase} · {} · Shift+Tab 切换 · Enter steer · Esc 停止 ", if self.auto_mode { "AUTO" } else { "MANUAL" })
+            format!(" {spinner} {phase} · {} · Shift+Tab 切换 · Enter steer · Esc 停止 ", self.operation_mode())
         } else {
-            format!(" 输入 · {} · Shift+Tab 切换 · Enter 发送 · ↑↓ 历史输入 ", if self.auto_mode { "AUTO" } else { "MANUAL" })
+            format!(" 输入 · {} · Shift+Tab 切换 · Enter 发送 · ↑↓ 历史输入 ", self.operation_mode())
         }
     }
 
@@ -703,6 +705,34 @@ impl App {
                     self.history.push(Message::Assistant(turn.content.clone()));
                 }
                 self.save_session();
+            }
+            Update::Reviewed(id, result) if self.generation.is_some() && id == self.request_id => {
+                self.planning_active = false;
+                self.generation = None;
+                self.controls = None;
+                match result {
+                    Ok(plan) => {
+                        if let Err(error) = plan.save(&self.config.workspace) {
+                            self.status = format!("保存审查DAG失败：{error}");
+                            return;
+                        }
+                        if let Some(turn) = self.turns.last_mut() {
+                            turn.content=format!("{}\n三个独立审查节点并行执行，随后汇总核实。静态模式不运行测试或基准。",plan.display());
+                        }
+                        self.plan = Some(plan);
+                        self.plan_model_offer = None;
+                        let model = self.config.model.clone();
+                        self.input = format!("/autopilot {model},{model},{model}");
+                        self.cursor = self.input.len();
+                        self.submit();
+                    }
+                    Err(error) => {
+                        if let Some(turn) = self.turns.last_mut() {
+                            turn.note = error.clone();
+                        }
+                        self.status = format!("无法启动审查：{error}");
+                    }
+                }
             }
             Update::Planned(id, result) if self.generation.is_some() && id == self.request_id => {
                 self.planning_active = false;
@@ -996,6 +1026,45 @@ impl App {
         if input == "/quit" || input == "/exit" {
             return true;
         }
+        if input == "/review" || input.starts_with("/review ") {
+            if self.generation.is_some() {
+                self.status = "请等待当前任务结束，或先停止再启动审查".into();
+                return false;
+            }
+            let args = match perf_args(input.strip_prefix("/review").unwrap().trim()) {
+                Ok(args) if args.len() <= 1 => args,
+                _ => {
+                    self.status = "用法：/review [工作区内路径]；带空格路径使用引号".into();
+                    return false;
+                }
+            };
+            let target = args.first().cloned().unwrap_or_else(|| ".".into());
+            self.remember_input(&input);
+            self.reset_input();
+            self.picker = None;
+            self.turns.push(Turn {
+                prompt: input.clone(),
+                model: "review DAG".into(),
+                ..Turn::default()
+            });
+            self.request_id += 1;
+            let id = self.request_id;
+            let tx = self.tx.clone();
+            let config = self.config.clone();
+            self.plan = None;
+            self.plan_model_offer = None;
+            self.planning_active = true;
+            self.status = "正在冻结审查范围并建立四节点DAG".into();
+            self.generation = Some(tokio::spawn(async move {
+                let result =
+                    tokio::task::spawn_blocking(move || crate::review::create(&config, &target))
+                        .await
+                        .map_err(|e| e.to_string())
+                        .and_then(|r| r.map_err(|e| format!("{e:#}")));
+                let _ = tx.send(Update::Reviewed(id, result));
+            }));
+            return false;
+        }
         if input == "/plan" { self.status = "用法：/plan 任务描述".into(); return false; }
         if input == "/autopilot" { self.status = "用法：/autopilot 模型1,模型2；停止后用 /autopilot resume 模型1,模型2".into(); return false; }
         if let Some(models) = input.strip_prefix("/autopilot ") {
@@ -1157,6 +1226,16 @@ impl App {
                     self.status = "steer 已提交，将中断过时生成或审批并重新决策".into();
                 }
                 self.approval = None;
+            } else if self.workflow_active {
+                let text = input.strip_prefix("/steer ").unwrap_or(&input).to_owned();
+                let sent = self.auto_controls.values().filter(|tx| tx.send(Control::Steer(text.clone())).is_ok()).count();
+                if sent == 0 {
+                    self.status = "节点正在切换；补充要求仍保留在输入框，请稍后发送".into();
+                    return false;
+                }
+                self.auto_approvals.clear();
+                self.active_auto_approval = None;
+                self.status = format!("steer 已发送给 {sent} 个运行中的节点；冻结的验收与工具规则继续生效");
             }
             self.remember_input(&input);
             self.reset_input();
@@ -1467,6 +1546,21 @@ impl App {
             if matches!(command,"/read"|"/steer"|"/next"|"/plan"|"/autopilot"|"/skill") {self.insert_input(" ");}
         }
         self.picker=None;
+    }
+
+    fn operation_mode(&self) -> &str {
+        if self.workflow_active
+            && self
+                .plan
+                .as_ref()
+                .is_some_and(|p| p.nodes.iter().any(|n| n.review.is_some()))
+        {
+            "REVIEW DAG"
+        } else if self.auto_mode {
+            "AUTO"
+        } else {
+            "MANUAL"
+        }
     }
 
     fn picker_len(&self) -> usize {
@@ -1883,6 +1977,42 @@ mod tests {
         App::new(config, tx)
     }
 
+    #[tokio::test]
+    async fn review_command_builds_fixed_dag_and_starts_three_workers() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("demo.py"), "def run():\n    return 1\n").unwrap();
+        let mut config = Config::parse_from([
+            "R",
+            "--base-url",
+            "http://127.0.0.1:1/v1",
+            "--workspace",
+            root.path().to_str().unwrap(),
+        ]);
+        config.mcp_config = None;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut app = App::new(config, tx);
+        app.input = "/review".into();
+        assert!(!app.submit());
+        assert!(app.planning_active);
+        let update = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(&update,Update::Reviewed(_,Ok(plan)) if plan.nodes.len()==4));
+        app.update(update);
+        assert!(app.workflow_active);
+        assert_eq!(app.operation_mode(), "REVIEW DAG");
+        assert_eq!(app.turns.last().unwrap().model.split(", ").count(), 3);
+        assert!(app
+            .plan
+            .as_ref()
+            .unwrap()
+            .nodes
+            .iter()
+            .all(|n| n.review.is_some()));
+        app.generation.take().unwrap().abort();
+    }
+
     #[test]
     fn resume_restores_conversation_and_clear_keeps_old_session() {
         let dir = tempfile::tempdir().unwrap();
@@ -1944,7 +2074,8 @@ mod tests {
         app.config.workspace = dir.path().to_path_buf();
         let model = app.config.model.clone();
         app.models = vec![model.clone()];
-        let plan = crate::workflow::Plan { goal: "demo".into(), nodes: vec![crate::workflow::Node { id: "n1".into(), task: "work".into(), depends_on: vec![], kind: crate::workflow::NodeKind::Observe, acceptance: vec![crate::verification::Check::Read { path: "SPEC.md".into() }], outputs: Default::default(), inputs: Default::default() }] };
+        let plan = crate::workflow::Plan { goal: "demo".into(), nodes: vec![crate::workflow::Node { id: "n1".into(), task: "work".into(), depends_on: vec![], kind: crate::workflow::NodeKind::Observe, acceptance: vec![crate::verification::Check::Read { path: "SPEC.md".into() }], outputs: Default::default(), inputs: Default::default(),
+                review: None }] };
         app.plan = Some(plan.clone());
         let mut progress = crate::workflow::Progress { plan, nodes: std::collections::HashMap::new(), schema_version: crate::node_state::PROGRESS_SCHEMA };
         progress.nodes.insert("n1".into(), crate::workflow::NodeProgress { state: "needs_review".into(), result: Some("shell result unknown".into()), model: None, verification: None, data: None });
@@ -2074,7 +2205,8 @@ mod tests {
         app.models = app.maas_models.clone();
         let preferred = app.default_maas_models();
         assert_eq!(preferred, vec!["DeepSeek-V4.1-Flash", "DeepSeek-V4-Flash"]);
-        app.plan = Some(crate::workflow::Plan { goal: "demo".into(), nodes: vec![crate::workflow::Node { id: "n1".into(), task: "work".into(), depends_on: vec![], kind: crate::workflow::NodeKind::Observe, acceptance: vec![crate::verification::Check::Read { path: "SPEC.md".into() }], outputs: Default::default(), inputs: Default::default() }] });
+        app.plan = Some(crate::workflow::Plan { goal: "demo".into(), nodes: vec![crate::workflow::Node { id: "n1".into(), task: "work".into(), depends_on: vec![], kind: crate::workflow::NodeKind::Observe, acceptance: vec![crate::verification::Check::Read { path: "SPEC.md".into() }], outputs: Default::default(), inputs: Default::default(),
+                review: None }] });
         app.plan_model_offer = Some(preferred.clone());
         app.auto_model_selection = preferred.iter().cloned().collect();
         terminal_event(&mut app, arrow(KeyCode::Tab)).unwrap();
@@ -2092,7 +2224,8 @@ mod tests {
     #[tokio::test]
     async fn plan_offer_no_opens_picker_instead_of_chat() {
         let mut app = app();
-        app.plan = Some(crate::workflow::Plan { goal: "demo".into(), nodes: vec![crate::workflow::Node { id: "n1".into(), task: "work".into(), depends_on: vec![], kind: crate::workflow::NodeKind::Observe, acceptance: vec![crate::verification::Check::Read { path: "SPEC.md".into() }], outputs: Default::default(), inputs: Default::default() }] });
+        app.plan = Some(crate::workflow::Plan { goal: "demo".into(), nodes: vec![crate::workflow::Node { id: "n1".into(), task: "work".into(), depends_on: vec![], kind: crate::workflow::NodeKind::Observe, acceptance: vec![crate::verification::Check::Read { path: "SPEC.md".into() }], outputs: Default::default(), inputs: Default::default(),
+                review: None }] });
         app.models = vec![app.config.model.clone()];
         app.plan_model_offer = Some(vec![app.config.model.clone()]);
         app.input = "n".into();
@@ -2108,7 +2241,8 @@ mod tests {
         app.config.workspace = dir.path().to_path_buf();
         app.maas_models = vec!["DeepSeek-V4.1-Flash".into(), "DeepSeek-V4-Flash".into()];
         app.models = app.maas_models.clone();
-        app.plan = Some(crate::workflow::Plan { goal: "demo".into(), nodes: vec![crate::workflow::Node { id: "n1".into(), task: "work".into(), depends_on: vec![], kind: crate::workflow::NodeKind::Observe, acceptance: vec![crate::verification::Check::Read { path: "SPEC.md".into() }], outputs: Default::default(), inputs: Default::default() }] });
+        app.plan = Some(crate::workflow::Plan { goal: "demo".into(), nodes: vec![crate::workflow::Node { id: "n1".into(), task: "work".into(), depends_on: vec![], kind: crate::workflow::NodeKind::Observe, acceptance: vec![crate::verification::Check::Read { path: "SPEC.md".into() }], outputs: Default::default(), inputs: Default::default(),
+                review: None }] });
         app.plan_model_offer = Some(app.maas_models.clone());
         app.auto_model_selection = app.maas_models.iter().cloned().collect();
         terminal_event(&mut app, arrow(KeyCode::Tab)).unwrap();
@@ -2125,7 +2259,8 @@ mod tests {
         let mut app = app();
         app.config.workspace = dir.path().to_path_buf();
         app.models = vec!["DeepSeek-V4.1-Flash".into(), "DeepSeek-V4-Flash".into()];
-        app.plan = Some(crate::workflow::Plan { goal: "demo".into(), nodes: vec![crate::workflow::Node { id: "n1".into(), task: "read docs".into(), depends_on: vec![], kind: crate::workflow::NodeKind::Observe, acceptance: vec![crate::verification::Check::Read { path: "SPEC.md".into() }], outputs: Default::default(), inputs: Default::default() }] });
+        app.plan = Some(crate::workflow::Plan { goal: "demo".into(), nodes: vec![crate::workflow::Node { id: "n1".into(), task: "read docs".into(), depends_on: vec![], kind: crate::workflow::NodeKind::Observe, acceptance: vec![crate::verification::Check::Read { path: "SPEC.md".into() }], outputs: Default::default(), inputs: Default::default(),
+                review: None }] });
         app.input = "│/autopilot  DeepSeek-V4.1-Flash, DeepSeek-V4-Flash".into();
         assert!(!app.submit());
         assert!(app.workflow_active, "必须进入 DAG 调度，而不是普通聊天");
@@ -2378,6 +2513,26 @@ mod tests {
         app.submit();
         assert_eq!(app.queued.front().unwrap(), "结束瞬间的新要求");
         assert!(app.input.is_empty());
+    }
+
+    #[tokio::test]
+    async fn workflow_steer_reaches_active_nodes_and_retains_input_between_nodes() {
+        let mut app = app();
+        app.workflow_active = true;
+        app.generation = Some(tokio::spawn(std::future::pending()));
+        app.input = "补充：报告简洁".into();
+        app.submit();
+        assert_eq!(app.input, "补充：报告简洁");
+        let (a, mut ar) = mpsc::unbounded_channel();
+        let (b, mut br) = mpsc::unbounded_channel();
+        app.auto_controls.insert("performance".into(), a);
+        app.auto_controls.insert("functional".into(), b);
+        app.submit();
+        for rx in [&mut ar, &mut br] {
+            assert!(matches!(rx.try_recv().unwrap(), Control::Steer(text) if text == "补充：报告简洁"));
+        }
+        assert!(app.input.is_empty());
+        assert!(app.status.contains("2 个"));
     }
 
     #[tokio::test]

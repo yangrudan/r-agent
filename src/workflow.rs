@@ -5,12 +5,15 @@ use std::{collections::{HashMap, HashSet}, fs::{self, File, OpenOptions}, io::Wr
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum NodeKind { #[default] Unspecified, Observe, Artifact, Run }
+pub enum NodeKind { #[default] Unspecified, Observe, Artifact, Run,
+    Review }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Node {
     pub id: String,
+    #[serde(default)]
+    pub review: Option<crate::review::Contract>,
     pub task: String,
     #[serde(default)] pub kind: NodeKind,
     #[serde(default)] pub depends_on: Vec<String>,
@@ -57,6 +60,9 @@ impl Plan {
             stack.remove(id); done.insert(id); Ok(())
         }
         for node in &self.nodes {
+            if !matches!(node.kind, NodeKind::Review) && node.review.is_some() {
+                bail!("非审查节点不能携带review合同");
+            }
             crate::node_state::validate_contract(&node.outputs)?;
             if node.inputs.len() > 16 { bail!("节点 {} 最多16个输入绑定", node.id); }
             if node.depends_on.iter().collect::<HashSet<_>>().len() != node.depends_on.len() { bail!("节点 {} 的依赖重复", node.id); }
@@ -68,6 +74,7 @@ impl Plan {
         }
         let (mut stack, mut done) = (HashSet::new(), HashSet::new());
         for node in &self.nodes { visit(&node.id, &lookup, &mut stack, &mut done)?; }
+        crate::review::validate_plan(self)?;
         Ok(())
     }
     pub fn apply_policy(&mut self, policy: &std::collections::BTreeMap<String, Vec<crate::verification::Check>>) -> Result<()> {
@@ -83,6 +90,17 @@ impl Plan {
             if node.acceptance.is_empty() || node.acceptance.len() > 16 { bail!("节点 {} 缺少有效验收条件，请重新 /plan（每节点 1-16 项）", node.id); }
             let appropriate = match node.kind {
                 NodeKind::Unspecified => false,
+                NodeKind::Review => {
+                    node.review.is_some()
+                        && node
+                            .acceptance
+                            .iter()
+                            .any(|c| matches!(c, crate::verification::Check::Json { .. }))
+                        && !node
+                            .acceptance
+                            .iter()
+                            .any(|c| matches!(c, crate::verification::Check::Command { .. }))
+                }
                 NodeKind::Observe => node.acceptance.iter().all(|c| matches!(c, crate::verification::Check::Read { .. })),
                 NodeKind::Artifact => node.acceptance.iter().any(|c| matches!(c, crate::verification::Check::File { .. } | crate::verification::Check::Json { .. })),
                 NodeKind::Run => node.acceptance.iter().any(|c| matches!(c, crate::verification::Check::Command { .. })),
@@ -137,7 +155,8 @@ mod tests {
     #[test]
     fn plan_and_progress_survive_restart() {
         let root = tempfile::tempdir().unwrap();
-        let plan = Plan { goal: "goal".into(), nodes: vec![Node { id: "one".into(), task: "task".into(), depends_on: vec![], kind: crate::workflow::NodeKind::Observe, acceptance: vec![crate::verification::Check::Read { path: "SPEC.md".into() }], outputs: Default::default(), inputs: Default::default() }] };
+        let plan = Plan { goal: "goal".into(), nodes: vec![Node { id: "one".into(), task: "task".into(), depends_on: vec![], kind: crate::workflow::NodeKind::Observe, acceptance: vec![crate::verification::Check::Read { path: "SPEC.md".into() }], outputs: Default::default(), inputs: Default::default(),
+                review: None }] };
         plan.save(root.path()).unwrap();
         assert_eq!(Plan::load(root.path()).unwrap().unwrap().nodes[0].id, "one");
         let mut progress = Progress { plan: plan.clone(), nodes: HashMap::new(), schema_version: 2 };
@@ -150,8 +169,10 @@ mod tests {
     #[test]
     fn rejects_cycle_and_missing_dependencies() {
         let plan = Plan { goal: "goal".into(), nodes: vec![
-            Node { id: "a".into(), task: "A".into(), depends_on: vec!["b".into()], kind: crate::workflow::NodeKind::Observe, acceptance: vec![], outputs: Default::default(), inputs: Default::default() },
-            Node { id: "b".into(), task: "B".into(), depends_on: vec!["a".into()], kind: crate::workflow::NodeKind::Observe, acceptance: vec![], outputs: Default::default(), inputs: Default::default() },
+            Node { id: "a".into(), task: "A".into(), depends_on: vec!["b".into()], kind: crate::workflow::NodeKind::Observe, acceptance: vec![], outputs: Default::default(), inputs: Default::default(),
+                    review: None },
+            Node { id: "b".into(), task: "B".into(), depends_on: vec!["a".into()], kind: crate::workflow::NodeKind::Observe, acceptance: vec![], outputs: Default::default(), inputs: Default::default(),
+                    review: None },
         ] };
         assert!(plan.validate().is_err());
         let mut missing = plan.clone(); missing.nodes[1].depends_on = vec!["missing".into()];

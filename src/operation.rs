@@ -71,7 +71,7 @@ impl Journal {
         Ok(current)
     }
     pub fn unresolved(&self) -> Result<Vec<Entry>> {
-        Ok(self.entries()?.into_values().filter(|e| matches!(e.tool.as_str(), "write_file" | "edit_file" | "execute_shell" | "mcp_call") && matches!(e.state.as_str(), "in_flight" | "unknown" | "compensating")).collect())
+        Ok(self.entries()?.into_values().filter(|e| matches!(e.tool.as_str(), "write_file" | "edit_file" | "submit_review" | "execute_shell" | "mcp_call") && matches!(e.state.as_str(), "in_flight" | "unknown" | "compensating")).collect())
     }
     pub fn update(&self, id: &str, state: &str, detail: Option<String>) -> Result<Entry> {
         let mut entry = self.entries()?.remove(id).context("操作 ID 不存在")?;
@@ -80,7 +80,7 @@ impl Journal {
     }
     pub fn reconcile_write(&self, id: &str, root: &Path) -> Result<Entry> {
         let entry = self.entries()?.remove(id).context("操作 ID 不存在")?;
-        if !matches!(entry.tool.as_str(), "write_file" | "edit_file") || !matches!(entry.state.as_str(), "in_flight" | "unknown" | "compensating") { bail!("操作状态不允许自动对账"); }
+        if !matches!(entry.tool.as_str(), "write_file" | "edit_file" | "submit_review") || !matches!(entry.state.as_str(), "in_flight" | "unknown" | "compensating") { bail!("操作状态不允许自动对账"); }
         let path = Path::new(&entry.target);
         let parent = path.parent().context("路径无父目录")?.canonicalize()?;
         if !parent.starts_with(root.canonicalize()?) || path.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) { bail!("路径已变化，需人工对账"); }
@@ -118,7 +118,7 @@ pub async fn command(config: &crate::config::Config) -> Result<()> {
     }
     if let Some(id) = &config.compensate_operation {
         let entry = journal.entries()?.remove(id).context("操作 ID 不存在")?;
-        if !matches!(entry.tool.as_str(), "write_file" | "edit_file") || entry.state != "succeeded" || entry.parent.is_some() { bail!("只支持补偿已确认成功的文件写入或编辑操作"); }
+        if !matches!(entry.tool.as_str(), "write_file" | "edit_file" | "submit_review") || entry.state != "succeeded" || entry.parent.is_some() { bail!("只支持补偿已确认成功的文件写入或编辑操作"); }
         let before = entry.before.as_ref();
         let after = entry.after.as_ref().context("缺少原操作内容")?;
         let path = Path::new(&entry.target);

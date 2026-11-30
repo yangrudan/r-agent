@@ -60,6 +60,7 @@ pub struct Sandbox {
     root_dir: std::sync::Arc<File>,
     verification_checks: Vec<crate::verification::Check>,
     search_excluded: Vec<PathBuf>,
+    pub review: Option<crate::review::Contract>,
 }
 
 impl Sandbox {
@@ -101,6 +102,7 @@ impl Sandbox {
         }
         Ok(Self {
             search_excluded,
+            review: config.review.clone(),
             root,
             http_hosts: config.http_allow_host.clone(),
             web_search,
@@ -300,6 +302,9 @@ impl Plan {
 
 pub fn validate(call: &ToolCall) -> Result<()> {
     match call.name.as_str() {
+        "submit_review" => {
+            crate::review::submission(&call.arguments)?;
+        }
         "mcp_call" => {
             let _: crate::mcp::Call = serde_json::from_value(call.arguments.clone())?;
         }
@@ -359,7 +364,15 @@ fn reject_placeholder_write(content: &str) -> Result<()> {
 }
 
 pub fn prepare(sandbox: &Sandbox, call: &ToolCall) -> Result<Plan> {
+    if let Some(review) = &sandbox.review {
+        crate::review::authorize(review, sandbox, call)?;
+    }
     match call.name.as_str() {
+        "submit_review"=>{
+            let review=sandbox.review.as_ref().context("submit_review仅在/review节点可用")?;
+            let content=crate::review::submission(&call.arguments)?;
+            prepare(sandbox,&ToolCall{kind:"tool_call".into(),name:"write_file".into(),arguments:json!({"path":review.report,"content":content})})
+        }
         "mcp_call" => {
             let args = serde_json::from_value::<crate::mcp::Call>(call.arguments.clone())?;
             sandbox.mcp.validate(&args)?;
@@ -467,7 +480,7 @@ pub fn prepare(sandbox: &Sandbox, call: &ToolCall) -> Result<Plan> {
             let path = sandbox.resolve(&args.path, false)?;
             let directory_search = path.is_dir();
             let mut skipped_runtime_files = 0usize;
-            let mut queue = vec![path];
+            let mut queue = if directory_search {if let Some(review)=&sandbox.review {review.sources.keys().map(|p|sandbox.root.join(p)).filter(|p|p.starts_with(&path)).collect()}else{ vec![path]}}else{vec![path]};
             let mut matches = Vec::new();
             let mut scanned = 0;
             let mut budget = 16 * 1024 * 1024usize;
@@ -687,6 +700,13 @@ pub async fn execute(plan: Plan, sandbox: &Sandbox) -> Result<Value> {
 pub async fn execute_streaming(
     plan: Plan, sandbox: &Sandbox, output: &mut (dyn FnMut(OutputChunk) + Send),
 ) -> Result<Value> {
+    if let Some(review) = &sandbox.review {
+        match &plan {
+            Plan::Read(_) => {}
+            Plan::Write { path, .. } if path == &sandbox.root.join(&review.report) => {}
+            _ => bail!("review执行器禁止该操作；仅可读源码及写当前节点报告"),
+        }
+    }
     let _mutation_guard = if matches!(&plan, Plan::Write { .. } | Plan::Shell { .. } | Plan::Mcp { .. }) {
         Some(mutation_lock(&sandbox.root).await?)
     } else { None };

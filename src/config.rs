@@ -62,6 +62,8 @@ pub struct Config {
     pub node_checks: Vec<crate::verification::Check>,
     #[arg(skip)]
     pub node_outputs: std::collections::BTreeMap<String, crate::node_state::Output>,
+    #[arg(skip)]
+    pub review: Option<crate::review::Contract>,
     /// Frozen user-owned per-node acceptance rules; loaded before model execution.
     #[arg(long, value_name = "JSON")]
     pub acceptance_file: Option<std::path::PathBuf>,
