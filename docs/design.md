@@ -439,3 +439,7 @@ Agent 在最终回答前检查输出文件、Pointer 和类型，允许本节点
 验证：四节点 fan-out/fan-in 集成测试先故意写入字符串"42"，验证类型门槛会要求修正为数字42；下游分别计算43、44，汇总87。模型总结故意写入999也不进入下游。测试覆盖有效恢复不调用模型、祖先结构化值变更使整条消费链失效、未知/运行中/旧版状态在任何模型调用或进度覆写前拒绝。p9 使用真实 /plan 和双MaaS模型执行相同DAG，四节点全部 succeeded，输入快照及最终输出{"total":87,"ok":true}通过核对；证据位于 /tmp/r-agent-p9-structured-result.json。规划提示也改为 JSON 数据优先使用语义验收，避免把序列化空白误当业务值。
 
 最终检查：177个单元测试、13条工具回归、5条恢复回归和严格clippy通过。p9 重启新版本 R 后执行 /autopilot resume，四节点结构化状态复验成功，未产生新的推理请求。
+
+### Trace 改进1：执行层级（2026-11-30）
+
+Trace v3 增加 workflow_id、node_id、attempt_id、span_id 和 parent_span_id。DAG共享写入器，各节点尝试拥有独立作用域与请求计数，phase snapshot仍冻结原关联。普通单轮保留run/request/tool标识，无DAG字段为null。四节点并行集成检查不依赖Prompt反推身份。w3:pA执行层级隔离测试及真实执行器的四节点集成测试通过。

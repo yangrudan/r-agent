@@ -163,6 +163,10 @@ pub struct Trace {
     scope: Arc<Mutex<Scope>>,
     requests: Arc<AtomicU64>,
     started: std::time::Instant,
+    workflow_id: Option<String>,
+    node_id: Option<String>,
+    attempt_id: Option<String>,
+    root_parent: Option<String>,
     include_content: bool,
     key: Option<String>,
     key_pattern: Option<regex::bytes::Regex>,
@@ -228,6 +232,7 @@ impl Trace {
             scope: Arc::new(Mutex::new(Scope::default())),
             requests: Arc::new(AtomicU64::new(0)),
             started: std::time::Instant::now(),
+            workflow_id: None, node_id: None, attempt_id: None, root_parent: None,
             include_content,
             key_pattern: key
                 .as_deref()
@@ -235,6 +240,24 @@ impl Trace {
                 .map(|k| regex::bytes::Regex::new(&regex::escape(k)).expect("转义后的字面量必然合法")),
             key,
         })
+    }
+    pub fn workflow(mut self) -> Self {
+        self.workflow_id = Some(self.run_id.clone());
+        self
+    }
+    /// Each worker owns its correlation scope; only the writer is shared.
+    pub fn node_attempt(&self, node: &str, attempt: u8, key: Option<String>) -> Self {
+        let mut child = self.clone();
+        child.run_id = format!("{}:node:{node}:attempt:{attempt}", self.run_id);
+        child.node_id = Some(node.into());
+        child.attempt_id = Some(child.run_id.clone());
+        child.root_parent = Some(self.run_id.clone());
+        child.scope = Arc::new(Mutex::new(Scope::default()));
+        child.requests = Arc::new(AtomicU64::new(0));
+        child.started = std::time::Instant::now();
+        child.key_pattern = key.as_deref().filter(|k| !k.is_empty()).map(|k| regex::bytes::Regex::new(&regex::escape(k)).expect("escaped key"));
+        child.key = key;
+        child
     }
     pub fn set_step(&self, step: u64) {
         *self.scope.lock().unwrap() = Scope {
@@ -263,7 +286,18 @@ impl Trace {
     }
     pub fn log(&self, event: &str, data: Value) {
         let scope = self.scope.lock().unwrap().clone();
-        let row = json!({"v":2,"ts_ms":now(),"elapsed_ms":self.started.elapsed().as_millis(),"run_id":self.run_id,"step":scope.step,"step_id":format!("{}:s{}",self.run_id,scope.step),"request_id":scope.request_id,"tool_call_id":scope.tool_call_id,"event":event,"data":self.redact(data)});
+        let step_id = format!("{}:s{}", self.run_id, scope.step);
+        let (span_id, parent_span_id) = if let Some(tool) = &scope.tool_call_id {
+            (tool.clone(), scope.request_id.clone().or_else(|| Some(step_id.clone())))
+        } else if let Some(request) = &scope.request_id {
+            (request.clone(), Some(step_id.clone()))
+        } else if scope.step > 0 { (step_id.clone(), Some(self.run_id.clone())) }
+        else { (self.run_id.clone(), self.root_parent.clone()) };
+        let row = json!({"v":3,"ts_ms":now(),"elapsed_ms":self.started.elapsed().as_millis(),
+            "workflow_id":self.workflow_id,"node_id":self.node_id,"attempt_id":self.attempt_id,
+            "span_id":span_id,"parent_span_id":parent_span_id,
+            "run_id":self.run_id,"step":scope.step,"step_id":step_id,"request_id":scope.request_id,
+            "tool_call_id":scope.tool_call_id,"event":event,"data":self.redact(data)});
         let mut bytes = match serde_json::to_vec(&row) {
             Ok(bytes) => bytes,
             Err(error) => {
@@ -359,6 +393,21 @@ fn now() -> u128 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn trace_hierarchy_isolates_parallel_nodes_and_attempts() {
+        let dir=tempfile::tempdir().unwrap(); let path=dir.path().join("trace.jsonl");
+        let root=Trace::open(&path,false,None).unwrap().workflow();
+        let left=root.node_attempt("left",1,None); let right=root.node_attempt("right",2,None);
+        left.set_step(3); left.begin_request(); let frozen=left.snapshot();
+        right.set_step(7); right.begin_request(); right.begin_tool();
+        frozen.log("model_response",json!({})); right.log("tool_result",json!({}));root.check().unwrap();
+        let rows:Vec<Value>=std::fs::read_to_string(path).unwrap().lines().map(|s|serde_json::from_str(s).unwrap()).collect();
+        assert_eq!(rows[0]["workflow_id"],rows[1]["workflow_id"]);
+        assert_eq!(rows[0]["node_id"],"left");assert_eq!(rows[1]["node_id"],"right");
+        assert_eq!(rows[0]["step"],3);assert_eq!(rows[1]["step"],7);
+        assert_ne!(rows[0]["attempt_id"],rows[1]["attempt_id"]);
+        assert_eq!(rows[1]["parent_span_id"],rows[1]["request_id"]);
+    }
     #[test]
     fn default_trace_is_cleared_once_and_refuses_links() {
         use std::os::unix::{fs::{symlink, PermissionsExt}, fs::MetadataExt};

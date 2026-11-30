@@ -35,6 +35,10 @@ pub async fn run(
         let _ = tx.send(Event::NodeDone(run_id, "workflow".into(), String::new(), Some("缺少执行模型配置".into())));
         let _ = tx.send(Event::Done(run_id)); return;
     }
+    let workflow_trace = match configs[0].trace_file.as_ref().map(|path| crate::trace::Trace::open(path, configs[0].trace_content, configs[0].api_key.clone()).map(crate::trace::Trace::workflow)).transpose() {
+        Ok(trace) => trace,
+        Err(error) => { let _=tx.send(Event::NodeDone(run_id,"workflow".into(),String::new(),Some(format!("{error:#}"))));let _=tx.send(Event::Done(run_id));return; }
+    };
     if let Err(error) = plan.apply_policy(&configs[0].required_node_checks).and_then(|_| plan.validate_executable()) {
         let _ = tx.send(Event::NodeDone(run_id, "workflow".into(), String::new(), Some(format!("{error:#}"))));
         let _ = tx.send(Event::Done(run_id)); return;
@@ -120,6 +124,7 @@ pub async fn run(
                 next_model += 1;
                 let node_id = node.id.clone();
                 let count = attempts.entry(node_id.clone()).or_insert(0); *count += 1;
+                config.trace = workflow_trace.as_ref().map(|t| t.node_attempt(&node_id, *count, config.api_key.clone()));
                 let (input_state, input_versions) = match crate::node_state::inputs(node, &plan, &progress, &verification_sandbox) {
                     Ok(value) => value,
                     Err(error) => {
@@ -424,6 +429,7 @@ mod structured_tests {
         });
         let mut config=Config::parse_from(["R","--provider","deepseek","--base-url",&url,"--model","fixture"]);
         config.workspace=root.path().into();config.max_steps=8;config.task_timeout=30;
+        config.trace_file=Some(root.path().join("structured.trace.jsonl"));
         let (tx,mut rx)=mpsc::unbounded_channel();let (_cancel,cancelled)=tokio::sync::watch::channel(false);
         let runner=tokio::spawn(run(plan.clone(),vec![config.clone(),config.clone()],tx,100,cancelled,None));
         let mut controls=std::collections::HashMap::new();
@@ -433,6 +439,13 @@ mod structured_tests {
             Event::Done(_)=>break,_=>{},
         }}
         runner.await.unwrap();server.abort();
+        let trace_rows: Vec<Value> = std::fs::read_to_string(config.trace_file.as_ref().unwrap()).unwrap().lines().map(|s|serde_json::from_str(s).unwrap()).collect();
+        let workflows: std::collections::HashSet<_> = trace_rows.iter().map(|r|r["workflow_id"].as_str().unwrap()).collect();
+        assert_eq!(workflows.len(),1);
+        let nodes: std::collections::HashSet<_> = trace_rows.iter().map(|r|r["node_id"].as_str().unwrap()).collect();
+        assert_eq!(nodes.len(),4);
+        assert!(trace_rows.iter().all(|r|r["attempt_id"].is_string()));
+        println!("TRACE_HIERARCHY: 4 DAG nodes, isolated attempts, one workflow");
         let saved=crate::workflow::Progress::load(root.path()).unwrap().unwrap();
         assert_eq!(saved.schema_version,crate::node_state::PROGRESS_SCHEMA);
         for node in saved.nodes.values(){assert_eq!(node.state,"succeeded", "{:?}",node.result);assert!(node.data.is_some());}

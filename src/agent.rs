@@ -515,7 +515,7 @@ pub async fn run(
     emit: impl FnMut(Event),
 ) -> Outcome {
     if !config.autopilot { config.budget = Default::default(); }
-    let trace = match config
+    let trace = if config.trace.is_some() { config.trace.clone() } else { match config
         .trace_file
         .as_ref()
         .map(|path| crate::trace::Trace::open(path, config.trace_content, config.api_key.clone()))
@@ -530,7 +530,7 @@ pub async fn run(
                 pending: Vec::new(),
             }
         }
-    };
+    } };
     config.trace = trace.clone();
     if let Some(trace) = &trace {
         let mut data = json!({"model":config.model,"workspace":config.workspace,"trace_content":config.trace_content,"prompt_bytes":prompt.len(),"history_messages":history.len()});
