@@ -1445,10 +1445,34 @@ impl App {
         }
     }
 
+    fn command_matches(&self) -> Vec<&'static str> {
+        if !self.input.starts_with('/') || self.input.chars().any(char::is_whitespace) { return Vec::new(); }
+        COMMANDS.iter().copied().filter(|command| command.starts_with(&self.input)).collect()
+    }
+
+    fn refresh_command_picker(&mut self) {
+        if self.picker.is_some() && self.picker_kind != PickerKind::Commands { return; }
+        if self.approval.is_some() || self.generation.is_some() || self.command_matches().is_empty() {
+            if self.picker_kind == PickerKind::Commands { self.picker = None; }
+            return;
+        }
+        let mut state=ListState::default(); state.select(Some(0));
+        self.picker_kind=PickerKind::Commands; self.picker=Some(state);
+    }
+
+    fn complete_command(&mut self) {
+        let command=self.picker.as_ref().and_then(ListState::selected).and_then(|i|self.command_matches().get(i).copied());
+        if let Some(command)=command {
+            self.reset_input();self.insert_input(command);
+            if matches!(command,"/read"|"/steer"|"/next"|"/plan"|"/autopilot"|"/skill") {self.insert_input(" ");}
+        }
+        self.picker=None;
+    }
+
     fn picker_len(&self) -> usize {
         match self.picker_kind {
             PickerKind::Models => self.models.len(),
-            PickerKind::Commands => COMMANDS.len(),
+            PickerKind::Commands => self.command_matches().len(),
             PickerKind::AutopilotModels => self.models.len(),
             PickerKind::Sessions => self.session_choices.len(),
         }
@@ -1468,7 +1492,7 @@ impl App {
             self.picker = None;
             return false;
         };
-        let Some(command) = COMMANDS.get(index).copied() else {
+        let Some(command) = self.command_matches().get(index).copied() else {
             self.picker = None;
             return false;
         };
@@ -1661,9 +1685,8 @@ fn terminal_event(app: &mut App, event: Event) -> Result<bool> {
                         match key.code {
                             KeyCode::Esc => app.picker = None,
                             KeyCode::Backspace if app.picker_kind == PickerKind::Commands => {
-                                // 一次按键删掉 "/" 并关闭命令弹窗。
-                                app.picker = None;
                                 app.backspace();
+                                app.refresh_command_picker();
                             }
                             KeyCode::Up | KeyCode::Down if app.picker_len() > 0 => {
                                 let len = app.picker_len();
@@ -1675,6 +1698,9 @@ fn terminal_event(app: &mut App, event: Event) -> Result<bool> {
                                     (current + len - 1) % len
                                 }));
                             }
+                            KeyCode::Tab if app.picker_kind == PickerKind::Commands => app.complete_command(),
+                            KeyCode::Left if app.picker_kind == PickerKind::Commands => app.move_left(),
+                            KeyCode::Right if app.picker_kind == PickerKind::Commands => app.move_right(),
                             KeyCode::Enter if app.picker_kind == PickerKind::Commands => {
                                 if app.select_command() {
                                     return Ok(true);
@@ -1685,10 +1711,8 @@ fn terminal_event(app: &mut App, event: Event) -> Result<bool> {
                             KeyCode::Enter if app.picker_kind == PickerKind::Sessions => app.select_session(),
                             KeyCode::Enter => app.select_model(),
                             KeyCode::Char(ch) if app.picker_kind == PickerKind::Commands => {
-                                // 落穿：其他字符关闭命令弹窗并按普通输入处理，
-                                // 保证手打 /model、/read 等仍然可用。
-                                app.picker = None;
                                 app.insert_input(&ch.to_string());
+                                app.refresh_command_picker();
                             }
                             _ => {}
                         }
@@ -1722,9 +1746,9 @@ fn terminal_event(app: &mut App, event: Event) -> Result<bool> {
                                 app.approval.as_mut().unwrap().scroll = 0;
                             }
                             KeyCode::Home => app.cursor = 0,
-                            KeyCode::Backspace => app.backspace(),
+                            KeyCode::Backspace => {app.backspace();app.refresh_command_picker();},
                             KeyCode::Char('/')
-                                if app.input.is_empty() && app.approval.is_none() =>
+                                if app.input.is_empty() && app.approval.is_none() && app.generation.is_none() =>
                             {
                                 // 空输入框键入 / 打开命令列表；Esc 后留 "/" 仍可手打。
                                 app.insert_input("/");
@@ -1733,7 +1757,7 @@ fn terminal_event(app: &mut App, event: Event) -> Result<bool> {
                                 app.picker = Some(state);
                                 app.picker_kind = PickerKind::Commands;
                             }
-                            KeyCode::Char(ch) => app.insert_input(&ch.to_string()),
+                            KeyCode::Char(ch) => {app.insert_input(&ch.to_string());app.refresh_command_picker();},
                             KeyCode::PageUp => app.scroll_chat(10),
                             KeyCode::PageDown => app.scroll_chat(-10),
                             KeyCode::End if app.approval.is_some() => {
@@ -1817,9 +1841,10 @@ fn terminal_event(app: &mut App, event: Event) -> Result<bool> {
                         _ => {}
                     }
                 }
-                Event::Paste(text) if app.picker.is_none() => {
+                Event::Paste(text) if app.picker.is_none() || app.picker_kind == PickerKind::Commands => {
                     app.exit_armed_at = None;
-                    app.insert_input(&text.replace(['\r', '\n'], " "))
+                    app.insert_input(&text.replace(['\r', '\n'], " "));
+                    app.refresh_command_picker();
                 }
                 _ => {}
     }
@@ -2709,14 +2734,32 @@ mod tests {
     }
 
     #[test]
-    fn typing_chars_closes_command_picker_and_continues_input() {
+    fn typing_chars_filters_command_picker_and_continues_input() {
         // 模拟 tui_smoke 按字符发送 /model\r：字符必须落穿继续输入。
         let mut app = app();
         for ch in ['/', 'm', 'o', 'd', 'e', 'l'] {
             terminal_event(&mut app, key(ch)).unwrap();
         }
-        assert!(app.picker.is_none());
+        assert!(app.picker.is_some());
+        assert_eq!(app.command_matches(),vec!["/model"]);
         assert_eq!(app.input, "/model");
+    }
+
+    #[test]
+    fn command_prefix_completion_supports_typing_paste_and_backspace() {
+        let mut app=app();
+        terminal_event(&mut app,key('/')).unwrap();terminal_event(&mut app,key('m')).unwrap();
+        assert!(app.picker.is_some());assert_eq!(app.command_matches(),vec!["/model","/mouse"]);
+        let mut terminal=Terminal::new(TestBackend::new(90,30)).unwrap();terminal.draw(|f|app.draw(f)).unwrap();
+        let screen:String=terminal.backend().buffer().content.iter().map(|cell|cell.symbol()).collect();
+        assert!(screen.contains("/model"));assert!(screen.contains("/mouse"));assert!(!screen.contains("/clear"));
+        terminal_event(&mut app,key('z')).unwrap();assert!(app.picker.is_none());
+        terminal_event(&mut app,arrow(KeyCode::Backspace)).unwrap();assert!(app.picker.is_some());
+        terminal_event(&mut app,arrow(KeyCode::Down)).unwrap();terminal_event(&mut app,arrow(KeyCode::Tab)).unwrap();
+        assert_eq!(app.input,"/mouse");assert!(app.picker.is_none());assert!(app.history.is_empty());
+        app.reset_input();terminal_event(&mut app,Event::Paste("/m".into())).unwrap();
+        assert!(app.picker.is_some());terminal_event(&mut app,arrow(KeyCode::Tab)).unwrap();assert_eq!(app.input,"/model");
+        app.reset_input();terminal_event(&mut app,Event::Paste("/read ".into())).unwrap();assert!(app.picker.is_none());
     }
 
     #[test]

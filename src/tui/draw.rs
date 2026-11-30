@@ -520,6 +520,7 @@ impl App {
             ]).style(Style::new().fg(CYAN).bg(NAVY)),
             footer,
         );
+        let command_matches=self.command_matches();
         if let Some(state) = &mut self.picker {
             // Keep the brand visible even when the picker fills a short terminal.
             let area = Rect::new(
@@ -531,8 +532,8 @@ impl App {
             let width = area.width.min(66);
             let (items, title): (Vec<ListItem>, &str) = match self.picker_kind {
                 PickerKind::Commands => (
-                    COMMANDS.iter().map(|c| ListItem::new(*c)).collect(),
-                    " 命令 · ↑↓ Enter · Esc 关闭 ",
+                    command_matches.into_iter().map(ListItem::new).collect(),
+                    " 命令 · ↑↓ 选择 · Tab 补全 · Enter 执行 · Esc 关闭 ",
                 ),
                 PickerKind::AutopilotModels => (
                     self.models.iter().map(|m| ListItem::new(format!("{} {m}", if self.auto_model_selection.contains(m) { "[x]" } else { "[ ]" }))).collect(),
