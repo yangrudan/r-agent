@@ -17,6 +17,7 @@ mod sse;
 mod tools;
 mod mcp;
 mod trace;
+mod trace_summary;
 mod tui;
 mod usage;
 mod workflow;

@@ -40,6 +40,7 @@ enum Update {
     AutoControl(u64, String, mpsc::UnboundedSender<Control>),
     AutoEvent(u64, String, AgentEvent),
     AutoNodeDone(u64, String, String, Option<String>),
+    AutoReport(u64,String),
     AutoDone(u64),
     SkillInstalled(Result<crate::skills::Skill, String>),
     PerfettoExport(Result<std::path::PathBuf, String>),
@@ -682,6 +683,7 @@ impl App {
                     _ => {}
                 }
             }
+            Update::AutoReport(id, text) if id==self.request_id => {if let Some(turn)=self.turns.last_mut(){turn.note.push_str(&format!("{text}\n"));}}
             Update::AutoNodeDone(id, node, answer, error) if id == self.request_id => {
                 self.auto_controls.remove(&node);
                 self.auto_approvals.retain(|(pending, _, _, _, _)| pending != &node);
@@ -1829,6 +1831,7 @@ async fn run_autopilot(plan: crate::workflow::Plan, configs: Vec<Config>, tx: mp
     let bridge = tokio::spawn(async move {
         while let Some(event) = event_rx.recv().await {
             let update = match event {
+                crate::engine::Event::Report(id,text) => Update::AutoReport(id,text),
                 crate::engine::Event::NodeDone(id,node,answer,error) => Update::AutoNodeDone(id,node,answer,error),
                 crate::engine::Event::Done(id) => Update::AutoDone(id),
                 crate::engine::Event::Agent(id,node,event) => Update::AutoEvent(id,node,event),

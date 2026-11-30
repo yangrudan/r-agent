@@ -1,7 +1,7 @@
 use crate::{agent::{self, Control}, config::Config, message::Message};
 use tokio::sync::mpsc;
 use std::time::Duration;
-pub enum Event { NodeDone(u64,String,String,Option<String>), Done(u64), Agent(u64,String,agent::Event), Control(u64,String,mpsc::UnboundedSender<Control>) }
+pub enum Event { Report(u64,String), NodeDone(u64,String,String,Option<String>), Done(u64), Agent(u64,String,agent::Event), Control(u64,String,mpsc::UnboundedSender<Control>) }
 pub(crate) fn incomplete_autopilot_result(task: &str, answer: &str, history: &[Message]) -> Option<String> {
     let text = answer.trim();
     if let Some(reason) = text.strip_prefix("AUTOPILOT_BLOCKED:") {
@@ -44,6 +44,7 @@ pub async fn run(
         let _ = tx.send(Event::NodeDone(run_id, "workflow".into(), String::new(), Some(format!("{error:#}"))));
         let _ = tx.send(Event::Done(run_id)); lifecycle.finish(serde_json::json!({"status":"failed","reason":"startup_or_persistence_error"})); return;
     }
+    if let Some(t)=&workflow_trace {t.value_event("plan_loaded",serde_json::json!({"nodes":plan.nodes.len()}),serde_json::to_value(&plan).expect("serializable plan"));}
     if let Some(saved) = &previous {
         let unsafe_state = saved.nodes.iter().any(|(id, entry)| {
             !plan.nodes.iter().any(|n| &n.id == id)
@@ -73,6 +74,7 @@ pub async fn run(
         let validity = crate::node_state::validate_success(&node.id, &plan, &progress, &verification_sandbox);
         if let Some(saved) = progress.nodes.get_mut(&node.id) {
             if saved.state == "succeeded" {
+                if validity.is_ok() {if let Some(t)=&workflow_trace {t.node_event(&node.id,0,"resume_skipped",serde_json::json!({"reason":"verified_success"}));}}
                 if let Err(failure) = validity {
                     if let Some(t)=&workflow_trace { t.node_event(&node.id,0,"dependency_invalidated",serde_json::json!({"stage":"resume","reason":"receipt_or_output_changed","error":format!("{failure:#}")})); }
                     let error="节点验收证据缺失或文件已变化，请核实后重新规划".to_owned();
@@ -272,6 +274,12 @@ pub async fn run(
     let states:std::collections::BTreeMap<_,_>=progress.nodes.iter().map(|(id,n)|(id.clone(),n.state.clone())).collect();
     lifecycle.finish(serde_json::json!({"status":if *cancelled.borrow(){"cancelled"}else if states.values().all(|s|s=="succeeded"){"succeeded"}else{"failed"},"nodes":states}));
     if let Some(t)=&workflow_trace {if let Err(error)=t.check_async().await {let _=tx.send(Event::NodeDone(run_id,"trace".into(),String::new(),Some(format!("诊断记录失败，节点持久化结果保持原状：{error:#}"))));}}
+    if let Some(path)=configs[0].trace_file.clone() {
+        match tokio::task::spawn_blocking(move||crate::trace_summary::export(&path)).await {
+            Ok(Ok((json,markdown)))=>{let _=tx.send(Event::Report(run_id,format!("执行摘要：{} · {}",markdown.display(),json.display())));},
+            error=>{let _=tx.send(Event::Report(run_id,format!("执行摘要生成失败：{error:?}")));},
+        }
+    }
     let _ = tx.send(Event::Done(run_id));
 }
 
@@ -505,6 +513,8 @@ mod structured_tests {
         run(plan.clone(),vec![config.clone()],tx,101,cancelled,Some(saved.clone())).await;
         while let Ok(event)=rx.try_recv(){assert!(!matches!(event,Event::Agent(..)),"valid resume must not invoke a model");}
         assert!(crate::workflow::Progress::load(root.path()).unwrap().unwrap().nodes.values().all(|n|n.state=="succeeded"));
+        let resumed_rows:Vec<Value>=std::fs::read_to_string(config.trace_file.as_ref().unwrap()).unwrap().lines().map(|s|serde_json::from_str(s).unwrap()).collect();
+        assert_eq!(trace_rows_count(&resumed_rows,"resume_skipped"),4);
         std::fs::write(root.path().join("seed.json"),r#"{"amount":44,"enabled":true}"#).unwrap();
         let (tx,mut rx)=mpsc::unbounded_channel();let (_cancel,cancelled)=tokio::sync::watch::channel(false);
         run(plan,vec![config],tx,102,cancelled,Some(saved)).await;

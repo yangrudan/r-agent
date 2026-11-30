@@ -1,0 +1,530 @@
+//! Offline, bounded-memory execution summaries. Never emits conversation/SSE bodies.
+use crate::usage::TokenUsage;
+use anyhow::{Context, Result};
+use serde::Serialize;
+use serde_json::{json, Value};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs::File,
+    io::{BufRead, BufReader, Read},
+    path::Path,
+};
+
+#[derive(Default, Serialize)]
+pub struct Node {
+    state: String,
+    attempts: BTreeSet<String>,
+    models: BTreeSet<String>,
+    duration_ms: Option<u64>,
+    checks_passed: usize,
+    checks_failed: usize,
+    failures: BTreeSet<String>,
+    recoveries: Vec<Value>,
+    dependencies: Vec<String>,
+    blocked_by: Vec<String>,
+    resumed: bool,
+    usage: Value,
+}
+#[derive(Default, Clone)]
+struct Request {
+    usage: TokenUsage,
+    node_id: Option<String>,
+}
+#[derive(Default, Serialize)]
+pub struct Execution {
+    kind: String,
+    status: String,
+    duration_ms: Option<u64>,
+    nodes: BTreeMap<String, Node>,
+    plan_digest: Option<String>,
+    checks_passed: usize,
+    checks_failed: usize,
+    recoveries: Vec<Value>,
+    usage: Value,
+    #[serde(skip)]
+    requests: BTreeMap<String, Request>,
+    #[serde(skip)]
+    started: bool,
+    #[serde(skip)]
+    finished: bool,
+}
+#[derive(Default, Serialize)]
+pub struct Summary {
+    schema_version: u8,
+    complete: bool,
+    records: usize,
+    warnings: BTreeSet<String>,
+    executions: BTreeMap<String, Execution>,
+}
+fn strings(value: &Value) -> Vec<String> {
+    value
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+fn usage(requests: &BTreeMap<String, Request>) -> Value {
+    let mut totals = TokenUsage::default();
+    for request in requests.values() {
+        macro_rules! sum {($($field:ident),*)=>{$(if let Some(n)=request.usage.$field {totals.$field=Some(totals.$field.unwrap_or(0).saturating_add(n));})*};}
+        sum!(input, output, reasoning, cached, total);
+    }
+    json!({"requests":requests.len(),"reported_requests":requests.values().filter(|r|r.usage.reported()).count(),
+        "input_coverage":requests.values().filter(|r|r.usage.input.is_some()).count(),
+        "output_coverage":requests.values().filter(|r|r.usage.output.is_some()).count(),"known_totals":totals})
+}
+fn blockers(
+    id: &str,
+    nodes: &BTreeMap<String, Node>,
+    seen: &mut BTreeSet<String>,
+) -> BTreeSet<String> {
+    let mut result = BTreeSet::new();
+    if !seen.insert(id.into()) {
+        return result;
+    }
+    if let Some(node) = nodes.get(id) {
+        for dep in &node.dependencies {
+            if let Some(parent) = nodes.get(dep) {
+                if matches!(parent.state.as_str(), "blocked" | "needs_review") {
+                    let roots = blockers(dep, nodes, seen);
+                    if roots.is_empty() {
+                        result.insert(dep.clone());
+                    } else {
+                        result.extend(roots);
+                    }
+                } else if matches!(parent.state.as_str(), "failed" | "needs_review" | "stopped") {
+                    result.insert(dep.clone());
+                }
+            }
+        }
+    }
+    result
+}
+
+pub fn inspect(path: &Path) -> Result<Summary> {
+    let mut reader = BufReader::new(File::open(path).context("无法读取trace摘要输入")?);
+    let mut summary = Summary {
+        schema_version: 1,
+        complete: true,
+        ..Default::default()
+    };
+    let mut bytes = 0usize;
+    loop {
+        let mut line = String::new();
+        let count = match reader
+            .by_ref()
+            .take(20 * 1024 * 1024 + 1)
+            .read_line(&mut line)
+        {
+            Ok(n) => n,
+            Err(_) => {
+                summary.warnings.insert("invalid_utf8_or_read_error".into());
+                break;
+            }
+        };
+        if count == 0 {
+            break;
+        }
+        bytes += count;
+        if count > 20 * 1024 * 1024 || bytes > 256 * 1024 * 1024 {
+            summary.warnings.insert("read_limit_reached".into());
+            break;
+        }
+        let row: Value = match serde_json::from_str(&line) {
+            Ok(row) => row,
+            Err(_) => {
+                summary
+                    .warnings
+                    .insert("truncated_or_invalid_record".into());
+                break;
+            }
+        };
+        summary.records += 1;
+        let Some(id) = row["workflow_id"]
+            .as_str()
+            .or_else(|| row["run_id"].as_str())
+        else {
+            summary.warnings.insert("missing_execution_id".into());
+            continue;
+        };
+        let event = row["event"].as_str().unwrap_or("");
+        let data = &row["data"];
+        let group = summary.executions.entry(id.into()).or_default();
+        if group.kind.is_empty() {
+            group.kind = if row["workflow_id"].is_string() {
+                "workflow"
+            } else {
+                "standalone"
+            }
+            .into();
+        }
+        match event {
+            "workflow_started" => {
+                group.started = true;
+                group.kind = "workflow".into();
+                for node in data["nodes"].as_array().into_iter().flatten() {
+                    if let Some(id) = node["id"].as_str() {
+                        group.nodes.entry(id.into()).or_default().dependencies =
+                            strings(&node["depends_on"]);
+                    }
+                }
+            }
+            "planning_started" => {
+                group.started = true;
+                group.kind = "planning".into();
+            }
+            "run_start" if !row["workflow_id"].is_string() => {
+                group.started = true;
+            }
+            "workflow_finished" | "planning_finished" => {
+                group.finished = true;
+                group.status = data["status"].as_str().unwrap_or("unknown").into();
+                group.duration_ms = data["duration_ms"].as_u64();
+                if let Some(nodes) = data["nodes"].as_object() {
+                    for (id, state) in nodes {
+                        group.nodes.entry(id.clone()).or_default().state =
+                            state.as_str().unwrap_or("unknown").into();
+                    }
+                }
+            }
+            "run_end" if !row["workflow_id"].is_string() => {
+                group.finished = true;
+                group.status = if data["cancelled"] == true {
+                    "cancelled"
+                } else if !data["error"].is_null() {
+                    "failed"
+                } else {
+                    "succeeded"
+                }
+                .into();
+                group.duration_ms = row["elapsed_ms"].as_u64();
+            }
+            "plan_created" | "plan_loaded" => {
+                group.plan_digest = data["value_digest"].as_str().map(str::to_owned);
+            }
+            _ => {}
+        }
+        if let Some(request) = row["request_id"].as_str() {
+            if matches!(event, "model_request" | "model_response") {
+                let entry = group.requests.entry(request.into()).or_default();
+                if let Some(node) = row["node_id"].as_str() {
+                    entry.node_id = Some(node.into());
+                }
+                if event == "model_response" {
+                    if let Ok(usage) = serde_json::from_value::<TokenUsage>(data["usage"].clone()) {
+                        entry.usage.merge(&usage);
+                    }
+                }
+            }
+        }
+        let recovery = if matches!(
+            event,
+            "generation_recovery" | "protocol_recovery" | "node_retry_scheduled"
+        ) {
+            Some(
+                json!({"failure":data["failure"],"action":data["action"],"reason":data["reason"],"attempt_id":row["attempt_id"]}),
+            )
+        } else {
+            None
+        };
+        if let Some(recovery) = &recovery {
+            group.recoveries.push(recovery.clone());
+        }
+        if event == "verification_check_passed" {
+            group.checks_passed += 1;
+        }
+        if event == "verification_check_failed" {
+            group.checks_failed += 1;
+        }
+        if let Some(node) = row["node_id"].as_str() {
+            let entry = group.nodes.entry(node.into()).or_default();
+            match event {
+                "node_started" => {
+                    entry.state = "running".into();
+                    if let Some(id) = row["attempt_id"].as_str() {
+                        entry.attempts.insert(id.into());
+                    }
+                }
+                "node_finished" => {
+                    entry.state = data["state"].as_str().unwrap_or("unknown").into();
+                    if let Some(n) = data["duration_ms"].as_u64() {
+                        entry.duration_ms = Some(entry.duration_ms.unwrap_or(0) + n);
+                    }
+                }
+                "resume_skipped" => {
+                    entry.state = "succeeded".into();
+                    entry.resumed = true;
+                }
+                "dependency_invalidated" => {
+                    entry.state = "needs_review".into();
+                    entry.failures.insert("dependency_invalidated".into());
+                }
+                "model_selected" => {
+                    if let Some(model) = data["model"].as_str() {
+                        entry.models.insert(model.into());
+                    }
+                }
+                "verification_check_passed" => entry.checks_passed += 1,
+                "verification_check_failed" => {
+                    entry.checks_failed += 1;
+                    entry.failures.insert("verification_failed".into());
+                }
+                "outputs_verification_failed" => {
+                    entry.failures.insert("output_contract_failed".into());
+                }
+                "parser_error" => {
+                    entry.failures.insert("protocol_or_validation_error".into());
+                }
+                "tool_result" if data["ok"] == false => {
+                    entry.failures.insert("tool_failed".into());
+                }
+                _ => {}
+            }
+            if let Some(recovery) = recovery {
+                entry.recoveries.push(recovery);
+            }
+        }
+    }
+    for group in summary.executions.values_mut() {
+        group.usage = usage(&group.requests);
+        if !group.started || !group.finished {
+            group.status = "incomplete".into();
+            summary.warnings.insert("missing_lifecycle_boundary".into());
+        }
+        if group.nodes.values().any(|n| n.state == "running") {
+            summary.warnings.insert("unfinished_node".into());
+        }
+        for (id, node) in &mut group.nodes {
+            node.usage = usage(
+                &group
+                    .requests
+                    .iter()
+                    .filter(|(_, r)| r.node_id.as_deref() == Some(id.as_str()))
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect(),
+            );
+        }
+        let blocked: Vec<_> = group
+            .nodes
+            .iter()
+            .filter(|(_, n)| matches!(n.state.as_str(), "blocked" | "needs_review"))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in blocked {
+            let causes = blockers(&id, &group.nodes, &mut BTreeSet::new());
+            group.nodes.get_mut(&id).unwrap().blocked_by = causes.into_iter().collect();
+        }
+    }
+    if summary.records == 0 {
+        summary.warnings.insert("empty_trace".into());
+    }
+    summary.complete = summary.warnings.is_empty();
+    Ok(summary)
+}
+fn cell(text: &str) -> String {
+    text.replace('|', "\\|")
+        .replace(['\n', '\r'], " ")
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect()
+}
+pub fn markdown(summary: &Summary) -> String {
+    let mut text = format!(
+        "# 执行摘要\n\n记录：{} · 完整性：{}\n",
+        summary.records,
+        if summary.complete {
+            "完整"
+        } else {
+            "不完整"
+        }
+    );
+    if !summary.warnings.is_empty() {
+        text.push_str(&format!(
+            "\n注意：{}\n",
+            summary
+                .warnings
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    for (id, group) in &summary.executions {
+        text.push_str(&format!(
+            "\n## {}\n\n类型：{} · 状态：{} · 耗时：{}\n",
+            cell(id),
+            cell(&group.kind),
+            cell(&group.status),
+            group
+                .duration_ms
+                .map_or("未知".into(), |n| format!("{n} ms"))
+        ));
+        let amount = |key: &str| {
+            group.usage["known_totals"][key]
+                .as_u64()
+                .map_or("未知".into(), |n| n.to_string())
+        };
+        text.push_str(&format!(
+            "\n已报告用量：入 {} · 出 {} · 思考 {}；有用量的请求 {}/{}（缺失值不按0计算）。\n",
+            amount("input"),
+            amount("output"),
+            amount("reasoning"),
+            group.usage["reported_requests"],
+            group.usage["requests"]
+        ));
+        if !group.nodes.is_empty() {
+            text.push_str("\n| 节点 | 状态 | 尝试数 | 耗时 | 验收通过/失败 | 阻塞来源 |\n|---|---|---:|---|---|---|\n");
+            for (id, node) in &group.nodes {
+                text.push_str(&format!(
+                    "| {} | {}{} | {} | {} | {}/{} | {} |\n",
+                    cell(id),
+                    cell(&node.state),
+                    if node.resumed {
+                        "（恢复跳过）"
+                    } else {
+                        ""
+                    },
+                    node.attempts.len(),
+                    node.duration_ms
+                        .map_or("未知".into(), |n| format!("{n} ms")),
+                    node.checks_passed,
+                    node.checks_failed,
+                    node.blocked_by
+                        .iter()
+                        .map(|s| cell(s))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
+            }
+        }
+        for (id, node) in &group.nodes {
+            if !node.models.is_empty() {
+                text.push_str(&format!(
+                    "\n- {}：模型 {}；已报告用量 {}\n",
+                    cell(id),
+                    cell(&node.models.iter().cloned().collect::<Vec<_>>().join(", ")),
+                    format_args!(
+                        "入 {} · 出 {}（覆盖 {}/{} 请求）",
+                        node.usage["known_totals"]["input"]
+                            .as_u64()
+                            .map_or("未知".into(), |n| n.to_string()),
+                        node.usage["known_totals"]["output"]
+                            .as_u64()
+                            .map_or("未知".into(), |n| n.to_string()),
+                        node.usage["reported_requests"],
+                        node.usage["requests"]
+                    )
+                ));
+            }
+        }
+        for recovery in &group.recoveries {
+            text.push_str(&format!(
+                "\n- 恢复：{} → {}\n",
+                cell(recovery["failure"].as_str().unwrap_or("node_retry")),
+                cell(recovery["action"].as_str().unwrap_or("retry"))
+            ));
+        }
+    }
+    text
+}
+
+pub fn export(path: &Path) -> Result<(std::path::PathBuf, std::path::PathBuf)> {
+    use std::io::Write;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let summary = inspect(path)?;
+    let json_path = path.with_extension("summary.json");
+    let markdown_path = path.with_extension("summary.md");
+    for (target, bytes) in [
+        (&json_path, serde_json::to_vec_pretty(&summary)?),
+        (&markdown_path, markdown(&summary).into_bytes()),
+    ] {
+        if let Ok(metadata) = target.symlink_metadata() {
+            if !metadata.is_file() || metadata.nlink() != 1 {
+                anyhow::bail!("摘要目标必须是独立普通文件");
+            }
+        }
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let temporary = target.with_extension(format!(
+            "tmp-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let result = (|| -> Result<()> {
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&temporary)?;
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            std::fs::rename(&temporary, target)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(&temporary);
+        }
+        result?;
+    }
+    Ok((json_path, markdown_path))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn trace_summary_deduplicates_usage_and_explains_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("trace.jsonl");
+        let mut rows = vec![
+            json!({"event":"workflow_started","data":{"nodes":[{"id":"a","depends_on":[]},{"id":"b","depends_on":["a"]}]}}),
+            json!({"event":"model_request","node_id":"a","request_id":"r","data":{"conversation":"PRIVATE_BODY"}}),
+            json!({"event":"model_response","node_id":"a","request_id":"r","data":{"usage":{"input":10,"output":2},"content":"PRIVATE_BODY"}}),
+            json!({"event":"model_response","node_id":"a","request_id":"r","data":{"usage":{"input":10,"output":2}}}),
+            json!({"event":"node_finished","node_id":"a","data":{"state":"failed"}}),
+            json!({"event":"node_finished","node_id":"b","data":{"state":"blocked"}}),
+            json!({"event":"workflow_finished","data":{"status":"failed","nodes":{"a":"failed","b":"blocked"},"duration_ms":50}}),
+        ];
+        for row in &mut rows {
+            row["workflow_id"] = json!("w");
+        }
+        std::fs::write(
+            &path,
+            rows.iter()
+                .map(Value::to_string)
+                .collect::<Vec<_>>()
+                .join("\n"),
+        )
+        .unwrap();
+        let result = inspect(&path).unwrap();
+        assert!(result.complete);
+        let group = &result.executions["w"];
+        assert_eq!(group.usage["known_totals"]["input"], 10);
+        assert_eq!(group.nodes["b"].blocked_by, vec!["a"]);
+        assert!(!markdown(&result).contains("PRIVATE_BODY"));
+        assert!(!serde_json::to_string(&result)
+            .unwrap()
+            .contains("PRIVATE_BODY"));
+        let (json_path, md_path) = export(&path).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&json_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert!(!std::fs::read_to_string(md_path)
+            .unwrap()
+            .contains("PRIVATE_BODY"));
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(b"\n{partial")
+            .unwrap();
+        assert!(!inspect(&path).unwrap().complete);
+        println!("TRACE_SUMMARY: usage deduplicated; blocked b -> a; bodies excluded; partial trace detected");
+    }
+    use std::io::Write;
+}

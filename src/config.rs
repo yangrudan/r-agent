@@ -84,6 +84,12 @@ pub struct Config {
     /// JSONL trace 文件；未指定时默认使用工作区 r-agent-trace.jsonl
     #[arg(long)]
     pub trace_file: Option<std::path::PathBuf>,
+    /// 离线生成执行摘要（Markdown），不调用模型或执行工具
+    #[arg(long, conflicts_with_all=["prompt","replay","perf"])]
+    pub trace_summary: Option<std::path::PathBuf>,
+    /// 以结构化 JSON 输出执行摘要
+    #[arg(long, requires="trace_summary")]
+    pub trace_summary_json: bool,
     /// 将现有 JSONL trace 转为 Perfetto 可打开的 Chrome Trace JSON
     #[arg(long, num_args = 2, value_names = ["原文件", "目标文件"], conflicts_with = "prompt")]
     pub perf: Option<Vec<std::path::PathBuf>>,

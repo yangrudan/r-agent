@@ -61,6 +61,12 @@ pub async fn run() -> Result<()> {
     if config.mcp_config.is_none() {
         config.mcp_config = default_mcp_config();
     }
+    if let Some(path)=&config.trace_summary {
+        let summary=crate::trace_summary::inspect(path)?;
+        if config.trace_summary_json {println!("{}",serde_json::to_string_pretty(&summary)?);}
+        else {print!("{}",crate::trace_summary::markdown(&summary));}
+        return Ok(());
+    }
     if let Some(paths) = &config.perf {
         let [input, output] = paths.as_slice() else {
             unreachable!("clap 要求 --perf 恰好两个路径")
