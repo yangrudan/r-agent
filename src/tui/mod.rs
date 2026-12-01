@@ -1546,7 +1546,7 @@ impl App {
         let command=self.picker.as_ref().and_then(ListState::selected).and_then(|i|self.command_matches().get(i).copied());
         if let Some(command)=command {
             self.reset_input();self.insert_input(command);
-            if matches!(command,"/read"|"/steer"|"/next"|"/plan"|"/autopilot"|"/skill") {self.insert_input(" ");}
+            if matches!(command,"/read"|"/steer"|"/next"|"/plan"|"/review"|"/autopilot"|"/skill") {self.insert_input(" ");}
         }
         self.picker=None;
     }
@@ -1594,7 +1594,7 @@ impl App {
             return false;
         };
         match command {
-            "/read" | "/steer" | "/next" | "/plan" | "/autopilot" | "/skill" => {
+            "/read" | "/steer" | "/next" | "/plan" | "/review" | "/autopilot" | "/skill" => {
                 self.picker = None;
                 self.reset_input();
                 self.insert_input(&format!("{command} "));
@@ -2925,7 +2925,7 @@ mod tests {
 
     #[test]
     fn command_picker_enter_fills_argument_prefix() {
-        for prefix in ["/read ", "/steer ", "/next "] {
+        for prefix in ["/read ", "/steer ", "/next ", "/review "] {
             let mut app = app();
             terminal_event(&mut app, key('/')).unwrap();
             let downs = COMMANDS.iter().position(|c| *c == prefix.trim()).unwrap();
@@ -2936,6 +2936,7 @@ mod tests {
             assert!(app.picker.is_none());
             assert_eq!(app.input, prefix);
             assert_eq!(app.cursor, prefix.len());
+            assert!(app.generation.is_none());
         }
     }
 
