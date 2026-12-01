@@ -828,6 +828,7 @@ fn recover_generation(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)] // Mutable execution state is borrowed by the outer timeout handler.
 async fn inner(
     config: &Config,
     sandbox: &mut Sandbox,

@@ -1228,14 +1228,17 @@ impl App {
                 self.approval = None;
             } else if self.workflow_active {
                 let text = input.strip_prefix("/steer ").unwrap_or(&input).to_owned();
+                let saved = self.plan.as_ref().ok_or_else(|| anyhow::anyhow!("缺少工作流计划"))
+                    .and_then(|plan| crate::workflow::amend(&self.config.workspace, plan, text.clone()));
+                if let Err(error) = saved { self.status = format!("保存补充要求失败：{error:#}"); return false; }
                 let sent = self.auto_controls.values().filter(|tx| tx.send(Control::Steer(text.clone())).is_ok()).count();
                 if sent == 0 {
-                    self.status = "节点正在切换；补充要求仍保留在输入框，请稍后发送".into();
+                    self.status = "补充要求已保存，后续节点会收到；已完成节点未重新审查".into();
                     return false;
                 }
                 self.auto_approvals.clear();
                 self.active_auto_approval = None;
-                self.status = format!("steer 已发送给 {sent} 个运行中的节点；冻结的验收与工具规则继续生效");
+                self.status = format!("steer 已发送给 {sent} 个运行中的节点；后续节点也会收到；已完成节点未重新审查");
             }
             self.remember_input(&input);
             self.reset_input();
@@ -2519,6 +2522,9 @@ mod tests {
     async fn workflow_steer_reaches_active_nodes_and_retains_input_between_nodes() {
         let mut app = app();
         app.workflow_active = true;
+        let root = tempfile::tempdir().unwrap();
+        app.config.workspace = root.path().into();
+        app.plan = Some(crate::workflow::Plan { goal: "steer test".into(), nodes: vec![] });
         app.generation = Some(tokio::spawn(std::future::pending()));
         app.input = "补充：报告简洁".into();
         app.submit();

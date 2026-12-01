@@ -207,3 +207,45 @@ impl Progress {
         fs::rename(temporary, Self::path(root))?; File::open(directory)?.sync_all()?; Ok(())
     }
 }
+
+/// User-owned workflow amendments survive node transitions and process restarts.
+pub fn amendments(root: &Path, plan: &Plan) -> Result<Vec<String>> {
+    let path = amendment_path(root, plan)?;
+    match fs::read(path) {
+        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(vec![]),
+        Err(e) => Err(e.into()),
+    }
+}
+fn amendment_path(root: &Path, plan: &Plan) -> Result<std::path::PathBuf> {
+    use sha2::{Digest, Sha256};
+    Ok(root.join(".r-agent").join(format!("steer-{:x}.json", Sha256::digest(serde_json::to_vec(plan)?))))
+}
+pub fn amend(root: &Path, plan: &Plan, text: String) -> Result<usize> {
+    let mut items = amendments(root, plan)?;
+    if items.len() >= 64 || text.len() > 16 * 1024 { bail!("工作流补充要求超过预算"); }
+    if items.last() == Some(&text) { return Ok(items.len()); }
+    items.push(text);
+    let path = amendment_path(root, plan)?;
+    fs::create_dir_all(root.join(".r-agent"))?;
+    let mut temp = tempfile::NamedTempFile::new_in(root.join(".r-agent"))?;
+    serde_json::to_writer(temp.as_file_mut(), &items)?;
+    temp.as_file().sync_all()?;
+    temp.persist(path)?;
+    Ok(items.len())
+}
+
+#[cfg(test)]
+mod amendment_tests {
+    use super::*;
+    #[test]
+    fn amendments_survive_restart_and_are_bound_to_plan() {
+        let root = tempfile::tempdir().unwrap();
+        let plan = Plan { goal: "original".into(), nodes: vec![] };
+        assert_eq!(amend(root.path(), &plan, "focus concurrency".into()).unwrap(), 1);
+        assert_eq!(amend(root.path(), &plan, "focus concurrency".into()).unwrap(), 1);
+        assert_eq!(amendments(root.path(), &plan).unwrap(), vec!["focus concurrency"]);
+        let other = Plan { goal: "other".into(), nodes: vec![] };
+        assert!(amendments(root.path(), &other).unwrap().is_empty());
+    }
+}
