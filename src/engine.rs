@@ -187,6 +187,7 @@ pub async fn run(
                                 return (
                                     node_id,
                                     agent::Outcome {
+                                        side_effect_started: false,
                                         retryable: false,
                                         history: initial,
                                         error: Some(format!("审查源码预读失败：{error:?}")),
@@ -221,7 +222,8 @@ pub async fn run(
                 }
                 let mut verification = None;
                 let mut data = None;
-                if error.is_none() {
+                let recover_report = error.is_some() && !outcome.cancelled && plan.nodes.iter().any(|n| n.id == node && n.review.is_some());
+                if error.is_none() || recover_report {
                     let current_node = plan.nodes.iter().find(|n| n.id == node).expect("scheduled node");
                     let contract = &current_node.acceptance;
                     let checked = async {
@@ -244,14 +246,12 @@ pub async fn run(
                         Ok::<_, anyhow::Error>((receipt, data))
                     };
                     match tokio::time::timeout_at(shared_budget.deadline(configs[0].task_timeout), checked).await {
-                        Ok(Ok((receipt, state))) => { verification = Some(receipt); data = Some(state); },
+                        Ok(Ok((receipt, state))) => { error = None; verification = Some(receipt); data = Some(state); },
                         Ok(Err(failure)) => error = Some(format!("节点独立验收失败：{failure:#}")),
                         Err(_) => error = Some("节点验收达到任务总时限".into()),
                     }
                 }
-                let had_side_effect = outcome.history.iter().any(|message| matches!(message,
-                    Message::ToolResult { name, .. } if matches!(name.as_str(), "write_file" | "edit_file" | "submit_review" | "execute_shell" | "mcp_call")
-                ));
+                let had_side_effect = outcome.side_effect_started;
                 let explicit_block = error.as_deref().is_some_and(|message| message.starts_with("节点受阻："));
                 if error.is_some() && outcome.retryable && !explicit_block && !*cancelled.borrow() && !had_side_effect && attempts.get(&node).copied().unwrap_or(0) < 2 {
                     started.remove(&node);

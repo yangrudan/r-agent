@@ -63,6 +63,7 @@ pub enum Event {
 }
 #[derive(Debug)]
 pub struct Outcome {
+    pub side_effect_started: bool,
     pub retryable: bool,
     pub history: Vec<Message>,
     pub error: Option<String>,
@@ -518,6 +519,7 @@ pub async fn run(
     mut controls: mpsc::UnboundedReceiver<Control>,
     emit: impl FnMut(Event),
 ) -> Outcome {
+    let mut side_effect_started = false;
     if !config.autopilot { config.budget = Default::default(); }
     let trace = if config.trace.is_some() { config.trace.clone() } else { match config
         .trace_file
@@ -528,6 +530,7 @@ pub async fn run(
         Ok(trace) => trace,
         Err(error) => {
             return Outcome {
+                side_effect_started: false,
                 retryable: false,
                 history,
                 error: Some(format!("{error:#}")),
@@ -683,6 +686,7 @@ pub async fn run(
             &mut controls,
             &mut cancelled,
             &mut active,
+            &mut side_effect_started,
             &mut emit,
         )
         .await
@@ -736,6 +740,7 @@ pub async fn run(
         }
     }
     Outcome {
+        side_effect_started,
         retryable,
         history,
         error,
@@ -830,6 +835,7 @@ async fn inner(
     controls: &mut mpsc::UnboundedReceiver<Control>,
     cancelled: &mut bool,
     active: &mut Option<(String, String)>,
+    side_effect_started: &mut bool,
     emit: &mut impl FnMut(Event),
 ) -> Result<()> {
     let task_start = history.iter().rposition(|m| matches!(m, Message::User(_))).unwrap_or(0);
@@ -1279,6 +1285,7 @@ async fn inner(
                             _ => (None, None, false),
                         };
                         let side_effect = matches!(plan, tools::Plan::Write { .. } | tools::Plan::Shell { .. } | tools::Plan::Mcp { .. });
+                        *side_effect_started |= side_effect;
                         let operation = crate::operation::Entry { id: operation_id, tool: call.name.clone(), target: plan.approval_target(), state: "in_flight".into(), detail: None, before, after, existed, parent: None };
                         journal.append(&operation)?;
                         *active = Some((response.clone(), call.name.clone()));
