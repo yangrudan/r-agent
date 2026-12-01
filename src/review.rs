@@ -15,7 +15,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     io::Read,
-    path::Path,
+    path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -50,6 +50,10 @@ impl Dimension {
 #[serde(deny_unknown_fields)]
 pub struct Contract {
     pub dimension: Dimension,
+    /// Canonical directory used as the sandbox root for this review run.
+    pub workspace: PathBuf,
+    /// Canonical temporary directory containing this run's JSON reports.
+    pub artifact_dir: PathBuf,
     pub root: String,
     pub report: String,
     pub sources: Fingerprints,
@@ -104,6 +108,19 @@ fn within(path: &str, root: &str) -> bool {
 }
 impl Contract {
     pub fn validate(&self) -> Result<()> {
+        if !self.workspace.is_absolute()
+            || !self.workspace.is_dir()
+            || self.workspace.canonicalize()? != self.workspace
+        {
+            bail!("审查工作区必须是已规范化的绝对目录");
+        }
+        if !self.artifact_dir.is_absolute()
+            || !self.artifact_dir.is_dir()
+            || self.artifact_dir.canonicalize()? != self.artifact_dir
+            || !self.artifact_dir.starts_with(std::env::temp_dir())
+        {
+            bail!("审查报告目录必须是/tmp下已规范化的绝对目录");
+        }
         verification::relative_path(&self.root)?;
         verification::relative_path(&self.report)?;
         let parts: Vec<_> = Path::new(&self.report).components().collect();
@@ -136,6 +153,11 @@ impl Contract {
             }
         }
         Ok(())
+    }
+    pub fn artifact_path(&self, logical: &str) -> Option<PathBuf> {
+        if logical == self.report || self.read_reports.iter().any(|path| path == logical) {
+            Some(self.artifact_dir.join(Path::new(logical).file_name()?))
+        } else { None }
     }
     pub fn instructions(&self) -> String {
         let instructions=format!("当前是独立审查节点{}。源码只读；只允许read_file/list_dir/grep_search及写入本节点报告{}。禁止Shell、MCP、联网和修改源码或其他节点报告。{}\n冻结源文件：{}\n固定范围：scope_file_count={}，scope_truncated={}。\n报告只含字段dimension(固定{}),analysis_mode(固定static),runtime_verified(固定false),reviewed_files(实际读取的相对路径数组),scope_file_count(冻结文件总数),scope_truncated(冻结范围是否截断),coverage_complete(只有完整读取全部冻结文件所有行且未截断时才能true),findings(最多12项),dismissed(普通节点必须空),limitations(非空字符串数组，说明静态与覆盖边界),summary(非空字符串)。finding字段：id(ASCII字母数字下划线),title,severity(critical/high/medium/low),confidence(code_evidence/needs_runtime_validation),impact,recommendation,evidence(1-4项path/start_line/end_line),details(维度所需字段),source_ids(普通节点可省略或填[]，汇总必须引用真实上游ID)。每个专门节点优先报告最重要的1-3项，避免冗长重复。所有文字要具体。只允许列出的字段，不添加note等自定义根字段；source_ids仅属于finding内部，不能放在根对象。汇总source_ids使用维度:id；dismissed每项只含source_id和reason。至少实际读取一份源码；所有reviewed_files及证据行段都须真实read_file覆盖。报告最多24KiB；不要用文档或grep代替源码证据。先完成报告，再以Markdown向用户解释关键发现。",self.dimension.name(),self.report,self.dimension.task(),serde_json::to_string(&self.sources.keys().collect::<Vec<_>>()).expect("source paths"),self.sources.len(),self.truncated,self.dimension.name());
@@ -173,18 +195,20 @@ fn priority(path: &Path, changed: &BTreeSet<std::path::PathBuf>) -> u8 {
 }
 
 pub fn create(config: &Config, target: &str) -> Result<Plan> {
-    let workspace = config.workspace.canonicalize()?;
+    let current_workspace = config.workspace.canonicalize()?;
     let selected = Path::new(target);
     let selected = if selected.is_absolute() {
         selected.to_path_buf()
     } else {
-        workspace.join(selected)
+        current_workspace.join(selected)
     }
     .canonicalize()
     .context("审查路径不存在")?;
-    if !selected.starts_with(&workspace) {
-        bail!("/review仅支持当前工作区内的路径；请用--workspace打开目标项目");
-    }
+    let workspace = if selected.is_dir() {
+        selected.clone()
+    } else {
+        selected.parent().context("审查文件没有父目录")?.to_path_buf()
+    };
     let root = selected
         .strip_prefix(&workspace)?
         .to_str()
@@ -251,9 +275,11 @@ pub fn create(config: &Config, target: &str) -> Result<Plan> {
     if !paths.iter().any(|p| source(Path::new(p))) {
         bail!("目标中没有可审查的源码文件");
     }
-    let sandbox = Sandbox::new(config)?;
+    let mut review_config = config.clone();
+    review_config.workspace = workspace.clone();
+    let sandbox = Sandbox::new(&review_config)?;
     let fingerprints = verification::capture(&sandbox, &paths)?;
-    let base = workspace.join("review-reports");
+    let base = std::env::temp_dir().join("r-agent-review");
     if base
         .symlink_metadata()
         .is_ok_and(|m| m.file_type().is_symlink())
@@ -272,6 +298,7 @@ pub fn create(config: &Config, target: &str) -> Result<Plan> {
         NEXT.fetch_add(1, Ordering::Relaxed)
     );
     fs::create_dir(base.join(&run))?;
+    let artifact_dir = base.join(&run).canonicalize()?;
     let dimensions = [
         Dimension::Performance,
         Dimension::Functional,
@@ -288,6 +315,8 @@ pub fn create(config: &Config, target: &str) -> Result<Plan> {
             let synthesis = dimension == Dimension::Synthesis;
             let contract = Contract {
                 dimension,
+                workspace: workspace.clone(),
+                artifact_dir: artifact_dir.clone(),
                 root: root.clone(),
                 report: reports[dimension.name()].clone(),
                 sources: fingerprints.clone(),
@@ -478,6 +507,10 @@ pub fn authorize(c: &Contract, sandbox: &Sandbox, call: &ToolCall) -> Result<()>
     let writing = matches!(call.name.as_str(), "write_file" | "edit_file");
     let path = call.arguments["path"].as_str().unwrap_or(".");
     let resolved = sandbox.resolve(path, writing)?;
+    if c.artifact_path(path).as_ref() == Some(&resolved) {
+        if writing && path != c.report { bail!("review只能写本节点报告{}", c.report); }
+        return Ok(());
+    }
     let relative = resolved
         .strip_prefix(&sandbox.root)
         .context("review禁止读取工作区外部")?
@@ -661,7 +694,7 @@ pub fn evaluate_traced(
 }
 pub fn evaluate(c: &Contract, sandbox: &Sandbox, history: &[Message]) -> Result<()> {
     revalidate(c, sandbox)?;
-    let path = sandbox.resolve(&c.report, false)?;
+    let path = c.artifact_path(&c.report).context("缺少审查报告物理路径")?;
     let mut bytes = Vec::new();
     tools::regular_file(&path)?
         .take(24 * 1024 + 1)
@@ -878,8 +911,8 @@ mod tests {
     fn report(c: &Contract) -> Value {
         json!({"dimension":c.dimension,"analysis_mode":"static","runtime_verified":false,"scope_file_count":c.sources.len(),"scope_truncated":c.truncated,"coverage_complete":false,"reviewed_files":["demo.py"],"findings":[finding(c.dimension)],"dismissed":[],"limitations":["Static analysis only; runtime behavior not verified"],"summary":"One input-contract risk in read scope"})
     }
-    fn save(root: &Path, c: &Contract, value: &Value) {
-        fs::write(root.join(&c.report), value.to_string()).unwrap();
+    fn save(_root: &Path, c: &Contract, value: &Value) {
+        fs::write(c.artifact_path(&c.report).unwrap(), value.to_string()).unwrap();
     }
     #[test]
     fn review_prioritizes_changes_and_neighbors() {
@@ -889,6 +922,21 @@ mod tests {
         assert_eq!(priority(&root.path().join("z_core/cache.rs"), &changed), 0);
         assert_eq!(priority(&root.path().join("z_core/tests.rs"), &changed), 1);
         assert_eq!(priority(&root.path().join("a_docs/intro.rs"), &changed), 2);
+    }
+    #[test]
+    fn review_accepts_an_absolute_path_outside_the_current_workspace() {
+        let current = tempfile::tempdir().unwrap();
+        let target = tempfile::tempdir().unwrap();
+        fs::write(target.path().join("demo.py"), "def run():\n    return 1\n").unwrap();
+        let mut config = Config::parse_from(["R"]);
+        config.workspace = current.path().to_path_buf();
+
+        let plan = create(&config, target.path().to_str().unwrap()).unwrap();
+        let contract = plan.nodes[0].review.as_ref().unwrap();
+        assert_eq!(contract.workspace, target.path().canonicalize().unwrap());
+        assert_eq!(contract.root, ".");
+        assert!(contract.sources.contains_key("demo.py"));
+        plan.validate_executable().unwrap();
     }
     #[test]
     fn review_template_is_real_fan_out_and_fan_in() {
@@ -956,7 +1004,7 @@ mod tests {
         assert!(tools::prepare(&sandbox, &call(submitted.clone())).is_ok());
         submitted["findings"][0]["source_ids"] = json!(["performance:issue1"]);
         assert!(tools::prepare(&sandbox, &call(submitted.clone())).is_err());
-        assert!(!root.path().join(&c.report).exists());
+        assert!(!c.artifact_path(&c.report).unwrap().exists());
         submitted = report(c);
         submitted["dimension"] = json!("functional");
         assert!(tools::prepare(&sandbox, &call(submitted)).is_err());
@@ -1231,7 +1279,9 @@ mod tests {
             3
         );
         assert_eq!(output["runtime_verified"], false);
-        let sandbox = Sandbox::new(&config).unwrap();
+        let mut verification_config = config.clone();
+        verification_config.review = plan.nodes[3].review.clone();
+        let sandbox = Sandbox::new(&verification_config).unwrap();
         crate::node_state::validate_success("review_synthesis", &plan, &progress, &sandbox)
             .unwrap();
         fs::write(root.path().join("demo.py"), "changed source\n").unwrap();

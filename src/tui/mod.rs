@@ -141,8 +141,8 @@ const COMMANDS: &[&str] = &[
     "/quit",
 ];
 
-/// Parse two optional paths without invoking a shell. Quotes keep spaces in filenames.
-fn perf_args(text: &str) -> Result<Vec<String>, String> {
+/// Parse path arguments without invoking a shell. Quotes keep spaces in filenames.
+fn path_args(text: &str) -> Result<Vec<String>, String> {
     let mut args = Vec::new();
     let mut current = String::new();
     let mut quote = None;
@@ -179,8 +179,8 @@ fn perf_args(text: &str) -> Result<Vec<String>, String> {
     if started {
         args.push(current);
     }
-    if !args.is_empty() && args.len() != 2 || args.iter().any(String::is_empty) {
-        return Err("用法：/perf 或 /perf 原文件 目标文件；路径含空格时加引号".into());
+    if args.iter().any(String::is_empty) {
+        return Err("路径不能为空".into());
     }
     Ok(args)
 }
@@ -712,7 +712,8 @@ impl App {
                 self.controls = None;
                 match result {
                     Ok(plan) => {
-                        if let Err(error) = plan.save(&self.config.workspace) {
+                        let review_workspace = plan.nodes.iter().find_map(|node| node.review.as_ref().map(|review| review.workspace.as_path())).unwrap_or(&self.config.workspace);
+                        if let Err(error) = plan.save(review_workspace) {
                             self.status = format!("保存审查DAG失败：{error}");
                             return;
                         }
@@ -1031,10 +1032,10 @@ impl App {
                 self.status = "请等待当前任务结束，或先停止再启动审查".into();
                 return false;
             }
-            let args = match perf_args(input.strip_prefix("/review").unwrap().trim()) {
+            let args = match path_args(input.strip_prefix("/review").unwrap().trim()) {
                 Ok(args) if args.len() <= 1 => args,
                 _ => {
-                    self.status = "用法：/review [工作区内路径]；带空格路径使用引号".into();
+                    self.status = "用法：/review [路径]；支持绝对路径，带空格路径使用引号".into();
                     return false;
                 }
             };
@@ -1079,7 +1080,10 @@ impl App {
                 let Some(config) = self.config_for_model(selection) else { self.status = format!("模型 {selection} 不在可选列表；用 /model 查看"); return false; };
                 configs.push(config);
             }
-            let previous = match crate::workflow::Progress::load(&self.config.workspace) {
+            let workflow_root = plan.nodes.iter()
+                .find_map(|node| node.review.as_ref().map(|review| review.workspace.as_path()))
+                .unwrap_or(&self.config.workspace);
+            let previous = match crate::workflow::Progress::load(workflow_root) {
                 Ok(value) => value,
                 Err(error) => { self.status = format!("读取 Autopilot 进度失败：{error}"); return false; }
             };
@@ -1171,8 +1175,13 @@ impl App {
                 self.reset_input();
                 return false;
             }
-            let args = match perf_args(input.strip_prefix("/perf").unwrap_or_default()) {
-                Ok(args) => args,
+            let args = match path_args(input.strip_prefix("/perf").unwrap_or_default()) {
+                Ok(args) if args.is_empty() || args.len() == 2 => args,
+                Ok(_) => {
+                    self.status = "用法：/perf 或 /perf 原文件 目标文件；路径含空格时加引号".into();
+                    self.reset_input();
+                    return false;
+                }
                 Err(error) => {
                     self.status = error;
                     self.reset_input();
@@ -3043,11 +3052,11 @@ mod tests {
     }
 
     #[test]
-    fn perf_args_require_zero_or_two_paths_and_closed_quotes() {
-        assert!(perf_args(" ").unwrap().is_empty());
-        assert_eq!(perf_args(" 'input trace.jsonl' \"output trace.json\"").unwrap(), ["input trace.jsonl", "output trace.json"]);
-        assert!(perf_args(" only-one.json").is_err());
-        assert!(perf_args(" 'unclosed").is_err());
+    fn path_args_support_single_review_path_and_closed_quotes() {
+        assert!(path_args(" ").unwrap().is_empty());
+        assert_eq!(path_args(" 'input trace.jsonl' \"output trace.json\"").unwrap(), ["input trace.jsonl", "output trace.json"]);
+        assert_eq!(path_args(" /outside/project").unwrap(), ["/outside/project"]);
+        assert!(path_args(" 'unclosed").is_err());
     }
 
     #[test]

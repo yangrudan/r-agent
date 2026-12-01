@@ -139,6 +139,19 @@ impl Sandbox {
         }
     }
     pub(crate) fn resolve(&self, path: &str, writing: bool) -> Result<PathBuf> {
+        let physical_artifact = self.review.as_ref().and_then(|review| {
+            let candidate = PathBuf::from(path);
+            (candidate.is_absolute() && candidate.parent() == Some(review.artifact_dir.as_path())
+                && review.artifact_path(&review.report).as_ref() == Some(&candidate))
+                .then_some(candidate)
+        });
+        if let Some(mapped) = physical_artifact.or_else(|| self.review.as_ref().and_then(|review| review.artifact_path(path))) {
+            if writing {
+                if fs::symlink_metadata(&mapped).is_ok_and(|m| m.file_type().is_symlink()) { bail!("禁止写入符号链接"); }
+                return Ok(mapped);
+            }
+            return mapped.canonicalize().with_context(|| format!("找不到 {}", mapped.display()));
+        }
         let path = PathBuf::from(crate::files::expand_home(path));
         let path = if path.is_absolute() {
             path
@@ -703,7 +716,7 @@ pub async fn execute_streaming(
     if let Some(review) = &sandbox.review {
         match &plan {
             Plan::Read(_) => {}
-            Plan::Write { path, .. } if path == &sandbox.root.join(&review.report) => {}
+            Plan::Write { path, .. } if Some(path) == review.artifact_path(&review.report).as_ref() => {}
             _ => bail!("review执行器禁止该操作；仅可读源码及写当前节点报告"),
         }
     }
@@ -824,10 +837,18 @@ fn commit_write(
         ffi::CString,
         os::fd::{AsRawFd, FromRawFd},
     };
-    let relative = path.strip_prefix(&sandbox.root)?;
+    let (base, mut directory) = if let Some(review) = &sandbox.review {
+        if path.starts_with(&review.artifact_dir) {
+            (review.artifact_dir.as_path(), File::open(&review.artifact_dir)?)
+        } else {
+            (sandbox.root.as_path(), sandbox.root_dir.try_clone()?)
+        }
+    } else {
+        (sandbox.root.as_path(), sandbox.root_dir.try_clone()?)
+    };
+    let relative = path.strip_prefix(base)?;
     let mut components: Vec<_> = relative.components().collect();
     let filename = components.pop().context("文件名无效")?;
-    let mut directory = sandbox.root_dir.try_clone()?;
     for component in components {
         let std::path::Component::Normal(component) = component else {
             bail!("不允许的路径组件");
@@ -898,14 +919,21 @@ fn commit_write(
         }
         file.sync_all()?;
         let result = if before.is_none() {
-            unsafe {
-                libc::renameat2(
+            // linkat is an atomic no-replace publish and is supported by filesystems
+            // which reject renameat2(RENAME_NOREPLACE), notably some network mounts.
+            let linked = unsafe {
+                libc::linkat(
                     directory.as_raw_fd(),
                     temp.as_ptr(),
                     directory.as_raw_fd(),
                     name.as_ptr(),
-                    libc::RENAME_NOREPLACE,
+                    0,
                 )
+            };
+            if linked == 0 {
+                unsafe { libc::unlinkat(directory.as_raw_fd(), temp.as_ptr(), 0) }
+            } else {
+                linked
             }
         } else {
             unsafe {

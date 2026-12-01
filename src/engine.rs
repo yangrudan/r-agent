@@ -1,6 +1,15 @@
 use crate::{agent::{self, Control}, config::Config, message::Message};
 use tokio::sync::mpsc;
 use std::time::Duration;
+fn validate_node_success(id: &str, plan: &crate::workflow::Plan, progress: &crate::workflow::Progress, base: &Config, sandbox: &crate::tools::Sandbox) -> anyhow::Result<()> {
+    let node = plan.nodes.iter().find(|node| node.id == id);
+    if let Some(review) = node.and_then(|node| node.review.clone()) {
+        let mut config = base.clone();
+        config.review = Some(review);
+        let review_sandbox = crate::tools::Sandbox::new(&config)?;
+        crate::node_state::validate_success(id, plan, progress, &review_sandbox)
+    } else { crate::node_state::validate_success(id, plan, progress, sandbox) }
+}
 pub enum Event { Report(u64,String), NodeDone(u64,String,String,Option<String>), Done(u64), Agent(u64,String,agent::Event), Control(u64,String,mpsc::UnboundedSender<Control>) }
 pub(crate) fn incomplete_autopilot_result(task: &str, answer: &str, history: &[Message]) -> Option<String> {
     let text = answer.trim();
@@ -34,6 +43,11 @@ pub async fn run(
     if configs.is_empty() {
         let _ = tx.send(Event::NodeDone(run_id, "workflow".into(), String::new(), Some("缺少执行模型配置".into())));
         let _ = tx.send(Event::Done(run_id)); return;
+    }
+    let review_workspace = plan.nodes.iter().find_map(|node| node.review.as_ref().map(|review| review.workspace.clone()));
+    let mut configs = configs;
+    if let Some(workspace) = review_workspace {
+        for config in &mut configs { config.workspace = workspace.clone(); }
     }
     let workflow_trace = match configs[0].trace_file.as_ref().map(|path| crate::trace::Trace::open(path, configs[0].trace_content, configs[0].api_key.clone()).map(crate::trace::Trace::workflow)).transpose() {
         Ok(trace) => trace,
@@ -74,7 +88,7 @@ pub async fn run(
     }
     // Revalidate persisted success before permitting any resumed dependent work.
     for node in &plan.nodes {
-        let validity = crate::node_state::validate_success(&node.id, &plan, &progress, &verification_sandbox);
+        let validity = validate_node_success(&node.id, &plan, &progress, &configs[0], &verification_sandbox);
         if let Some(saved) = progress.nodes.get_mut(&node.id) {
             if saved.state == "succeeded" {
                 if validity.is_ok() {if let Some(t)=&workflow_trace {t.node_event(&node.id,0,"resume_skipped",serde_json::json!({"reason":"verified_success"}));}}
@@ -103,7 +117,7 @@ pub async fn run(
                 if started.contains(&node.id) || done.contains_key(&node.id) { continue; }
                 for dependency in &node.depends_on {
                     if done.get(dependency).is_some_and(|r| r.is_ok())
-                        && crate::node_state::validate_success(dependency, &plan, &progress, &verification_sandbox).is_err() {
+                        && validate_node_success(dependency, &plan, &progress, &configs[0], &verification_sandbox).is_err() {
                             let error = "依赖节点验收或结构化状态已失效".to_owned();
                             if let Some(t)=&workflow_trace { t.node_event(dependency,0,"dependency_invalidated",serde_json::json!({"stage":"schedule","affected_node":node.id,"reason":"receipt_or_output_changed"})); }
                             if let Some(saved) = progress.nodes.get_mut(dependency) { saved.state = "needs_review".into(); saved.result = Some(error.clone()); }
@@ -147,7 +161,23 @@ pub async fn run(
                 config.trace = workflow_trace.as_ref().map(|t| t.node_attempt(&node_id, *count, config.api_key.clone()));
                 attempt_times.insert(node.id.clone(),std::time::Instant::now());
                 if let Some(t)=&config.trace {t.log("node_started",serde_json::json!({"model":config.model,"attempt":*count}));}
-                let (input_state, input_versions) = match crate::node_state::inputs(node, &plan, &progress, &verification_sandbox) {
+                let mut input_config = configs[0].clone();
+                input_config.workspace = root.clone();
+                input_config.review = node.review.clone();
+                let input_sandbox_storage;
+                let input_sandbox = if node.review.is_some() {
+                    input_sandbox_storage = match crate::tools::Sandbox::new(&input_config) {
+                        Ok(sandbox) => sandbox,
+                        Err(error) => {
+                            let error = format!("建立节点验收沙箱失败：{error:#}");
+                            done.insert(node.id.clone(), Err(error.clone()));
+                            let _ = tx.send(Event::NodeDone(run_id, node.id.clone(), String::new(), Some(error)));
+                            continue;
+                        }
+                    };
+                    &input_sandbox_storage
+                } else { &verification_sandbox };
+                let (input_state, input_versions) = match crate::node_state::inputs(node, &plan, &progress, input_sandbox) {
                     Ok(value) => value,
                     Err(error) => {
                         let error = format!("绑定结构化输入失败：{error:#}");
@@ -232,21 +262,29 @@ pub async fn run(
                     let current_node = plan.nodes.iter().find(|n| n.id == node).expect("scheduled node");
                     let contract = &current_node.acceptance;
                     let checked = async {
+                        let mut review_config = configs[0].clone();
+                        review_config.workspace = root.clone();
+                        review_config.review = current_node.review.clone();
+                        let review_sandbox;
+                        let check_sandbox = if current_node.review.is_some() {
+                            review_sandbox = crate::tools::Sandbox::new(&review_config)?;
+                            &review_sandbox
+                        } else { &verification_sandbox };
                         let _guard = crate::tools::mutation_lock(&root).await?;
                         if *cancelled.borrow() { anyhow::bail!("验收被取消"); }
                         if let Some(review) = &current_node.review {
                             crate::review::evaluate_traced(
                                 review,
-                                &verification_sandbox,
+                                check_sandbox,
                                 &outcome.history,
                                 attempt_trace.as_ref(),
                                 "executor",
                             )?;
                         }
-                        let receipt = crate::verification::evaluate_traced(contract, &verification_sandbox, &outcome.history, attempt_trace.as_ref(), "executor")?;
-                        let (_, versions) = crate::node_state::inputs(current_node, &plan, &progress, &verification_sandbox)?;
+                        let receipt = crate::verification::evaluate_traced(contract, check_sandbox, &outcome.history, attempt_trace.as_ref(), "executor")?;
+                        let (_, versions) = crate::node_state::inputs(current_node, &plan, &progress, check_sandbox)?;
                         if versions != input_versions { anyhow::bail!("节点执行期间上游结构化状态发生变化"); }
-                        let mut data = crate::node_state::collect_traced(&node, &current_node.outputs, &verification_sandbox, input_versions.clone(), attempt_trace.as_ref())?;
+                        let mut data = crate::node_state::collect_traced(&node, &current_node.outputs, check_sandbox, input_versions.clone(), attempt_trace.as_ref())?;
                         data.inputs = crate::node_state::bindings(current_node, &progress)?;
                         Ok::<_, anyhow::Error>((receipt, data))
                     };
@@ -293,7 +331,8 @@ pub async fn run(
                     {
                         if let Some(data) = progress.nodes[&node].data.as_ref() {
                             let report = &data.outputs["report"];
-                            let _=tx.send(Event::Report(run_id,format!("审查报告：{}；静态审查，实际读取{}/{}个冻结文件；未运行测试或性能基准。",root.join(&contract.report).display(),report["reviewed_files"].as_array().map_or(0,Vec::len),report["scope_file_count"])));
+                            let report_path=contract.artifact_path(&contract.report).unwrap_or_else(||root.join(&contract.report));
+                            let _=tx.send(Event::Report(run_id,format!("审查报告：{}；静态审查，实际读取{}/{}个冻结文件；未运行测试或性能基准。",report_path.display(),report["reviewed_files"].as_array().map_or(0,Vec::len),report["scope_file_count"])));
                         }
                     }}
                 let _ = tx.send(Event::NodeDone(run_id, node.clone(), answer.clone(), error.clone()));
@@ -315,7 +354,7 @@ pub async fn run(
         }
     }
     for node in &plan.nodes {
-        let valid = crate::node_state::validate_success(&node.id, &plan, &progress, &verification_sandbox).is_ok();
+        let valid = validate_node_success(&node.id, &plan, &progress, &configs[0], &verification_sandbox).is_ok();
         if let Some(saved) = progress.nodes.get_mut(&node.id) {
             if saved.state == "succeeded" && !valid {
                 if let Some(t)=&workflow_trace { t.node_event(&node.id,0,"dependency_invalidated",serde_json::json!({"stage":"final","reason":"receipt_or_output_changed"})); }

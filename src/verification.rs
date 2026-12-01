@@ -71,8 +71,10 @@ pub struct Receipt { pub checks: Vec<Check>, pub fingerprints: Fingerprints, pub
 
 fn file_bytes(sandbox: &Sandbox, path: &str) -> Result<Vec<u8>> {
     relative_path(path)?;
+    let logical = path;
     let path = sandbox.resolve(path, false)?;
-    if !path.starts_with(&sandbox.root) { bail!("验收只支持工作区内文件"); }
+    let review_artifact = sandbox.review.as_ref().and_then(|review| review.artifact_path(logical));
+    if !path.starts_with(&sandbox.root) && review_artifact.as_ref() != Some(&path) { bail!("验收只支持工作区内文件"); }
     let mut bytes = Vec::new();
     crate::tools::regular_file(&path)?.take(16 * 1024 * 1024 + 1).read_to_end(&mut bytes)?;
     if bytes.len() > 16 * 1024 * 1024 { bail!("验收文件超出 16 MiB 预算"); }
@@ -88,6 +90,13 @@ pub fn capture(sandbox: &Sandbox, paths: &[String]) -> Result<Fingerprints> {
     let mut visited = 0;
     while let Some(relative) = pending.pop() {
         relative_path(&relative)?;
+        if let Some(artifact) = sandbox.review.as_ref().and_then(|review| review.artifact_path(&relative)) {
+            if !seen_paths.insert(artifact) { continue; }
+            let bytes = file_bytes(sandbox, &relative)?;
+            bytes_left = bytes_left.checked_sub(bytes.len()).context("验收输入总量超过 16 MiB")?;
+            if found.insert(relative.clone(), format!("{:x}", Sha256::digest(&bytes))).is_some() { bail!("验收输入路径指纹键冲突"); }
+            continue;
+        }
         let canonical = sandbox.resolve(&relative, false)?;
         visited += 1;
         if visited > 512 { bail!("验收输入超出 512 个条目预算"); }

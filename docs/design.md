@@ -484,7 +484,7 @@ w3:pA恢复原会话后实际输入/m，确认两个候选可见并保留该输�
 
 ### /review：独立节点审查 DAG（2026-11-30）
 
-`/review`审查当前工作区，`/review src`或带引号的路径审查工作区内子目录/文件。客户端确定性构建四个Review节点：review_performance、review_functional、review_architecture互无依赖且默认用当前模型的三个独立worker并行；review_synthesis必须等待三者验收成功，通过具名Object输入绑定取得完整报告，随后交叉核实、去重和排序。每个worker独立历史、节点身份、输出合同、审批及Trace；不是同一模型回合内的角色模拟。命令直接启动，不增加模型确认步骤，支持原有停止及/autopilot resume。
+`/review`审查当前工作区，`/review src`、绝对路径或带引号的路径可审查任意现存目录/文件。审查 DAG 固定目标所在目录为只读源码根，报告默认写入 `/tmp/r-agent-review/<run>/`，不污染被审查仓库。客户端确定性构建四个Review节点：review_performance、review_functional、review_architecture互无依赖且默认用当前模型的三个独立worker并行；review_synthesis必须等待三者验收成功，通过具名Object输入绑定取得完整报告，随后交叉核实、去重和排序。每个worker独立历史、节点身份、输出合同、审批及Trace；不是同一模型回合内的角色模拟。命令直接启动，不增加模型确认步骤，支持原有停止及/autopilot resume。
 
 维度使用不同报告合同：性能需resource/mechanism/validation_plan，功能需scenario/expected_behavior/observed_behavior，架构需boundary/coupling/consequence。所有发现必须有严重性、置信类别、影响、建议及实际read_file覆盖的证据行；所有reviewed_files也须有真实读取。汇总source_ids引用真实上游维度:id，每条上游发现必须且只能保留/合并一次或有理由驳回，不能静默丢弃或伪造来源。
 
