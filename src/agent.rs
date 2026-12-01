@@ -63,6 +63,7 @@ pub enum Event {
 }
 #[derive(Debug)]
 pub struct Outcome {
+    pub retryable: bool,
     pub history: Vec<Message>,
     pub error: Option<String>,
     pub cancelled: bool,
@@ -527,6 +528,7 @@ pub async fn run(
         Ok(trace) => trace,
         Err(error) => {
             return Outcome {
+                retryable: false,
                 history,
                 error: Some(format!("{error:#}")),
                 cancelled: false,
@@ -685,11 +687,12 @@ pub async fn run(
         )
         .await
     };
+    let mut retryable = true;
     let mut error = match tokio::time::timeout_at(deadline, until_idle(result, &mut progress_rx, Duration::from_secs(config.run_timeout)))
         .await.ok().flatten()
     {
         Some(Ok(())) => None,
-        Some(Err(error)) => Some(format!("{error:#}")),
+        Some(Err(error)) => { retryable = error.downcast_ref::<crate::recovery::Stop>().is_none(); Some(format!("{error:#}")) },
         None => Some(format!(
             "Agent 达到任务总时限或连续 {} 秒无进展，执行已停止{}",
             config.run_timeout,
@@ -733,6 +736,7 @@ pub async fn run(
         }
     }
     Outcome {
+        retryable,
         history,
         error,
         cancelled,
@@ -799,14 +803,14 @@ fn recover_generation(
     emit(Event::Reset);
     if let Err(error)=budget.recover(failure) {
         if let Some(t)=&config.trace {t.log("generation_recovery",json!({"failure":failure.code(),"action":"stop","error":format!("{error:#}")}));}
-        return Err(error);
+        return Err(crate::recovery::Stop(format!("{error:#}")).into());
     }
     if failure.needs_switch() {
         rejected.insert(current.to_owned());
         let next = next_healthy_model(config, rejected);
         let Some(next) = next else {
             if let Some(t)=&config.trace {t.log("generation_recovery",json!({"failure":failure.code(),"action":"stop","reason":"no_healthy_model"}));}
-            bail!("恢复止损：{}；没有尚未失败的备用模型，禁止重复请求异常模型", failure.label());
+            return Err(crate::recovery::Stop(format!("恢复止损：{}；没有尚未失败的备用模型，禁止重复请求异常模型", failure.label())).into());
         };
         state.protocol_fallback = true;
         state.recovery_model = Some(next.clone());

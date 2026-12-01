@@ -187,6 +187,7 @@ pub async fn run(
                                 return (
                                     node_id,
                                     agent::Outcome {
+                                        retryable: false,
                                         history: initial,
                                         error: Some(format!("审查源码预读失败：{error:?}")),
                                         cancelled: false,
@@ -252,7 +253,7 @@ pub async fn run(
                     Message::ToolResult { name, .. } if matches!(name.as_str(), "write_file" | "edit_file" | "submit_review" | "execute_shell" | "mcp_call")
                 ));
                 let explicit_block = error.as_deref().is_some_and(|message| message.starts_with("节点受阻："));
-                if error.is_some() && !explicit_block && !*cancelled.borrow() && !had_side_effect && attempts.get(&node).copied().unwrap_or(0) < 2 {
+                if error.is_some() && outcome.retryable && !explicit_block && !*cancelled.borrow() && !had_side_effect && attempts.get(&node).copied().unwrap_or(0) < 2 {
                     started.remove(&node);
                     if let Some(t)=&workflow_trace {t.node_event(&node,attempts[&node],"node_retry_scheduled",serde_json::json!({"error":error,"delay_ms":1000}));}
                     progress.nodes.insert(node.clone(), crate::workflow::NodeProgress { state: "retrying".into(), result: error, model: None, verification: None, data: None });
@@ -372,6 +373,11 @@ mod verification_tests {
             }
         });
         (format!("http://{address}/v1"),requests,server)
+    }
+    #[test]
+    fn terminal_recovery_survives_error_context() {
+        let error: anyhow::Error = crate::recovery::Stop("no healthy model".into()).into();
+        assert!(error.context("node failed").downcast_ref::<crate::recovery::Stop>().is_some());
     }
     fn plan() -> Plan { Plan { goal: "Write and inspect integration tests".into(), nodes: vec![
         Node { id:"write_tests".into(),task:"Write integration tests".into(),kind:NodeKind::Artifact,depends_on:vec![],acceptance:vec![Check::File { path:"test_cli.py".into(),contains:vec!["def test_cli".into()] }], outputs: Default::default(), inputs: Default::default(),

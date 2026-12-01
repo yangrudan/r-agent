@@ -157,3 +157,11 @@ mod tests {
         assert!(b.recover(Failure::Empty).is_err());
     }
 }
+
+/// Terminal recovery decisions must survive conversion to user-facing text.
+#[derive(Debug)]
+pub struct Stop(pub String);
+impl std::fmt::Display for Stop {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { self.0.fmt(f) }
+}
+impl std::error::Error for Stop {}
