@@ -149,6 +149,29 @@ impl Contract {
     }
 }
 
+/// Use Git's NUL-delimited paths; never execute repository hooks or external diff drivers.
+fn changed_paths(workspace: &Path) -> BTreeSet<std::path::PathBuf> {
+    let mut paths = BTreeSet::new();
+    for args in [vec!["diff", "--no-ext-diff", "--name-only", "-z"], vec!["diff", "--cached", "--no-ext-diff", "--name-only", "-z"], vec!["ls-files", "--others", "--exclude-standard", "-z"]] {
+        if let Ok(output) = std::process::Command::new("git").args(args).current_dir(workspace).output() {
+            if output.status.success() {
+                for path in output.stdout.split(|b| *b == 0).filter(|p| !p.is_empty()) {
+                    if let Ok(path) = std::str::from_utf8(path) {
+                        let full = workspace.join(path);
+                        if inspectable(&full) { paths.insert(full); }
+                    }
+                }
+            }
+        }
+    }
+    paths
+}
+fn priority(path: &Path, changed: &BTreeSet<std::path::PathBuf>) -> u8 {
+    if changed.iter().any(|p| p == path || p.starts_with(path)) { 0 }
+    else if changed.iter().any(|p| p.parent().is_some_and(|parent| path.starts_with(parent))) { 1 }
+    else { 2 }
+}
+
 pub fn create(config: &Config, target: &str) -> Result<Plan> {
     let workspace = config.workspace.canonicalize()?;
     let selected = Path::new(target);
@@ -168,6 +191,7 @@ pub fn create(config: &Config, target: &str) -> Result<Plan> {
         .context("路径不是UTF-8")?;
     let root = if root.is_empty() { "." } else { root }.to_owned();
     verification::relative_path(&root)?;
+    let changed = changed_paths(&workspace);
     let mut pending = vec![selected];
     let mut paths = Vec::new();
     let mut bytes = 0u64;
@@ -185,7 +209,7 @@ pub fn create(config: &Config, target: &str) -> Result<Plan> {
         }
         if metadata.is_dir() {
             let mut children = fs::read_dir(&path)?.collect::<std::io::Result<Vec<_>>>()?;
-            children.sort_by_key(|e| e.file_name());
+            children.sort_by_key(|e| (priority(&e.path(), &changed), e.file_name()));
             for child in children.into_iter().rev() {
                 let name = child.file_name();
                 let name = name.to_string_lossy();
@@ -501,7 +525,8 @@ pub fn prefetch(config: &Config) -> Result<Vec<Message>> {
     let sandbox = Sandbox::new(config)?;
     revalidate(c, &sandbox)?;
     let mut paths: Vec<_> = c.sources.keys().collect();
-    paths.sort_by_key(|p| (!source(Path::new(p)), (*p).clone()));
+    let changed = changed_paths(&sandbox.root);
+    paths.sort_by_key(|p| (priority(&sandbox.root.join(p), &changed), !source(Path::new(p)), (*p).clone()));
     let mut history = Vec::new();
     for path in paths.into_iter().take(6) {
         let call = ToolCall {
@@ -855,6 +880,15 @@ mod tests {
     }
     fn save(root: &Path, c: &Contract, value: &Value) {
         fs::write(root.join(&c.report), value.to_string()).unwrap();
+    }
+    #[test]
+    fn review_prioritizes_changes_and_neighbors() {
+        let root = tempfile::tempdir().unwrap();
+        let changed = BTreeSet::from([root.path().join("z_core/cache.rs")]);
+        assert_eq!(priority(&root.path().join("z_core"), &changed), 0);
+        assert_eq!(priority(&root.path().join("z_core/cache.rs"), &changed), 0);
+        assert_eq!(priority(&root.path().join("z_core/tests.rs"), &changed), 1);
+        assert_eq!(priority(&root.path().join("a_docs/intro.rs"), &changed), 2);
     }
     #[test]
     fn review_template_is_real_fan_out_and_fan_in() {
