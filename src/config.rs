@@ -83,6 +83,12 @@ pub struct Config {
     /// 等待响应头或相邻数据块的最长间隔（秒），每次收到数据后重置
     #[arg(long, default_value = "120", value_parser = clap::value_parser!(u64).range(1..))]
     pub idle_timeout: u64,
+    /// 单次生成总时限；持续有效输出仍受此硬上限约束（秒）
+    #[arg(long, default_value = "600", value_parser = clap::value_parser!(u64).range(1..=3600))]
+    pub generation_timeout: u64,
+    /// 等待首个思考/正文或相邻有效内容的最长间隔（秒）
+    #[arg(long, default_value = "120", value_parser = clap::value_parser!(u64).range(1..))]
+    pub generation_idle_timeout: u64,
     /// JSONL trace 文件；未指定时默认使用工作区 r-agent-trace.jsonl
     #[arg(long)]
     pub trace_file: Option<std::path::PathBuf>,

@@ -902,7 +902,11 @@ async fn inner(
         let request_started = std::time::Instant::now();
         let mut abnormal = false;
         let result = {
+            let (content_progress, mut content_rx) = watch::channel(tokio::time::Instant::now());
             let request = api::stream(&request_config, &messages, |delta| {
+                if matches!(&delta, Delta::Content(text) | Delta::Reasoning(text) if !text.is_empty()) {
+                    let _ = content_progress.send(tokio::time::Instant::now());
+                }
                 match delta {
                     Delta::Model(model) => actual_model = model,
                     Delta::Status(text) => emit(Event::Status(text)),
@@ -938,7 +942,11 @@ async fn inner(
                 }
                 Ok(())
             });
-            let deadline = tokio::time::sleep(recovery_budget.remaining().min(Duration::from_secs(120)));
+            let request = async {
+                until_idle(request, &mut content_rx, Duration::from_secs(config.generation_idle_timeout)).await
+                    .unwrap_or_else(|| Err(anyhow::anyhow!("generation_deadline")))
+            };
+            let deadline = tokio::time::sleep(Duration::from_secs(config.generation_timeout));
             tokio::pin!(request, deadline);
             loop {
                 tokio::select! {

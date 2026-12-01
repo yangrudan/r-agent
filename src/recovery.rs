@@ -19,7 +19,7 @@ impl Failure {
             Self::ThinkingExhausted => "思考耗尽且无正文",
             Self::Truncated => "有效正文截断",
             Self::Anomalous => "异常生成",
-            Self::Deadline => "生成超过120秒",
+            Self::Deadline => "生成达到总时限或有效内容停滞",
         }
     }
     pub fn needs_switch(self) -> bool {
