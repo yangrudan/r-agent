@@ -205,6 +205,43 @@ fn parse_legacy_call(source: &str) -> Result<Action> {
 }
 fn normalize_legacy_object(value: Value) -> Result<ToolCall> {
     let object = value.as_object().context("工具调用必须为单个对象")?;
+    // Observed long-context fallback shape: the model puts the tool name in
+    // `type` and omits `name`. Normalize only the exact two-field call shape;
+    // normal final/tool_call objects and objects with extra fields still take
+    // their stricter paths. Tool schemas and authorization run afterwards.
+    if object.len() == 2
+        && object.contains_key("type")
+        && (object.contains_key("arguments") || object.contains_key("parameters"))
+    {
+        let name = object["type"]
+            .as_str()
+            .context("工具类型必须是字符串")?;
+        if !matches!(name, "tool_call" | "final" | "function")
+            && !name.is_empty()
+            && name.len() <= 128
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            let arguments = object
+                .get("arguments")
+                .or_else(|| object.get("parameters"))
+                .unwrap();
+            let arguments = if let Some(text) = arguments.as_str() {
+                serde_json::from_str(text)?
+            } else {
+                arguments.clone()
+            };
+            if !arguments.is_object() {
+                bail!("工具参数必须是对象");
+            }
+            return Ok(ToolCall {
+                kind: "tool_call".into(),
+                name: name.to_owned(),
+                arguments,
+            });
+        }
+    }
     let function = if let Some(function) = object.get("function") {
         if object
             .keys()
@@ -445,6 +482,7 @@ mod tests {
             r#"我会先读取文件。<tool_call>read_file: {"path":"src/main.rs","start_line":1,"end_line":100}"#,
             r#"<tool_call>{"function":{"name":"read_file","arguments":{"path":"a"}}}</tool_call>"#,
             r#"{"name":"read_file","arguments":{"path":"a"}}"#,
+            r#"{"type":"read_file","arguments":{"path":"a"}}"#,
             r#"<tool_call>list_dir>{"path":"."}</tool_call>"#,
             r#"让我检查环境。<tool_call>execute_shell{"command":"python3 --version"}"#,
         ] {

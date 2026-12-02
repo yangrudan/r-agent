@@ -412,10 +412,9 @@ impl App {
                         .map(|s| Line::from(terminal_text(s)).fg(DIM_CYAN)),
                 );
             }
-            lines.extend(super::markdown::Cache::lines(
-                &mut turn.markdown_cache, &turn.content, chat.width.saturating_sub(2),
-                super::markdown::Theme { text: CREAM, accent: CYAN, muted: DIM_CYAN, code: ORANGE, code_background: PANEL },
-            ).iter().cloned());
+            // Tool output is historical evidence for this turn. Render it before the
+            // answer so bottom-follow lands on the deliverable instead of a stale,
+            // potentially very large Shell transcript.
             if !turn.tool_output.is_empty() {
                 lines.push(Line::from("工具实时输出").fg(ORANGE));
                 lines.extend(turn.tool_output.lines().map(|line| Line::from(terminal_text(line)).fg(DIM_CYAN)));
@@ -427,6 +426,10 @@ impl App {
                         .map(|line| Line::from(terminal_text(line)).fg(DIM_CYAN)),
                 );
             }
+            lines.extend(super::markdown::Cache::lines(
+                &mut turn.markdown_cache, &turn.content, chat.width.saturating_sub(2),
+                super::markdown::Theme { text: CREAM, accent: CYAN, muted: DIM_CYAN, code: ORANGE, code_background: PANEL },
+            ).iter().cloned());
             lines.push(Line::from(""));
         }
         let paragraph =

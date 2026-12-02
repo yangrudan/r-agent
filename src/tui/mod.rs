@@ -2593,6 +2593,21 @@ mod tests {
     }
 
     #[test]
+    fn final_answer_stays_visible_below_long_tool_output() {
+        let mut app = app();
+        app.turns.push(Turn {
+            content: "FINAL_DELIVERABLE_MARKER".into(),
+            tool_output: (0..120).map(|i| format!("shell line {i}\n")).collect(),
+            ..Turn::default()
+        });
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let screen = screen_text(&terminal);
+        assert!(screen.contains("FINAL_DELIVERABLE_MARKER"));
+        assert!(!screen.contains("shell line 0"));
+    }
+
+    #[test]
     fn scrolled_chat_stays_in_place_when_stream_grows() {
         let mut app = app();
         app.turns.push(Turn {

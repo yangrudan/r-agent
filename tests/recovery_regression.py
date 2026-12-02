@@ -32,8 +32,20 @@ class Model(http.server.BaseHTTPRequestHandler):
                 content = '<｜DSML｜tool_calls><｜DSML｜invoke name="read_file">'
             else:
                 reasoning, finish = 'thinking only', 'length'
+        elif self.case == 'protocol_then_two_truncations':
+            if n <= 2:
+                content = '<｜DSML｜tool_calls><｜DSML｜invoke name="read_file">'
+            elif n <= 4:
+                content, finish = 'partial valid prose', 'length'
+            else:
+                content = 'RECOVERED_AFTER_PROTOCOL_AND_TRUNCATION'
         elif self.case == 'truncated':
             content, finish = 'partial valid prose', 'length'
+        elif self.case == 'truncated_then_complete':
+            if body['max_tokens'] == 8192:
+                content, finish = 'partial valid prose', 'length'
+            else:
+                content = 'RECOVERED_LONG_ANSWER'
         elif self.case == 'source':
             observations = [m['content'] for m in body['messages'] if m['content'].startswith('{"tool_result"')]
             if not observations:
@@ -69,7 +81,7 @@ def main():
     results = []
     try:
         with tempfile.TemporaryDirectory(prefix='r-agent-recovery-') as tmp:
-            for case, count, success in [('thinking',2,True), ('degenerate',2,False), ('protocol_then_thinking',3,False), ('truncated',2,False), ('source',4,True)]:
+            for case, count, success in [('thinking',2,True), ('degenerate',2,False), ('protocol_then_thinking',3,False), ('protocol_then_two_truncations',5,True), ('truncated',3,False), ('truncated_then_complete',2,True), ('source',4,True)]:
                 Model.case, Model.requests = case, []
                 workspace = Path(tmp)/case
                 workspace.mkdir()
@@ -80,10 +92,21 @@ def main():
                 env.pop('R_AGENT_MCP_CONFIG', None)
                 result = subprocess.run([str(args.bin.resolve()), '--provider','maas', '--base-url',f'http://127.0.0.1:{server.server_port}/v1','--model','primary','--fallback-models','backup', '--workspace', str(workspace),'--max-steps','12',prompt],env=env,capture_output=True,text=True,timeout=15)
                 requests = Model.requests
+                expected_budgets = ({'truncated':[8192, 16384, 32768],
+                                     'truncated_then_complete':[8192, 16384],
+                                     'protocol_then_two_truncations':[8192, 8192, 8192, 16384, 32768]}.get(case))
                 checks = {'count':len(requests)==count, 'outcome':(result.returncode==0)==success,
-                          'budget_fixed':all(r['max_tokens']==8192 for r in requests)}
-                if case in ('thinking','degenerate','protocol_then_thinking'):
-                    checks['models'] = [r['model'] for r in requests] == (['primary','primary','backup'] if case=='protocol_then_thinking' else ['primary','backup'])
+                          'budget':([r['max_tokens'] for r in requests] == expected_budgets
+                                    if expected_budgets else requests[0]['max_tokens']==8192)}
+                if case == 'truncated_then_complete':
+                    checks['recovered_answer'] = 'RECOVERED_LONG_ANSWER' in result.stdout
+                if case == 'protocol_then_two_truncations':
+                    checks['independent_recovery'] = 'RECOVERED_AFTER_PROTOCOL_AND_TRUNCATION' in result.stdout
+                if case in ('thinking','degenerate','protocol_then_thinking','protocol_then_two_truncations'):
+                    expected_models = (['primary','primary','backup','backup','backup'] if case=='protocol_then_two_truncations'
+                                       else ['primary','primary','backup'] if case=='protocol_then_thinking'
+                                       else ['primary','backup'])
+                    checks['models'] = [r['model'] for r in requests] == expected_models
                 if case == 'source':
                     checks['gate'] = 'a.py:1' in result.stdout and 'DONE WITHOUT SOURCE' not in result.stdout
                     checks['no_model_switch'] = all(r['model']=='primary' for r in requests)

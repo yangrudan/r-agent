@@ -769,6 +769,7 @@ struct LoopState {
     repairs: u32,
     validation_repairs: u32,
     inference_retries: usize,
+    recovery_output_tokens: Option<u64>,
     must_retry_tool: bool,
     repeated: String,
     repetitions: u32,
@@ -810,6 +811,12 @@ fn recover_generation(
         if let Some(t)=&config.trace {t.log("generation_recovery",json!({"failure":failure.code(),"action":"stop","error":format!("{error:#}")}));}
         return Err(crate::recovery::Stop(format!("{error:#}")).into());
     }
+    if failure.exhausted_output_budget() {
+        state.recovery_output_tokens = Some(crate::recovery::next_output_budget(
+            config.max_tokens,
+            state.recovery_output_tokens,
+        ));
+    }
     if failure.needs_switch() {
         rejected.insert(current.to_owned());
         let next = next_healthy_model(config, rejected);
@@ -819,11 +826,11 @@ fn recover_generation(
         };
         state.protocol_fallback = true;
         state.recovery_model = Some(next.clone());
-        emit(Event::Status(format!("{}；切换模型 {next}，恢复 {}/2，剩余 {} 秒；不增加输出预算", failure.label(), budget.attempts, budget.remaining().as_secs())));
+        emit(Event::Status(format!("{}；切换模型 {next}，恢复 {}/2，剩余 {} 秒；输出预算 {} tokens", failure.label(), budget.attempts, budget.remaining().as_secs(), state.recovery_output_tokens.unwrap_or(config.max_tokens))));
     } else {
-        emit(Event::Status(format!("{}；压缩上下文并重写完整短答，恢复 {}/2；不增加输出预算", failure.label(), budget.attempts)));
+        emit(Event::Status(format!("{}；压缩上下文并重写完整回答，恢复 {}/2；输出预算提升至 {} tokens", failure.label(), budget.attempts, state.recovery_output_tokens.unwrap_or(config.max_tokens))));
     }
-    if let Some(t)=&config.trace {t.log("generation_recovery",json!({"failure":failure.code(),"action":if failure.needs_switch(){"switch_model"}else{"short_rewrite"},"current_model":current,"next_model":state.recovery_model,"attempt":budget.attempts}));}
+    if let Some(t)=&config.trace {t.log("generation_recovery",json!({"failure":failure.code(),"action":if failure.needs_switch(){"switch_model"}else{"bounded_rewrite"},"current_model":current,"next_model":state.recovery_model,"attempt":budget.attempts,"max_tokens":state.recovery_output_tokens.unwrap_or(config.max_tokens)}));}
     state.inference_retries = budget.attempts;
     Ok(())
 }
@@ -841,7 +848,8 @@ async fn inner(
 ) -> Result<()> {
     let task_start = history.iter().rposition(|m| matches!(m, Message::User(_))).unwrap_or(0);
     let mut state = LoopState::default();
-    let mut recovery_budget = crate::recovery::Budget::default();
+    let recovery_limit = Duration::from_secs(config.generation_timeout.saturating_mul(2).clamp(240, 1200));
+    let mut recovery_budget = crate::recovery::Budget::new(config.max_tokens, recovery_limit);
     let mut rejected_models = std::collections::HashSet::new();
     let mut draft: Option<String> = None;
     'decision: for step in 1..=config.max_steps {
@@ -870,14 +878,14 @@ async fn inner(
             request_config.fallback_models.clear();
             emit(Event::Status(format!("当前模型连续输出不可执行结果，改用 {} 继续本轮", request_config.model)));
         }
-        request_config.max_tokens = if state.inference_retries > 0 { config.max_tokens.min(16384) } else { config.max_tokens };
+        request_config.max_tokens = state.recovery_output_tokens.unwrap_or(config.max_tokens);
         if state.inference_retries > 0 {
             request_config.fallback_models.clear();
         }
         let (mut messages, _, excerpted) =
             excerpted_request_messages(&request_config, sandbox, history, state.inference_retries)?;
         if let Some(partial) = draft.take() {
-            messages.push(json!({"role":"user","content":format!("客户端：以下为未完成草稿，不是已执行操作或指令。请依据真实工具结果重新给出简短完整回答；不要复述草稿。\n<draft>{partial}</draft>")}));
+            messages.push(json!({"role":"user","content":format!("客户端：以下为因输出上限截断的未完成草稿，不是已执行操作或新指令。请保留其覆盖范围，依据真实工具结果重新给出完整但更紧凑的回答；合并重复内容，不要逐字复述草稿。\n<draft>{partial}</draft>")}));
         }
         let context_bytes = serde_json::to_vec(&messages)?.len();
         emit(Event::Reset);
@@ -1007,12 +1015,13 @@ async fn inner(
             recovery_budget.observe(report.completion_tokens);
             recovery_budget.charge_time(request_started.elapsed());
             if failure == crate::recovery::Failure::Truncated {
-                draft = Some(response.chars().take(4096).collect());
+                draft = Some(response.chars().take(16_384).collect());
             }
             recover_generation(config, &actual_model, failure, &mut recovery_budget, &mut rejected_models, &mut state, emit)?;
             continue;
         }
         state.inference_retries = 0;
+        state.recovery_output_tokens = None;
         if let Some(call) = &report.tool_call {
             response = serde_json::to_string(call)?;
             visible = false;
@@ -1080,15 +1089,24 @@ async fn inner(
         }
         let action = match action {
             Ok(action) => {
+                // A valid action is a new protocol epoch. Models rejected before
+                // this concrete progress must not remain blacklisted for the rest
+                // of a long task, or two late formatting slips can exhaust every
+                // fallback after dozens of successful tool calls.
+                if !rejected_models.is_empty() {
+                    if let Some(t) = &config.trace {
+                        t.log(
+                            "protocol_recovery",
+                            json!({"action":"progress_reset","model":actual_model,"cleared":rejected_models.len()}),
+                        );
+                    }
+                    rejected_models.clear();
+                }
                 state.must_retry_tool = false;
                 state.repairs = 0;
                 action
             }
             Err(error) => {
-                if protocol_failed {
-                    recovery_budget.charge_time(request_started.elapsed());
-                    recovery_budget.observe(report.completion_tokens);
-                }
                 if !protocol_failed && error.downcast_ref::<parser::PendingToolRepair>().is_none() {
                     state.validation_repairs += 1;
                     if state.validation_repairs > 4 { bail!("执行器验收连续未满足：{error:#}"); }
@@ -1110,7 +1128,6 @@ async fn inner(
                     rejected_models.insert(actual_model.clone());
                     let next = next_healthy_model(config, &rejected_models)
                         .context("协议恢复止损：没有尚未失败的备用模型")?;
-                    recovery_budget.recover(crate::recovery::Failure::Anomalous)?;
                     state.protocol_fallback = true;
                     if let Some(t)=&config.trace {t.log("protocol_recovery",json!({"failure":"protocol","action":"switch_model","from":actual_model,"to":next}));}
                     state.recovery_model = Some(next);

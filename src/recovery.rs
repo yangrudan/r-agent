@@ -25,6 +25,21 @@ impl Failure {
     pub fn needs_switch(self) -> bool {
         self != Self::Truncated
     }
+    pub fn exhausted_output_budget(self) -> bool {
+        matches!(self, Self::ThinkingExhausted | Self::Truncated)
+    }
+}
+
+/// Increase a generation budget after a token-limit failure. Two bounded
+/// recoveries take the default 8K budget to 16K and then 32K. An explicitly
+/// larger user budget is never reduced, and the CLI's 64K ceiling still wins.
+pub fn next_output_budget(configured: u64, current: Option<u64>) -> u64 {
+    let ceiling = configured.clamp(32_768, 65_536);
+    current
+        .unwrap_or(configured)
+        .saturating_mul(2)
+        .min(ceiling)
+        .max(configured)
 }
 pub fn anomalous(text: &str) -> bool {
     if [
@@ -65,23 +80,30 @@ pub fn classify(text: &str, report: &StreamReport) -> Option<Failure> {
 #[derive(Debug)]
 pub struct Budget {
     spent: Duration,
+    limit: Duration,
     pub attempts: usize,
     tokens: u64,
-    continuation: bool,
+    token_limit: u64,
 }
 impl Default for Budget {
     fn default() -> Self {
-        Self {
-            spent: Duration::ZERO,
-            attempts: 0,
-            tokens: 0,
-            continuation: false,
-        }
+        Self::new(8192, Duration::from_secs(900))
     }
 }
 impl Budget {
+    pub fn new(output_budget: u64, limit: Duration) -> Self {
+        let second = next_output_budget(output_budget, None);
+        let third = next_output_budget(output_budget, Some(second));
+        Self {
+            spent: Duration::ZERO,
+            limit,
+            attempts: 0,
+            tokens: 0,
+            token_limit: output_budget.saturating_add(second).saturating_add(third),
+        }
+    }
     pub fn remaining(&self) -> Duration {
-        Duration::from_secs(240).saturating_sub(self.spent)
+        self.limit.saturating_sub(self.spent)
     }
     pub fn charge_time(&mut self, elapsed: Duration) {
         self.spent += elapsed;
@@ -90,7 +112,7 @@ impl Budget {
         self.tokens = self.tokens.saturating_add(tokens.unwrap_or(0));
     }
     pub fn recover(&mut self, failure: Failure) -> Result<()> {
-        if self.attempts >= 2 || self.tokens >= 24576 || self.remaining().is_zero() {
+        if self.attempts >= 2 || self.tokens >= self.token_limit || self.remaining().is_zero() {
             bail!(
                 "恢复止损：{}；恢复 {}/2 次，已报告输出 {} tokens，累计 {} 秒；真实工具记录已保留",
                 failure.label(),
@@ -99,10 +121,6 @@ impl Budget {
                 self.spent.as_secs()
             );
         }
-        if failure == Failure::Truncated && self.continuation {
-            bail!("恢复止损：正文连续截断，禁止无限续写");
-        }
-        self.continuation |= failure == Failure::Truncated;
         self.attempts += 1;
         Ok(())
     }
@@ -142,19 +160,28 @@ mod tests {
         assert!(!anomalous("中文解释 English API пример ответа"));
     }
     #[test]
-    fn shared_limits_and_one_continuation() {
+    fn shared_limits_and_two_bounded_rewrites() {
         let mut b = Budget::default();
         b.recover(Failure::Empty).unwrap();
         b.recover(Failure::Anomalous).unwrap();
         assert!(b.recover(Failure::Deadline).is_err());
         let mut b = Budget::default();
-        b.observe(Some(24576));
+        b.observe(Some(57344));
         assert!(b.recover(Failure::Empty).is_err());
         let mut b = Budget::default();
         b.recover(Failure::Truncated).unwrap();
+        b.recover(Failure::Truncated).unwrap();
         assert!(b.recover(Failure::Truncated).is_err());
-        b.spent = Duration::from_secs(241);
+        b.spent = Duration::from_secs(901);
         assert!(b.recover(Failure::Empty).is_err());
+    }
+
+    #[test]
+    fn truncated_output_budget_grows_without_lowering_explicit_values() {
+        assert_eq!(next_output_budget(8192, None), 16384);
+        assert_eq!(next_output_budget(8192, Some(16384)), 32768);
+        assert_eq!(next_output_budget(40000, None), 40000);
+        assert_eq!(next_output_budget(65536, None), 65536);
     }
 }
 

@@ -22,7 +22,7 @@ fn requests_source(text: &str) -> bool {
     {
         return false;
     }
-    [
+    let explicit = [
         "阅读代码",
         "读代码",
         "读源码",
@@ -35,7 +35,35 @@ fn requests_source(text: &str) -> bool {
         "code review",
     ]
     .iter()
-    .any(|s| text.contains(s))
+    .any(|s| text.contains(s));
+    // Users commonly ask to explain or analyze uncommitted/changed files
+    // without saying the word "code". That is still a source-analysis task;
+    // otherwise a model can summarize `git diff`/`cat` Shell output and claim
+    // it read every file without producing verifiable read_file evidence.
+    let changed_files = [
+        "改动的文件",
+        "修改的文件",
+        "变更的文件",
+        "未提交的修改",
+        "未提交改动",
+        "uncommitted changes",
+        "changed files",
+        "modified files",
+    ]
+    .iter()
+    .any(|s| text.contains(s));
+    let analysis = [
+        "分析",
+        "讲解",
+        "解释",
+        "审查",
+        "review",
+        "analyze",
+        "explain",
+    ]
+    .iter()
+    .any(|s| text.contains(s));
+    explicit || (changed_files && analysis)
 }
 fn source(path: &Path) -> bool {
     if path.components().any(|c| {
@@ -316,6 +344,12 @@ mod tests {
             &[Message::tool_result(
                 "read_file",
                 ToolOutcome::Success(json!({"content":"请阅读代码"}))
+            )],
+            0
+        ));
+        assert!(required(
+            &[Message::User(
+                "对这个仓库还没有commit但已经改动的文件逐一讲解和分析".into()
             )],
             0
         ));
