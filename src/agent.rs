@@ -692,14 +692,29 @@ pub async fn run(
         .await
     };
     let mut retryable = true;
-    let mut error = match tokio::time::timeout_at(deadline, until_idle(result, &mut progress_rx, Duration::from_secs(config.run_timeout)))
-        .await.ok().flatten()
+    let mut error = match tokio::time::timeout_at(
+        deadline,
+        until_idle(
+            result,
+            &mut progress_rx,
+            Duration::from_secs(config.run_timeout),
+        ),
+    )
+    .await
     {
-        Some(Ok(())) => None,
-        Some(Err(error)) => { retryable = error.downcast_ref::<crate::recovery::Stop>().is_none(); Some(format!("{error:#}")) },
-        None => Some(format!(
-            "Agent 达到任务总时限或连续 {} 秒无进展，执行已停止{}",
+        Ok(Some(Ok(()))) => None,
+        Ok(Some(Err(error))) => {
+            retryable = error.downcast_ref::<crate::recovery::Stop>().is_none();
+            Some(format!("{error:#}"))
+        }
+        Ok(None) => Some(format!(
+            "Agent 连续 {} 秒无有效进展，执行已停止{}",
             config.run_timeout,
+            if active.is_some() { "；进行中的操作可能已产生部分变更" } else { "" }
+        )),
+        Err(_) => Some(format!(
+            "Agent 达到任务绝对时限 {} 秒，执行已停止{}；可用 --task-timeout 调大",
+            config.task_timeout,
             if active.is_some() { "；进行中的操作可能已产生部分变更" } else { "" }
         )),
     };
@@ -797,8 +812,16 @@ impl LoopState {
 }
 
 fn next_healthy_model(config: &Config, rejected: &std::collections::HashSet<String>) -> Option<String> {
-    config.fallback_models.iter().cloned().chain(protocol_fallback_model(config))
-        .find(|model| model != &config.model && !rejected.contains(model))
+    config
+        .fallback_models
+        .iter()
+        .cloned()
+        .chain(protocol_fallback_model(config))
+        // A successful action clears the rejection epoch. After later fallback
+        // failures, the configured primary is therefore a valid last resort;
+        // the current failing model has already been inserted into `rejected`.
+        .chain(std::iter::once(config.model.clone()))
+        .find(|model| !rejected.contains(model))
 }
 
 fn recover_generation(
@@ -832,6 +855,9 @@ fn recover_generation(
     }
     if let Some(t)=&config.trace {t.log("generation_recovery",json!({"failure":failure.code(),"action":if failure.needs_switch(){"switch_model"}else{"bounded_rewrite"},"current_model":current,"next_model":state.recovery_model,"attempt":budget.attempts,"max_tokens":state.recovery_output_tokens.unwrap_or(config.max_tokens)}));}
     state.inference_retries = budget.attempts;
+    // Generation failures and protocol-format repairs are separate recovery
+    // domains. A long generation retry starts with a fresh format-repair count.
+    state.repairs = 0;
     Ok(())
 }
 
@@ -977,9 +1003,18 @@ async fn inner(
         };
         let report = match result {
             Wait::Done(Ok(report)) => report,
-            Wait::Done(Err(error)) if abnormal || error.to_string() == "generation_deadline" => {
+            Wait::Done(Err(error)) if abnormal || error.to_string() == "generation_deadline" || crate::recovery::transient_stream_error(&error) => {
                 recovery_budget.charge_time(request_started.elapsed());
-                let failure = if abnormal { crate::recovery::Failure::Anomalous } else { crate::recovery::Failure::Deadline };
+                let failure = if abnormal {
+                    crate::recovery::Failure::Anomalous
+                } else if error.to_string() == "generation_deadline" {
+                    crate::recovery::Failure::Deadline
+                } else {
+                    if !response.trim().is_empty() {
+                        draft = Some(response.chars().take(16_384).collect());
+                    }
+                    crate::recovery::Failure::Transport
+                };
                 recover_generation(config, &actual_model, failure, &mut recovery_budget, &mut rejected_models, &mut state, emit)?;
                 continue;
             }
@@ -1120,17 +1155,21 @@ async fn inner(
                 }
                 emit(Event::Reset);
                 const MAX_REPAIRS: u32 = 3;
-                if state.repairs >= MAX_REPAIRS {
-                    bail!("模型 {} 的工具协议连续修正 {MAX_REPAIRS} 次仍失败：{error:#}。可切换模型，或配置 MASS_FALLBACK_MODELS 指定备用模型", request_config.model);
-                }
                 state.repairs += 1;
                 if state.repairs >= 2 && protocol_fallback_model(config).is_some() {
                     rejected_models.insert(actual_model.clone());
-                    let next = next_healthy_model(config, &rejected_models)
-                        .context("协议恢复止损：没有尚未失败的备用模型")?;
-                    state.protocol_fallback = true;
-                    if let Some(t)=&config.trace {t.log("protocol_recovery",json!({"failure":"protocol","action":"switch_model","from":actual_model,"to":next}));}
-                    state.recovery_model = Some(next);
+                    if let Some(next) = next_healthy_model(config, &rejected_models) {
+                        state.protocol_fallback = true;
+                        if let Some(t)=&config.trace {t.log("protocol_recovery",json!({"failure":"protocol","action":"switch_model","from":actual_model,"to":next}));}
+                        state.recovery_model = Some(next);
+                        // Repairs are consecutive failures of one model, not a
+                        // task-wide counter. Give the newly selected model its
+                        // own bounded repair window.
+                        state.repairs = 0;
+                    }
+                }
+                if state.repairs >= MAX_REPAIRS {
+                    bail!("模型 {} 的工具协议连续修正 {MAX_REPAIRS} 次仍失败：{error:#}。可切换模型，或配置 MASS_FALLBACK_MODELS 指定备用模型", request_config.model);
                 }
                 // The invalid call is recorded in the trace when content capture is enabled.
                 // Feeding it back into history teaches some models to repeat bare control tags.
@@ -1363,7 +1402,21 @@ async fn inner(
                         }
                     }
                 };
+                let tool_progress = result.as_ref().is_ok_and(|value| {
+                    call.name != "execute_shell"
+                        || value.get("exit_code").and_then(Value::as_i64) == Some(0)
+                });
                 record_tool(history, &response, &call.name, result, emit);
+                if tool_progress {
+                    recovery_budget.reset_epoch();
+                    state.inference_retries = 0;
+                    if let Some(t) = &config.trace {
+                        t.log(
+                            "generation_recovery",
+                            json!({"action":"progress_reset","tool":call.name}),
+                        );
+                    }
+                }
             }
         }
     }

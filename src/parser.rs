@@ -373,8 +373,39 @@ fn parse_dsml(response: &str) -> Result<Action> {
         }
         rest = remaining.trim();
     }
+    // DeepSeek sometimes emits a generic `tool_call` invoke and puts the real
+    // tool name beside an `arguments` wrapper. This exact two-field envelope
+    // is unambiguous; unwrap it and still run the ordinary tool validation.
+    let (name, arguments) = if name == "tool_call" {
+        if arguments.len() != 2
+            || !arguments.contains_key("name")
+            || !arguments.contains_key("arguments")
+        {
+            bail!("DSML tool_call 包裹必须且只能包含 name 和 arguments");
+        }
+        let tool_name = arguments.remove("name").unwrap();
+        let Value::String(tool_name) = tool_name else {
+            bail!("DSML tool_call name 必须是字符串");
+        };
+        if tool_name.is_empty()
+            || !tool_name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            bail!("DSML tool_call 工具名无效");
+        }
+        let value = arguments.remove("arguments").unwrap();
+        let value = match value {
+            Value::String(text) => serde_json::from_str(&text)
+                .context("DSML arguments 字符串不是合法 JSON")?,
+            value => value,
+        };
+        if !value.is_object() {
+            bail!("DSML arguments 必须是 JSON 对象");
+        }
+        (tool_name, value)
     // Some gateways wrap all parameters in one `arguments` object (the reported case).
-    let arguments = if arguments.contains_key("arguments") {
+    } else if arguments.contains_key("arguments") {
         if arguments.len() != 1 {
             bail!("DSML arguments 包裹不能与其他参数混用");
         }
@@ -390,13 +421,13 @@ fn parse_dsml(response: &str) -> Result<Action> {
         if !value.is_object() {
             bail!("DSML arguments 必须是 JSON 对象");
         }
-        value
+        (name.to_owned(), value)
     } else {
-        Value::Object(arguments)
+        (name.to_owned(), Value::Object(arguments))
     };
     Ok(Action::Tool(ToolCall {
         kind: "tool_call".into(),
-        name: name.to_owned(),
+        name,
         arguments,
     }))
 }
@@ -443,6 +474,7 @@ mod tests {
             r#"<｜DSML｜tool_calls><｜DSML｜invoke name="read_file"><｜DSML｜parameter name="path" string="true">src/main.rs</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜tool_calls>"#,
             r#"<｜DSML｜_call><｜DSML｜invoke name="read_file"><｜DSML｜parameter name="path" string="true">src/main.rs</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜_call>"#,
             r#"<｜DSML｜invoke name="read_file"><｜DSML｜parameter name="path" string="true">src/main.rs</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜_call>"#,
+            r#"<｜DSML｜calls><｜DSML｜invoke name="tool_call"><｜DSML｜parameter name="name" string="true">execute_shell</｜DSML｜parameter><｜DSML｜parameter name="arguments" string="false">{"command":"pwd","timeout_secs":60}</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜calls>"#,
         ] {
             let Action::Tool(call) = parse(source).unwrap() else {
                 panic!()

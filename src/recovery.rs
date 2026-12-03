@@ -10,9 +10,10 @@ pub enum Failure {
     Truncated,
     Anomalous,
     Deadline,
+    Transport,
 }
 impl Failure {
-    pub fn code(self)-> &'static str {match self {Self::Empty=>"empty",Self::ThinkingExhausted=>"thinking_exhausted",Self::Truncated=>"truncated",Self::Anomalous=>"anomalous",Self::Deadline=>"deadline"}}
+    pub fn code(self)-> &'static str {match self {Self::Empty=>"empty",Self::ThinkingExhausted=>"thinking_exhausted",Self::Truncated=>"truncated",Self::Anomalous=>"anomalous",Self::Deadline=>"deadline",Self::Transport=>"transport"}}
     pub fn label(self) -> &'static str {
         match self {
             Self::Empty => "空正文",
@@ -20,6 +21,7 @@ impl Failure {
             Self::Truncated => "有效正文截断",
             Self::Anomalous => "异常生成",
             Self::Deadline => "生成达到总时限或有效内容停滞",
+            Self::Transport => "模型流意外中断",
         }
     }
     pub fn needs_switch(self) -> bool {
@@ -28,6 +30,18 @@ impl Failure {
     pub fn exhausted_output_budget(self) -> bool {
         matches!(self, Self::ThinkingExhausted | Self::Truncated)
     }
+}
+
+pub fn transient_stream_error(error: &anyhow::Error) -> bool {
+    let message = format!("{error:#}");
+    [
+        "读取模型流失败",
+        "模型连接提前关闭",
+        "等待模型后续数据超时",
+        "未收到 [DONE]",
+    ]
+    .iter()
+    .any(|needle| message.contains(needle))
 }
 
 /// Increase a generation budget after a token-limit failure. Two bounded
@@ -111,6 +125,13 @@ impl Budget {
     pub fn observe(&mut self, tokens: Option<u64>) {
         self.tokens = self.tokens.saturating_add(tokens.unwrap_or(0));
     }
+    /// Start a fresh recovery epoch after concrete tool progress. Limits are
+    /// per uninterrupted generation failure streak, not per entire task.
+    pub fn reset_epoch(&mut self) {
+        self.spent = Duration::ZERO;
+        self.attempts = 0;
+        self.tokens = 0;
+    }
     pub fn recover(&mut self, failure: Failure) -> Result<()> {
         if self.attempts >= 2 || self.tokens >= self.token_limit || self.remaining().is_zero() {
             bail!(
@@ -182,6 +203,30 @@ mod tests {
         assert_eq!(next_output_budget(8192, Some(16384)), 32768);
         assert_eq!(next_output_budget(40000, None), 40000);
         assert_eq!(next_output_budget(65536, None), 65536);
+    }
+
+    #[test]
+    fn concrete_progress_starts_a_fresh_recovery_epoch() {
+        let mut b = Budget::default();
+        b.charge_time(Duration::from_secs(700));
+        b.observe(Some(16_384));
+        b.recover(Failure::Truncated).unwrap();
+        b.reset_epoch();
+        assert_eq!(b.attempts, 0);
+        assert_eq!(b.remaining(), Duration::from_secs(900));
+        b.recover(Failure::Truncated).unwrap();
+    }
+
+    #[test]
+    fn recognizes_broken_streams_as_transient_generation_failures() {
+        for message in [
+            "读取模型流失败: unexpected EOF",
+            "模型连接提前关闭，未收到 [DONE]",
+            "等待模型后续数据超时",
+        ] {
+            assert!(transient_stream_error(&anyhow::anyhow!(message)));
+        }
+        assert!(!transient_stream_error(&anyhow::anyhow!("HTTP 401")));
     }
 }
 

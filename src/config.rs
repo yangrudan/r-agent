@@ -186,7 +186,7 @@ pub struct Config {
     #[arg(long, default_value = "1800", value_parser = clap::value_parser!(u64).range(1..))]
     pub run_timeout: u64,
     /// Absolute task deadline, shared across workflow nodes (seconds).
-    #[arg(long, default_value = "3600", value_parser = clap::value_parser!(u64).range(1..=86400))]
+    #[arg(long, default_value = "21600", value_parser = clap::value_parser!(u64).range(1..=86400))]
     pub task_timeout: u64,
     /// Server-reported token threshold; stops subsequent requests.
     #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]

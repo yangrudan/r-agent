@@ -27,11 +27,15 @@ class Model(http.server.BaseHTTPRequestHandler):
                 content = 'RECOVERED'
         elif self.case == 'degenerate':
             content = '<｜end▁of▁repo▁name｜>invalid'
+        elif self.case == 'stream_eof_then_complete':
+            content = 'RECOVERED_AFTER_STREAM_EOF'
         elif self.case == 'protocol_then_thinking':
             if n <= 2:
                 content = '<｜DSML｜tool_calls><｜DSML｜invoke name="read_file">'
             else:
                 reasoning, finish = 'thinking only', 'length'
+        elif self.case == 'protocol_exhausts_each_model':
+            content = '<｜DSML｜tool_calls><｜DSML｜invoke name="read_file">'
         elif self.case == 'protocol_then_two_truncations':
             if n <= 2:
                 content = '<｜DSML｜tool_calls><｜DSML｜invoke name="read_file">'
@@ -46,6 +50,20 @@ class Model(http.server.BaseHTTPRequestHandler):
                 content, finish = 'partial valid prose', 'length'
             else:
                 content = 'RECOVERED_LONG_ANSWER'
+        elif self.case == 'model_reentry_after_progress':
+            if n <= 2 or n in (4, 5):
+                content = '<｜DSML｜tool_calls><｜DSML｜invoke name="read_file">'
+            elif n == 3:
+                content = json.dumps({'type':'tool_call','name':'read_file','arguments':{'path':'a.py'}})
+            else:
+                content = 'RECOVERED_PRIMARY_REENTRY'
+        elif self.case == 'recovery_epoch_after_tool_progress':
+            if n == 1 or n in (3, 4):
+                content, finish = 'partial valid prose', 'length'
+            elif n == 2:
+                content = json.dumps({'type':'tool_call','name':'read_file','arguments':{'path':'a.py'}})
+            else:
+                content = 'RECOVERED_FRESH_EPOCH'
         elif self.case == 'source':
             observations = [m['content'] for m in body['messages'] if m['content'].startswith('{"tool_result"')]
             if not observations:
@@ -60,6 +78,11 @@ class Model(http.server.BaseHTTPRequestHandler):
         self.send_header('Content-Type','text/event-stream')
         self.end_headers()
         try:
+            if self.case == 'stream_eof_then_complete' and n == 1:
+                payload = {'choices':[{'delta':{'content':'partial before eof'}}]}
+                self.wfile.write(('data: '+json.dumps(payload)+'\n\n').encode())
+                self.wfile.flush()
+                return
             for delta in ({'reasoning_content':reasoning,'content':content}, {}):
                 payload = {'choices':[{'delta':delta}]}
                 if not delta:
@@ -81,7 +104,7 @@ def main():
     results = []
     try:
         with tempfile.TemporaryDirectory(prefix='r-agent-recovery-') as tmp:
-            for case, count, success in [('thinking',2,True), ('degenerate',2,False), ('protocol_then_thinking',3,False), ('protocol_then_two_truncations',5,True), ('truncated',3,False), ('truncated_then_complete',2,True), ('source',4,True)]:
+            for case, count, success in [('thinking',2,True), ('degenerate',2,False), ('stream_eof_then_complete',2,True), ('protocol_then_thinking',3,False), ('protocol_exhausts_each_model',5,False), ('protocol_then_two_truncations',5,True), ('truncated',3,False), ('truncated_then_complete',2,True), ('model_reentry_after_progress',6,True), ('recovery_epoch_after_tool_progress',5,True), ('source',4,True)]:
                 Model.case, Model.requests = case, []
                 workspace = Path(tmp)/case
                 workspace.mkdir()
@@ -94,16 +117,25 @@ def main():
                 requests = Model.requests
                 expected_budgets = ({'truncated':[8192, 16384, 32768],
                                      'truncated_then_complete':[8192, 16384],
+                                     'recovery_epoch_after_tool_progress':[8192, 16384, 8192, 16384, 32768],
                                      'protocol_then_two_truncations':[8192, 8192, 8192, 16384, 32768]}.get(case))
                 checks = {'count':len(requests)==count, 'outcome':(result.returncode==0)==success,
                           'budget':([r['max_tokens'] for r in requests] == expected_budgets
                                     if expected_budgets else requests[0]['max_tokens']==8192)}
                 if case == 'truncated_then_complete':
                     checks['recovered_answer'] = 'RECOVERED_LONG_ANSWER' in result.stdout
+                if case == 'stream_eof_then_complete':
+                    checks['models'] = [r['model'] for r in requests] == ['primary','backup']
                 if case == 'protocol_then_two_truncations':
                     checks['independent_recovery'] = 'RECOVERED_AFTER_PROTOCOL_AND_TRUNCATION' in result.stdout
-                if case in ('thinking','degenerate','protocol_then_thinking','protocol_then_two_truncations'):
+                if case == 'model_reentry_after_progress':
+                    checks['reentered_primary'] = 'RECOVERED_PRIMARY_REENTRY' in result.stdout
+                    checks['models'] = [r['model'] for r in requests] == ['primary','primary','backup','backup','backup','primary']
+                if case == 'recovery_epoch_after_tool_progress':
+                    checks['fresh_epoch'] = 'RECOVERED_FRESH_EPOCH' in result.stdout
+                if case in ('thinking','degenerate','protocol_then_thinking','protocol_exhausts_each_model','protocol_then_two_truncations'):
                     expected_models = (['primary','primary','backup','backup','backup'] if case=='protocol_then_two_truncations'
+                                       else ['primary','primary','backup','backup','backup'] if case=='protocol_exhausts_each_model'
                                        else ['primary','primary','backup'] if case=='protocol_then_thinking'
                                        else ['primary','backup'])
                     checks['models'] = [r['model'] for r in requests] == expected_models
