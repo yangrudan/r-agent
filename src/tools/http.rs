@@ -84,6 +84,15 @@ pub(super) async fn http_get(
     addresses: Vec<std::net::SocketAddr>,
     allowed_hosts: &[String],
 ) -> Result<Value> {
+    http_get_limited(url, addresses, allowed_hosts, OUTPUT_LIMIT).await
+}
+
+pub(super) async fn http_get_limited(
+    url: reqwest::Url,
+    addresses: Vec<std::net::SocketAddr>,
+    allowed_hosts: &[String],
+    body_limit: usize,
+) -> Result<Value> {
     use futures_util::StreamExt;
     if addresses.is_empty() {
         bail!("HTTP 操作未完成 DNS 预检，拒绝执行");
@@ -129,7 +138,7 @@ pub(super) async fn http_get(
     let mut truncated = false;
     while let Some(chunk) = stream.next().await {
         let chunk = chunk?;
-        let remaining = OUTPUT_LIMIT.saturating_sub(bytes.len());
+        let remaining = body_limit.saturating_sub(bytes.len());
         bytes.extend_from_slice(&chunk[..chunk.len().min(remaining)]);
         if chunk.len() >= remaining {
             truncated = true;

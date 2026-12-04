@@ -4,7 +4,7 @@ mod shell;
 use crate::{config::Config, parser::ToolCall};
 use crate::skills::{self, Skill};
 use anyhow::{bail, Context, Result};
-use http::{allowed_http_url, basic_http_url, http_get, safe_ip, validate_host_pattern};
+use http::{allowed_http_url, basic_http_url, http_get, http_get_limited, safe_ip, validate_host_pattern};
 use regex::RegexBuilder;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -738,7 +738,7 @@ pub async fn execute_streaming(
             url,
             addresses,
         } => {
-            let response = http_get(url, addresses, &[]).await?;
+            let response = http_get_limited(url, addresses, &[], 256 * 1024).await?;
             parse_web_search(&query, response)
         }
         Plan::Write {
@@ -785,7 +785,7 @@ fn parse_web_search(query: &str, response: Value) -> Result<Value> {
         bail!("SearXNG 返回 HTTP {status}");
     }
     if response.get("truncated").and_then(Value::as_bool) == Some(true) {
-        bail!("搜索结果超过 32 KiB 被截断，请缩小查询范围");
+        bail!("搜索结果超过 256 KiB 被截断，请缩小查询范围");
     }
     let body = response
         .get("body")
@@ -1335,6 +1335,7 @@ mod tests {
             assert!(line.contains("format=json"), "{line}");
             let body = json!({
                 "number_of_results": 7,
+                "unrelated": "x".repeat(40 * 1024),
                 "results": (0..7).map(|i| json!({
                     "title": format!("t{i}"),
                     "url": format!("http://example.invalid/{i}"),
@@ -1370,7 +1371,7 @@ mod tests {
     #[tokio::test]
     async fn web_search_execute_reports_failures_without_echoing_bodies() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let truncated_body = format!("{{\"filler\":\"{}\"}}", "a".repeat(33 * 1024));
+        let truncated_body = format!("{{\"filler\":\"{}\"}}", "a".repeat(257 * 1024));
         for (raw, expected) in [
             (
                 "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n".to_owned(),
