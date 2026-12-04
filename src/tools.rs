@@ -383,7 +383,8 @@ pub fn prepare(sandbox: &Sandbox, call: &ToolCall) -> Result<Plan> {
     match call.name.as_str() {
         "submit_review"=>{
             let review=sandbox.review.as_ref().context("submit_review仅在/review节点可用")?;
-            let content=crate::review::submission(&call.arguments)?;
+            let arguments=crate::review::normalize_submission_paths(review, &call.arguments)?;
+            let content=crate::review::submission(&arguments)?;
             prepare(sandbox,&ToolCall{kind:"tool_call".into(),name:"write_file".into(),arguments:json!({"path":review.report,"content":content})})
         }
         "mcp_call" => {

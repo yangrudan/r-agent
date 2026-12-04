@@ -167,7 +167,7 @@ impl Contract {
         } else {
             "本节点独立且没有上游：每条finding.source_ids必须是空数组[]，dismissed必须是空数组[]；禁止引用本节点自己的ID或其他任何来源。"
         };
-        format!("{instructions}\n{origin}\n优先使用专用工具submit_review：{{\"type\":\"tool_call\",\"name\":\"submit_review\",\"arguments\":{{\"report\":报告JSON对象}}}}。report是对象而非JSON字符串，客户端选择报告路径并写入。完整报告根对象示例：{example}。执行器可能已经提供若干read_file真实预读结果，先使用这些证据，需要更多代码时再调用read_file；不要声称未提供的文件已读。")
+        format!("{instructions}\n{origin}\n优先使用专用工具submit_review：{{\"type\":\"tool_call\",\"name\":\"submit_review\",\"arguments\":{{\"report\":报告JSON对象}}}}。工具调用必须使用这个单一JSON对象协议，禁止DSML/XML标签。report是对象而非JSON字符串，客户端选择报告路径并写入。完整报告根对象示例：{example}。reviewed_files和evidence.path必须逐字复制冻结清单中的相对路径，不得省略Python包目录。执行器可能已经提供若干read_file真实预读结果，先使用这些证据，需要更多代码时再调用read_file；不要声称未提供的文件已读。")
     }
 }
 
@@ -553,6 +553,45 @@ pub fn submission(arguments: &serde_json::Value) -> Result<String> {
     }
     Ok(content)
 }
+
+/// Repair a common model error where a Python package directory is omitted from
+/// a reviewed/evidence path. Only an unambiguous frozen-source match is used.
+pub fn normalize_submission_paths(c: &Contract, arguments: &serde_json::Value) -> Result<serde_json::Value> {
+    let mut value = arguments.clone();
+    let report = value
+        .get_mut("report")
+        .and_then(serde_json::Value::as_object_mut)
+        .context("submit_review只接受report对象")?;
+    let normalize = |path: &str| -> String {
+        if c.sources.contains_key(path) {
+            return path.to_owned();
+        }
+        let requested = Path::new(path);
+        let Some(parent) = requested.parent() else { return path.to_owned(); };
+        let Some(file_name) = requested.file_name() else { return path.to_owned(); };
+        let mut matches = c.sources.keys().filter(|candidate| {
+            let candidate = Path::new(candidate.as_str());
+            candidate.starts_with(parent) && candidate.file_name() == Some(file_name)
+        });
+        let Some(first) = matches.next() else { return path.to_owned(); };
+        if matches.next().is_some() { path.to_owned() } else { first.clone() }
+    };
+    if let Some(files) = report.get_mut("reviewed_files").and_then(serde_json::Value::as_array_mut) {
+        for file in files {
+            if let Some(path) = file.as_str() { *file = json!(normalize(path)); }
+        }
+    }
+    if let Some(findings) = report.get_mut("findings").and_then(serde_json::Value::as_array_mut) {
+        for finding in findings {
+            let Some(evidence) = finding.get_mut("evidence").and_then(serde_json::Value::as_array_mut) else { continue; };
+            for item in evidence {
+                let Some(path) = item.get("path").and_then(serde_json::Value::as_str) else { continue; };
+                item["path"] = json!(normalize(path));
+            }
+        }
+    }
+    Ok(value)
+}
 pub fn prefetch(config: &Config) -> Result<Vec<Message>> {
     let c = config.review.as_ref().context("缺少review合同")?;
     let sandbox = Sandbox::new(config)?;
@@ -696,7 +735,10 @@ pub fn evaluate(c: &Contract, sandbox: &Sandbox, history: &[Message]) -> Result<
     revalidate(c, sandbox)?;
     let path = c.artifact_path(&c.report).context("缺少审查报告物理路径")?;
     let mut bytes = Vec::new();
-    tools::regular_file(&path)?
+    tools::regular_file(&path).with_context(|| format!(
+        "审查报告尚未提交；必须先成功调用submit_review生成{}",
+        c.report
+    ))?
         .take(24 * 1024 + 1)
         .read_to_end(&mut bytes)?;
     if bytes.len() > 24 * 1024 {
@@ -1028,6 +1070,25 @@ mod tests {
             }
         )
         .is_err());
+    }
+    #[test]
+    fn submit_review_normalizes_unambiguous_omitted_package_paths() {
+        let (_root, _config, plan) = setup();
+        let c = plan.nodes[0].review.as_ref().unwrap();
+        let mut nested = c.clone();
+        let fingerprint = nested.sources.remove("demo.py").unwrap();
+        nested.sources.insert("package/package/demo.py".into(), fingerprint);
+        let mut submitted = report(&nested);
+        submitted["reviewed_files"] = json!(["package/demo.py"]);
+        submitted["findings"][0]["evidence"][0]["path"] = json!("package/demo.py");
+
+        let normalized = normalize_submission_paths(&nested, &json!({"report":submitted})).unwrap();
+
+        assert_eq!(normalized["report"]["reviewed_files"], json!(["package/package/demo.py"]));
+        assert_eq!(
+            normalized["report"]["findings"][0]["evidence"][0]["path"],
+            json!("package/package/demo.py")
+        );
     }
     #[test]
     fn review_rejects_fake_evidence_wrong_dimensions_and_stale_source() {
