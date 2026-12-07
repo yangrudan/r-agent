@@ -17,20 +17,56 @@ const ORANGE: Color = Color::Rgb(153, 91, 42);
 const GREEN: Color = Color::Rgb(46, 115, 77);
 const SPRITE: &[u8; 80 * 80 * 4] = include_bytes!("../../assets/corgi-terminal.rgba");
 
-fn sprite_pixel(x: usize, y: usize) -> Color {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CorgiMotion {
+    Idle,
+    Thinking,
+    Replying,
+}
+
+fn corgi_blinks(motion: CorgiMotion, elapsed: Duration) -> bool {
+    let period = match motion {
+        CorgiMotion::Thinking => 2_200,
+        CorgiMotion::Replying => 1_800,
+        CorgiMotion::Idle => return false,
+    };
+    elapsed.as_millis() % period >= period - 300
+}
+
+fn corgi_sample(x: usize, y: usize, motion: CorgiMotion, elapsed: Duration) -> (usize, usize) {
+    let ear = ((24..36).contains(&x) || (51..64).contains(&x)) && y < 20;
+    let ear_twitch = motion != CorgiMotion::Idle && (400..700).contains(&(elapsed.as_millis() % 1_600));
+    if ear && ear_twitch {
+        (x, y + 2)
+    } else if motion == CorgiMotion::Replying && (42..65).contains(&x) && (52..67).contains(&y) && elapsed.as_millis() / 320 % 2 == 1 {
+        (x, y + 2)
+    } else {
+        (x, y)
+    }
+}
+
+fn sprite_pixel(x: usize, y: usize, motion: CorgiMotion, elapsed: Duration) -> Color {
     let index = (y.min(79) * 80 + x.min(79)) * 4;
     let alpha = SPRITE[index + 3] as u16;
     let blend = |source: u8, background: u8| {
         ((source as u16 * alpha + background as u16 * (255 - alpha)) / 255) as u8
     };
-    Color::Rgb(
-        blend(SPRITE[index], 242),
-        blend(SPRITE[index + 1], 240),
-        blend(SPRITE[index + 2], 235),
-    )
+    let (red, green, blue) = (SPRITE[index], SPRITE[index + 1], SPRITE[index + 2]);
+    let activity = match motion {
+        CorgiMotion::Thinking if y < 50 => Some(1_600),
+        CorgiMotion::Replying if y >= 50 => Some(900),
+        _ => None,
+    };
+    let glow = activity.filter(|_| green > red.saturating_add(25) && blue > red.saturating_add(25))
+        .map(|period| {
+            let phase = elapsed.as_millis() % period;
+            (phase.min(period - phase) * 28 / (period / 2)) as u8
+        })
+        .unwrap_or(0);
+    Color::Rgb(blend(red, 242), blend(green, 240).saturating_add(glow), blend(blue, 235).saturating_add(glow))
 }
 
-fn draw_corgi_sprite(frame: &mut Frame, area: Rect) {
+fn draw_corgi_sprite(frame: &mut Frame, area: Rect, motion: CorgiMotion, elapsed: Duration) {
     if area.width < 14 || area.height < 7 { return; }
     let width = area.width.saturating_sub(2).min(area.height.saturating_mul(2)).min(24);
     let height = width / 2;
@@ -41,20 +77,102 @@ fn draw_corgi_sprite(frame: &mut Frame, area: Rect) {
             let x = column as usize * 80 / width as usize;
             let y1 = row as usize * 160 / width as usize;
             let y2 = (row as usize * 2 + 1) * 80 / (height as usize * 2);
-            let a1 = SPRITE[(y1.min(79) * 80 + x) * 4 + 3];
-            let a2 = SPRITE[(y2.min(79) * 80 + x) * 4 + 3];
+            let (x1, y1) = corgi_sample(x, y1, motion, elapsed);
+            let (x2, y2) = corgi_sample(x, y2, motion, elapsed);
+            let a1 = SPRITE[(y1.min(79) * 80 + x1) * 4 + 3];
+            let a2 = SPRITE[(y2.min(79) * 80 + x2) * 4 + 3];
             let cell = &mut frame.buffer_mut()[(left + column, top + row)];
             match (a1 >= 16, a2 >= 16) {
-                (true, true) => { cell.set_symbol("▀").set_fg(sprite_pixel(x, y1)).set_bg(sprite_pixel(x, y2)); }
-                (true, false) => { cell.set_symbol("▀").set_fg(sprite_pixel(x, y1)).set_bg(PANEL); }
-                (false, true) => { cell.set_symbol("▄").set_fg(sprite_pixel(x, y2)).set_bg(PANEL); }
+                (true, true) => { cell.set_symbol("▀").set_fg(sprite_pixel(x1, y1, motion, elapsed)).set_bg(sprite_pixel(x2, y2, motion, elapsed)); }
+                (true, false) => { cell.set_symbol("▀").set_fg(sprite_pixel(x1, y1, motion, elapsed)).set_bg(PANEL); }
+                (false, true) => { cell.set_symbol("▄").set_fg(sprite_pixel(x2, y2, motion, elapsed)).set_bg(PANEL); }
                 (false, false) => { cell.set_symbol(" ").set_bg(PANEL); }
             }
         }
     }
+    let cue_y = top + height / 3;
+    match motion {
+        CorgiMotion::Thinking => {
+            let count = (elapsed.as_millis() / 400 % 4) as u16;
+            for dot in 0..count {
+                frame.buffer_mut()[(left + width - 3 + dot, cue_y)]
+                    .set_symbol("•").set_fg(CYAN).set_bg(PANEL);
+            }
+        }
+        CorgiMotion::Replying => {
+            let offset = (elapsed.as_millis() / 320 % 2) as u16;
+            frame.buffer_mut()[(left + width - 3 + offset, cue_y)]
+                .set_symbol("✦").set_fg(ORANGE).set_bg(PANEL);
+        }
+        CorgiMotion::Idle => {}
+    }
+}
+
+#[cfg(test)]
+mod corgi_tests {
+    use super::*;
+    use ratatui::{backend::TestBackend, Terminal};
+
+    fn visible_pixels(motion: CorgiMotion, elapsed: Duration) -> Vec<(u16, u16, Color, Color)> {
+        let mut terminal = Terminal::new(TestBackend::new(30, 12)).unwrap();
+        terminal.draw(|frame| draw_corgi_sprite(frame, Rect::new(1, 1, 28, 10), motion, elapsed)).unwrap();
+        let buffer = terminal.backend().buffer();
+        (0..12).flat_map(|y| (0..30).filter_map(move |x| {
+            let cell = &buffer[(x, y)];
+            matches!(cell.symbol(), "▀" | "▄").then_some((x, y, cell.fg, cell.bg))
+        })).collect()
+    }
+
+    #[test]
+    fn corgi_stays_anchored_with_subtle_activity_lights() {
+        let first = visible_pixels(CorgiMotion::Idle, Duration::ZERO);
+        assert!(first.len() > 20);
+        assert_eq!(first, visible_pixels(CorgiMotion::Idle, Duration::from_secs(2)));
+        for (motion, mid) in [(CorgiMotion::Thinking, 500), (CorgiMotion::Replying, 450)] {
+            let a = visible_pixels(motion, Duration::ZERO);
+            let b = visible_pixels(motion, Duration::from_millis(mid));
+            let a: std::collections::BTreeMap<_, _> = a.into_iter().map(|(x, y, fg, bg)| ((x, y), (fg, bg))).collect();
+            let b: std::collections::BTreeMap<_, _> = b.into_iter().map(|(x, y, fg, bg)| ((x, y), (fg, bg))).collect();
+            let silhouette_change = a.keys().collect::<std::collections::BTreeSet<_>>()
+                .symmetric_difference(&b.keys().collect()).count();
+            assert!(silhouette_change < 10, "身体轮廓应保持稳定，实际变化 {silhouette_change} 格");
+            let changed = a.keys().chain(b.keys()).collect::<std::collections::BTreeSet<_>>()
+                .into_iter().filter(|key| a.get(*key) != b.get(*key)).count();
+            assert!(changed >= 4, "局部动作应可见，实际 {changed} 个格子");
+            let changed_in = |range: std::ops::Range<u16>| (1..4).flat_map(|y| range.clone().map(move |x| (x, y)))
+                .filter(|key| a.get(key) != b.get(key)).count();
+            assert!(changed_in(11..14) > 0, "左耳应变化");
+            assert!(changed_in(18..21) > 0, "右耳应同步变化");
+        }
+    }
+
+    #[test]
+    fn activity_cues_are_visible_without_moving_the_sprite() {
+        let mut terminal = Terminal::new(TestBackend::new(30, 12)).unwrap();
+        let area = Rect::new(1, 1, 28, 10);
+        terminal.draw(|frame| draw_corgi_sprite(frame, area, CorgiMotion::Thinking, Duration::from_millis(800))).unwrap();
+        let buffer = terminal.backend().buffer();
+        assert_eq!(buffer[(22, 4)].symbol(), "•");
+        assert_eq!(buffer[(23, 4)].symbol(), "•");
+        terminal.draw(|frame| draw_corgi_sprite(frame, area, CorgiMotion::Replying, Duration::ZERO)).unwrap();
+        assert_eq!(terminal.backend().buffer()[(22, 4)].symbol(), "✦");
+        terminal.draw(|frame| draw_corgi_sprite(frame, area, CorgiMotion::Replying, Duration::from_millis(320))).unwrap();
+        assert_eq!(terminal.backend().buffer()[(23, 4)].symbol(), "✦");
+    }
 }
 
 impl App {
+    fn corgi_motion(&self) -> CorgiMotion {
+        if self.generation.is_none() || self.approval.is_some() || self.stopping {
+            return CorgiMotion::Idle;
+        }
+        match self.phase {
+            Some("正在思考") => CorgiMotion::Thinking,
+            Some("正在回复") => CorgiMotion::Replying,
+            _ => CorgiMotion::Idle,
+        }
+    }
+
     pub(super) fn workspace_label(&self) -> String {
         self.config.workspace.canonicalize().ok()
             .and_then(|path| path.file_name().map(|name| name.to_string_lossy().into_owned()))
@@ -93,7 +211,7 @@ impl App {
             Line::from(vec![Span::styled(" └ STEPS  ", Style::new().fg(DIM_CYAN)), Span::styled(format!("{step}/{}", self.config.max_steps), Style::new().fg(CREAM))]),
         ];
         frame.render_widget(Paragraph::new(lines).style(Style::new().bg(PANEL)), info);
-        draw_corgi_sprite(frame, mascot);
+        draw_corgi_sprite(frame, mascot, self.corgi_motion(), self.phase_at.elapsed());
         let mut health_lines = vec![Line::from(Span::styled(" ┌ MaaS · 近24小时", Style::new().fg(CYAN).bold()))];
         if self.monitor_models.is_empty() {
             let message = self.monitor_error.as_deref().unwrap_or("正在读取监控数据…");
@@ -277,10 +395,15 @@ impl App {
         let accent = ORANGE;
         if area.height < 3 {
             let bar = Style::new().fg(NAVY).bg(CYAN);
+            let mini_dog = match self.corgi_motion() {
+                CorgiMotion::Thinking if self.phase_at.elapsed().as_millis() / 400 % 3 == 1 => "U-.-U",
+                CorgiMotion::Replying if self.phase_at.elapsed().as_millis() / 320 % 2 == 1 => "U^o^U",
+                _ => "U^.^U",
+            };
             frame.render_widget(Block::new().style(bar), area);
             frame.render_widget(
                 Paragraph::new(Line::from(vec![
-                    Span::styled(" ▣ KORGI / R-AGENT ", bar.bold()),
+                    Span::styled(format!(" {mini_dog} KORGI / R-AGENT "), bar.bold()),
                     Span::styled(" ◈ ", bar),
                     Span::styled(terminal_text(&self.config.model), bar.bold()),
                     Span::styled(if self.generation.is_some() { "  ● LIVE" } else { "  ● READY" }, bar.bold()),
@@ -291,7 +414,13 @@ impl App {
         }
         frame.render_widget(Block::new().style(base), area);
         // Upright ears, cream muzzle, long body and short legs; ordinary terminal cells.
-        let mark = [r" /\_/\_____", r"(o Y o)   \", r" /_|___|_\_/"];
+        let mark = [r" /\_/\_____", r" /_|___|_\_/"];
+        let eyes = if corgi_blinks(self.corgi_motion(), self.phase_at.elapsed()) { "- Y -" } else { "o Y o" };
+        let tail = match self.corgi_motion() {
+            CorgiMotion::Thinking if self.phase_at.elapsed().as_millis() / 550 % 2 == 1 => '/',
+            CorgiMotion::Replying if self.phase_at.elapsed().as_millis() / 320 % 2 == 1 => '/',
+            _ => '\\',
+        };
         let state = if self.stopping {
             "停止中"
         } else if self.approval.is_some() {
@@ -309,15 +438,15 @@ impl App {
             ]),
             Line::from(vec![
                 Span::styled(" (", base.fg(accent)),
-                Span::styled("o Y o", base.fg(CREAM)),
-                Span::styled(format!("{:<8}", &mark[1][6..]), base.fg(accent)),
+                Span::styled(eyes, base.fg(CREAM)),
+                Span::styled(format!(")   {tail}   "), base.fg(accent)),
                 Span::styled(
                     terminal_text(&self.config.model),
                     base.fg(DIM_CYAN),
                 ),
             ]),
             Line::from(vec![
-                Span::styled(format!(" {:<14}", mark[2]), base.fg(accent)),
+                Span::styled(format!(" {:<14}", mark[1]), base.fg(accent)),
                 Span::styled("● ", base.fg(dot)),
                 Span::styled(state, base),
             ]),
@@ -403,7 +532,10 @@ impl App {
         for turn in &mut self.turns {
             lines.push(Line::from("➜ YOU".to_owned()).style(Style::new().fg(GREEN).bold()));
             lines.extend(turn.prompt.lines().map(|s| Line::from(terminal_text(s)).style(Style::new().fg(CREAM))));
-            lines.push(Line::from(format!("◆ AGENT · {}", turn.model)).style(Style::new().fg(CYAN).bold()));
+            let runtime = turn.started_at.map(|at| format!("运行中 {}", crate::session::format_duration_ms(at.elapsed().as_millis().min(u64::MAX as u128) as u64)))
+                .or_else(|| turn.duration_ms.map(|ms| format!("耗时 {}", crate::session::format_duration_ms(ms))));
+            let header = runtime.map_or_else(|| format!("◆ AGENT · {}", turn.model), |runtime| format!("◆ AGENT · {} · {runtime}", turn.model));
+            lines.push(Line::from(header).style(Style::new().fg(CYAN).bold()));
             if self.config.show_reasoning && !turn.reasoning.is_empty() {
                 lines.push(Line::from("思考").fg(ORANGE));
                 lines.extend(

@@ -101,14 +101,24 @@ struct Turn {
     reasoning: String,
     note: String,
     tool_output: String,
+    started_at: Option<Instant>,
+    duration_ms: Option<u64>,
     markdown_cache: Option<markdown::Cache>,
 }
 
 impl From<&Turn> for DisplayTurn {
-    fn from(t: &Turn) -> Self { Self { prompt: t.prompt.clone(), model: t.model.clone(), content: t.content.clone(), reasoning: t.reasoning.clone(), note: t.note.clone(), tool_output: t.tool_output.clone() } }
+    fn from(t: &Turn) -> Self { Self { prompt: t.prompt.clone(), model: t.model.clone(), content: t.content.clone(), reasoning: t.reasoning.clone(), note: t.note.clone(), tool_output: t.tool_output.clone(), duration_ms: t.duration_ms } }
 }
 impl From<DisplayTurn> for Turn {
-    fn from(t: DisplayTurn) -> Self { Self { prompt: t.prompt, model: t.model, content: t.content, reasoning: t.reasoning, note: t.note, tool_output: t.tool_output, markdown_cache: None } }
+    fn from(t: DisplayTurn) -> Self { Self { prompt: t.prompt, model: t.model, content: t.content, reasoning: t.reasoning, note: t.note, tool_output: t.tool_output, started_at: None, duration_ms: t.duration_ms, markdown_cache: None } }
+}
+
+impl Turn {
+    fn finish(&mut self) {
+        if let Some(started_at) = self.started_at.take() {
+            self.duration_ms = Some(started_at.elapsed().as_millis().min(u64::MAX as u128) as u64);
+        }
+    }
 }
 
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
@@ -694,6 +704,7 @@ impl App {
                 }
             }
             Update::AutoDone(id) if id == self.request_id => {
+                if let Some(turn) = self.turns.last_mut() { turn.finish(); }
                 self.workflow_active = false;
                 self.auto_cancel = None;
                 self.generation = None; self.controls = None; self.auto_controls.clear();
@@ -707,6 +718,7 @@ impl App {
                 self.save_session();
             }
             Update::Reviewed(id, result) if self.generation.is_some() && id == self.request_id => {
+                if let Some(turn) = self.turns.last_mut() { turn.finish(); }
                 self.planning_active = false;
                 self.generation = None;
                 self.controls = None;
@@ -715,6 +727,7 @@ impl App {
                         let review_workspace = plan.nodes.iter().find_map(|node| node.review.as_ref().map(|review| review.workspace.as_path())).unwrap_or(&self.config.workspace);
                         if let Err(error) = plan.save(review_workspace) {
                             self.status = format!("保存审查DAG失败：{error}");
+                            self.save_session();
                             return;
                         }
                         if let Some(turn) = self.turns.last_mut() {
@@ -734,8 +747,10 @@ impl App {
                         self.status = format!("无法启动审查：{error}");
                     }
                 }
+                self.save_session();
             }
             Update::Planned(id, result) if self.generation.is_some() && id == self.request_id => {
+                if let Some(turn) = self.turns.last_mut() { turn.finish(); }
                 self.planning_active = false;
                 self.generation = None;
                 self.controls = None;
@@ -757,8 +772,10 @@ impl App {
                         self.status = format!("计划生成失败：{error}");
                     }
                 }
+                self.save_session();
             }
             Update::Finished(id, outcome) if self.generation.is_some() && id == self.request_id => {
+                if let Some(turn) = self.turns.last_mut() { turn.finish(); }
                 self.generation = None;
                 self.phase = None;
                 self.controls = None;
@@ -1043,9 +1060,11 @@ impl App {
             self.remember_input(&input);
             self.reset_input();
             self.picker = None;
+            self.run_at = Instant::now();
             self.turns.push(Turn {
                 prompt: input.clone(),
                 model: "review DAG".into(),
+                started_at: Some(self.run_at),
                 ..Turn::default()
             });
             self.request_id += 1;
@@ -1100,7 +1119,8 @@ impl App {
             let previous = if resume { previous } else { None };
             self.plan_model_offer = None;
             self.remember_input(&input); self.reset_input();
-            self.turns.push(Turn { prompt: format!("Autopilot：{}", plan.goal), model: configs.iter().map(|c| c.model.as_str()).collect::<Vec<_>>().join(", "), ..Turn::default() });
+            self.run_at = Instant::now();
+            self.turns.push(Turn { prompt: format!("Autopilot：{}", plan.goal), model: configs.iter().map(|c| c.model.as_str()).collect::<Vec<_>>().join(", "), started_at: Some(self.run_at), ..Turn::default() });
             self.request_id += 1; let id = self.request_id; let tx = self.tx.clone();
             self.status = "Autopilot 正在按 DAG 执行".into();
             let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
@@ -1115,7 +1135,8 @@ impl App {
             self.plan = None;
             self.plan_model_offer = None;
             self.remember_input(&input); self.reset_input();
-            self.turns.push(Turn { prompt: input.clone(), model: self.config.model.clone(), ..Turn::default() });
+            self.run_at = Instant::now();
+            self.turns.push(Turn { prompt: input.clone(), model: self.config.model.clone(), started_at: Some(self.run_at), ..Turn::default() });
             self.request_id += 1; let id = self.request_id;
             let tx = self.tx.clone(); let config = self.config.clone(); let task = task.to_owned();
             self.status = "正在生成 DAG 计划".into();
@@ -1390,6 +1411,7 @@ impl App {
         self.turns.push(Turn {
             prompt: input.clone(),
             model: self.config.model.clone(),
+            started_at: Some(self.run_at),
             ..Turn::default()
         });
         let (control_tx, control_rx) = mpsc::unbounded_channel();
@@ -1441,6 +1463,8 @@ impl App {
         if self.planning_active {
             if let Some(job) = self.generation.take() { job.abort(); }
             self.planning_active = false;
+            if let Some(turn) = self.turns.last_mut() { turn.finish(); }
+            self.save_session();
             self.status = "已停止生成计划".into();
             return;
         }
@@ -2316,6 +2340,43 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn compact_corgi_blinks_briefly_during_thinking_and_replying() {
+        let mut app = app();
+        app.generation = Some(tokio::spawn(std::future::pending()));
+        let mut terminal = Terminal::new(TestBackend::new(70, 20)).unwrap();
+        app.phase = Some("正在思考");
+        app.phase_at = Instant::now() - Duration::from_millis(2_000);
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        assert!(screen_text(&terminal).contains("- Y -"));
+        app.phase = Some("正在回复");
+        app.phase_at = Instant::now() - Duration::from_millis(1_600);
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        assert!(screen_text(&terminal).contains("- Y -"));
+        app.phase_at = Instant::now();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        assert_eq!(terminal.backend().buffer()[(11, 1)].symbol(), "\\");
+        app.phase_at = Instant::now() - Duration::from_millis(350);
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        assert_eq!(terminal.backend().buffer()[(11, 1)].symbol(), "/");
+        app.generation.take().unwrap().abort();
+    }
+
+    #[tokio::test]
+    async fn one_line_header_animates_in_small_terminals() {
+        let mut app = app();
+        app.generation = Some(tokio::spawn(std::future::pending()));
+        app.phase = Some("正在回复");
+        let mut terminal = Terminal::new(TestBackend::new(42, 14)).unwrap();
+        app.phase_at = Instant::now();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        assert!(screen_text(&terminal).contains("U^.^U"));
+        app.phase_at = Instant::now() - Duration::from_millis(350);
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        assert!(screen_text(&terminal).contains("U^o^U"));
+        app.generation.take().unwrap().abort();
+    }
+
     #[test]
     fn dragging_into_sidebar_keeps_selection_and_copy_menu_in_output() {
         let mut app = app();
@@ -2590,6 +2651,22 @@ mod tests {
         terminal.draw(|frame| app.draw(frame)).unwrap();
         let screen: String = terminal.backend().buffer().content.iter().map(|cell| cell.symbol()).collect();
         assert!(screen.contains("**literal tool log**"));
+    }
+
+    #[test]
+    fn each_turn_shows_its_own_runtime_after_completion() {
+        let mut app = app();
+        app.turns.push(Turn { prompt: "first".into(), model: "model".into(), duration_ms: Some(1_200), ..Turn::default() });
+        app.turns.push(Turn { prompt: "second".into(), model: "model".into(), started_at: Some(Instant::now() - Duration::from_secs(65)), ..Turn::default() });
+        let mut terminal = Terminal::new(TestBackend::new(100, 32)).unwrap();
+        terminal.draw(|frame| app.draw(frame)).unwrap();
+        let screen = screen_text(&terminal);
+        assert!(screen.contains("耗时 1.2s"));
+        assert!(screen.contains("运行中 1m 5s"));
+        app.turns[1].finish();
+        let restored = Turn::from(DisplayTurn::from(&app.turns[1]));
+        assert!(restored.started_at.is_none());
+        assert!(restored.duration_ms.unwrap() >= 65_000);
     }
 
     #[test]

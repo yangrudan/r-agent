@@ -19,6 +19,19 @@ pub struct DisplayTurn {
     pub note: String,
     #[serde(default)]
     pub tool_output: String,
+    #[serde(default)]
+    pub duration_ms: Option<u64>,
+}
+
+pub fn format_duration_ms(ms: u64) -> String {
+    let seconds = ms / 1000;
+    if seconds >= 3600 {
+        format!("{}h {}m {}s", seconds / 3600, seconds / 60 % 60, seconds % 60)
+    } else if seconds >= 60 {
+        format!("{}m {}s", seconds / 60, seconds % 60)
+    } else {
+        format!("{:.1}s", ms as f64 / 1000.0)
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -243,6 +256,15 @@ use std::io::IsTerminal;
 mod tests {
     use super::*;
     use crate::message::ToolOutcome;
+    #[test]
+    fn turn_duration_is_persisted_and_old_sessions_remain_readable() {
+        let old: DisplayTurn = serde_json::from_str(r#"{"prompt":"old","model":"R","content":"","reasoning":"","note":""}"#).unwrap();
+        assert_eq!(old.duration_ms, None);
+        let turn = DisplayTurn { duration_ms: Some(65_432), ..old };
+        let restored: DisplayTurn = serde_json::from_slice(&serde_json::to_vec(&turn).unwrap()).unwrap();
+        assert_eq!(restored.duration_ms, Some(65_432));
+        assert_eq!(format_duration_ms(65_432), "1m 5s");
+    }
     #[test]
     fn persists_history_and_selects_latest() {
         let dir = tempfile::tempdir().unwrap();

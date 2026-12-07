@@ -146,6 +146,7 @@ pub async fn run() -> Result<()> {
     let Some(prompt) = config.prompt.clone() else {
         return crate::tui::run(config, session).await;
     };
+    let task_started_at = std::time::Instant::now();
     eprintln!("会话：{}", session.id);
     session.turns.push(DisplayTurn { prompt: prompt.clone(), model: config.model.clone(), ..DisplayTurn::default() });
     session.save()?;
@@ -171,7 +172,9 @@ pub async fn run() -> Result<()> {
                 _ = tokio::signal::ctrl_c() => { let _ = control_tx.send(Control::Cancel); }
                 update = rx.recv() => match update.context("Agent 后台任务意外退出")? {
                     Update::Done(outcome) => {
+                        let duration_ms = task_started_at.elapsed().as_millis().min(u64::MAX as u128) as u64;
                         session.history = outcome.history;
+                        if let Some(turn) = session.turns.last_mut() { turn.duration_ms = Some(duration_ms); }
                         if let Some(error) = &outcome.error {
                             if let Some(turn) = session.turns.last_mut() { turn.note = format!("错误：{error}"); }
                         }
@@ -179,6 +182,7 @@ pub async fn run() -> Result<()> {
                         if raw.0 { disable_raw_mode()?; raw.0 = false; }
                         writeln!(stdout)?;
                         stdout.flush()?;
+                        writeln!(stderr, "本轮耗时：{}", crate::session::format_duration_ms(duration_ms))?;
                         if let Some(error) = outcome.error { anyhow::bail!("{error}"); }
                         return Ok(());
                     }
