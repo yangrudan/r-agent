@@ -14,8 +14,8 @@ export MASS_API_KEY='你的密钥'
 R
 ```
 
-默认 API 根地址为 `http://i-nhi.zhejianglab.org/maas/v1`，默认模型为 `DeepSeek-V4-Flash`。
-可用 `MASS_BASE_URL`、`MASS_MODEL` 环境变量或 `--base-url`、`--model` 参数覆盖。`/model` 从同一根地址的 `/models` 获取模型清单。
+默认 API 根地址为 `http://i-nhi.zhejianglab.org/maas/v1`，默认模型为 `DeepSeek-V4-Flash`。MaaS 请求遇到 429、5xx 或连接超时时，依次尝试默认备用模型 `Kimi-K3`、`GLM-5.3`（每个模型最多尝试一次）。切换时会显示原模型、新模型及原因，TUI 也会把切换记录保留在当前任务中。
+可用 `MASS_BASE_URL`、`MASS_MODEL`、`MASS_FALLBACK_MODELS` 环境变量或 `--base-url`、`--model`、`--fallback-models` 参数覆盖；将 `MASS_FALLBACK_MODELS` 设为空可禁用默认备用模型。`/model` 从同一根地址的 `/models` 获取模型清单。
 监控页面不是推理地址。密钥不写入仓库或对话。
 
 ```sh

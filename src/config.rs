@@ -220,7 +220,11 @@ impl Config {
     }
     pub fn initialize(&mut self, matches: &clap::ArgMatches) {
         use clap::parser::ValueSource;
-        if self.provider == Provider::Mimo {
+        if self.provider == Provider::Maas {
+            if matches.value_source("fallback_models").is_none() {
+                self.fallback_models = vec!["Kimi-K3".into(), "GLM-5.3".into()];
+            }
+        } else if self.provider == Provider::Mimo {
             if matches.value_source("base_url") != Some(ValueSource::CommandLine) {
                 self.base_url = std::env::var("MIMO_BASE_URL")
                     .unwrap_or_else(|_| "https://api.xiaomimimo.com/v1".into());
@@ -384,6 +388,21 @@ mod tests {
         assert_eq!(config.model, "deepseek-chat");
         assert!(config.fallback_models.is_empty());
         assert_eq!(config.api_key, config.deepseek_api_key);
+    }
+
+    #[test]
+    fn maas_defaults_to_kimi_then_glm_without_overriding_explicit_fallbacks() {
+        let matches = Config::command().try_get_matches_from(["r-agent"]).unwrap();
+        let mut config = Config::from_arg_matches(&matches).unwrap();
+        config.initialize(&matches);
+        if matches.value_source("fallback_models").is_none() {
+            assert_eq!(config.models_in_priority().unwrap(), ["DeepSeek-V4-Flash", "Kimi-K3", "GLM-5.3"]);
+        }
+
+        let matches = Config::command().try_get_matches_from(["r-agent", "--fallback-models", "GLM-5.3,Kimi-K3"]).unwrap();
+        let mut config = Config::from_arg_matches(&matches).unwrap();
+        config.initialize(&matches);
+        assert_eq!(config.models_in_priority().unwrap(), ["DeepSeek-V4-Flash", "GLM-5.3", "Kimi-K3"]);
     }
 
     #[test]

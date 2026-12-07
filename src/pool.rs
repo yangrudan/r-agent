@@ -154,6 +154,7 @@ impl ModelPool {
         let mut attempts = 0;
         let mut tried = 0;
         let mut last_error = String::new();
+        let mut failover_from: Option<(String, String)> = None;
         for index in order {
             let (model, epoch, recovered, cooling) = {
                 let mut nodes = self.nodes.lock().unwrap();
@@ -170,6 +171,12 @@ impl ModelPool {
                     trace.log("model_skipped", json!({"model":model,"state":"Cooldown"}));
                 }
                 continue;
+            }
+            if let Some((from, reason)) = failover_from.take() {
+                notify(format!("模型切换：{from} → {model}（{reason}）"))?;
+                if let Some(trace) = &config.trace {
+                    trace.log("model_switched", json!({"from":from,"to":model,"reason":reason}));
+                }
             }
             tried += 1;
             let url = if payload.is_none() {
@@ -278,7 +285,7 @@ impl ModelPool {
                             }
                             bail!("模型服务返回 HTTP {status}，请检查 API 地址、模型名及请求参数");
                         }
-                        if status.is_server_error() {
+                        if status.is_server_error() || status.as_u16() == 429 {
                             if let Some(trace) = &config.trace {
                                 trace.log(
                                     "http_error",
@@ -287,7 +294,7 @@ impl ModelPool {
                             }
                             (true, true, format!("HTTP {status}"), Some(response))
                         } else {
-                            self.record(config, index, epoch, false, "non_5xx");
+                            self.record(config, index, epoch, false, "non_retryable_http");
                             let mut response = response;
                             response.extensions_mut().insert(model.clone());
                             return Ok(response);
@@ -303,7 +310,7 @@ impl ModelPool {
                 if !retry {
                     bail!("{last_error}");
                 }
-                // Drop a 5xx response; no SSE/body from it has been emitted.
+                // Drop a retryable HTTP response; no SSE/body from it has been emitted.
                 drop(response);
                 if let Some(trace) = &config.trace {
                     trace.log(
@@ -311,6 +318,7 @@ impl ModelPool {
                         json!({"model":model,"reason":reason,"cooldown":cooldown}),
                     );
                 }
+                failover_from = Some((model.clone(), reason));
                 break;
             }
         }
@@ -364,6 +372,53 @@ impl ModelPool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::Parser;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn http_429_tries_the_next_model() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut models = Vec::new();
+            for status in [429, 200] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                let (headers_end, content_length) = loop {
+                    let mut buf = [0; 4096];
+                    let count = socket.read(&mut buf).await.unwrap();
+                    assert!(count > 0);
+                    request.extend_from_slice(&buf[..count]);
+                    if let Some(end) = request.windows(4).position(|part| part == b"\r\n\r\n") {
+                        let headers = String::from_utf8_lossy(&request[..end]);
+                        let length = headers.lines().find_map(|line| {
+                            line.split_once(':').filter(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                                .and_then(|(_, value)| value.trim().parse::<usize>().ok())
+                        }).unwrap();
+                        break (end + 4, length);
+                    }
+                };
+                while request.len() < headers_end + content_length {
+                    let mut buf = [0; 4096];
+                    let count = socket.read(&mut buf).await.unwrap();
+                    assert!(count > 0);
+                    request.extend_from_slice(&buf[..count]);
+                }
+                let body: Value = serde_json::from_slice(&request[headers_end..headers_end + content_length]).unwrap();
+                models.push(body["model"].as_str().unwrap().to_owned());
+                let response = format!("HTTP/1.1 {status} Test\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+            models
+        });
+        let config = Config::parse_from(["r-agent", "--base-url", &format!("http://{address}/v1"), "--fallback-models", "Kimi-K3,GLM-5.3"]);
+        let pool = ModelPool::new(&config).unwrap();
+        let mut statuses = Vec::new();
+        let response = pool.request(&config, Some(&json!({"messages": []})), |status| { statuses.push(status); Ok(()) }).await.unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(server.await.unwrap(), ["DeepSeek-V4-Flash", "Kimi-K3"]);
+        assert!(statuses.iter().any(|status| status.contains("模型切换：DeepSeek-V4-Flash → Kimi-K3（HTTP 429")));
+    }
 
     fn node(epoch: u64) -> ModelState {
         ModelState {

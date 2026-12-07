@@ -633,6 +633,7 @@ impl App {
                         if text.starts_with("工具 ")
                             && (text.ends_with("· 完成") || text.ends_with("返回错误或拒绝"))
                             || text.contains("生成恢复")
+                            || text.starts_with("模型切换：")
                         {
                             if let Some(turn) = self.turns.last_mut() {
                                 turn.note.push_str(&format!("{text}\n"));

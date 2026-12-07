@@ -36,9 +36,8 @@ fn corgi_blinks(motion: CorgiMotion, elapsed: Duration) -> bool {
 fn corgi_sample(x: usize, y: usize, motion: CorgiMotion, elapsed: Duration) -> (usize, usize) {
     let ear = ((24..36).contains(&x) || (51..64).contains(&x)) && y < 20;
     let ear_twitch = motion != CorgiMotion::Idle && (400..700).contains(&(elapsed.as_millis() % 1_600));
-    if ear && ear_twitch {
-        (x, y + 2)
-    } else if motion == CorgiMotion::Replying && (42..65).contains(&x) && (52..67).contains(&y) && elapsed.as_millis() / 320 % 2 == 1 {
+    let mouth = motion == CorgiMotion::Replying && (42..65).contains(&x) && (52..67).contains(&y) && elapsed.as_millis() / 320 % 2 == 1;
+    if (ear && ear_twitch) || mouth {
         (x, y + 2)
     } else {
         (x, y)
@@ -105,59 +104,6 @@ fn draw_corgi_sprite(frame: &mut Frame, area: Rect, motion: CorgiMotion, elapsed
                 .set_symbol("✦").set_fg(ORANGE).set_bg(PANEL);
         }
         CorgiMotion::Idle => {}
-    }
-}
-
-#[cfg(test)]
-mod corgi_tests {
-    use super::*;
-    use ratatui::{backend::TestBackend, Terminal};
-
-    fn visible_pixels(motion: CorgiMotion, elapsed: Duration) -> Vec<(u16, u16, Color, Color)> {
-        let mut terminal = Terminal::new(TestBackend::new(30, 12)).unwrap();
-        terminal.draw(|frame| draw_corgi_sprite(frame, Rect::new(1, 1, 28, 10), motion, elapsed)).unwrap();
-        let buffer = terminal.backend().buffer();
-        (0..12).flat_map(|y| (0..30).filter_map(move |x| {
-            let cell = &buffer[(x, y)];
-            matches!(cell.symbol(), "▀" | "▄").then_some((x, y, cell.fg, cell.bg))
-        })).collect()
-    }
-
-    #[test]
-    fn corgi_stays_anchored_with_subtle_activity_lights() {
-        let first = visible_pixels(CorgiMotion::Idle, Duration::ZERO);
-        assert!(first.len() > 20);
-        assert_eq!(first, visible_pixels(CorgiMotion::Idle, Duration::from_secs(2)));
-        for (motion, mid) in [(CorgiMotion::Thinking, 500), (CorgiMotion::Replying, 450)] {
-            let a = visible_pixels(motion, Duration::ZERO);
-            let b = visible_pixels(motion, Duration::from_millis(mid));
-            let a: std::collections::BTreeMap<_, _> = a.into_iter().map(|(x, y, fg, bg)| ((x, y), (fg, bg))).collect();
-            let b: std::collections::BTreeMap<_, _> = b.into_iter().map(|(x, y, fg, bg)| ((x, y), (fg, bg))).collect();
-            let silhouette_change = a.keys().collect::<std::collections::BTreeSet<_>>()
-                .symmetric_difference(&b.keys().collect()).count();
-            assert!(silhouette_change < 10, "身体轮廓应保持稳定，实际变化 {silhouette_change} 格");
-            let changed = a.keys().chain(b.keys()).collect::<std::collections::BTreeSet<_>>()
-                .into_iter().filter(|key| a.get(*key) != b.get(*key)).count();
-            assert!(changed >= 4, "局部动作应可见，实际 {changed} 个格子");
-            let changed_in = |range: std::ops::Range<u16>| (1..4).flat_map(|y| range.clone().map(move |x| (x, y)))
-                .filter(|key| a.get(key) != b.get(key)).count();
-            assert!(changed_in(11..14) > 0, "左耳应变化");
-            assert!(changed_in(18..21) > 0, "右耳应同步变化");
-        }
-    }
-
-    #[test]
-    fn activity_cues_are_visible_without_moving_the_sprite() {
-        let mut terminal = Terminal::new(TestBackend::new(30, 12)).unwrap();
-        let area = Rect::new(1, 1, 28, 10);
-        terminal.draw(|frame| draw_corgi_sprite(frame, area, CorgiMotion::Thinking, Duration::from_millis(800))).unwrap();
-        let buffer = terminal.backend().buffer();
-        assert_eq!(buffer[(22, 4)].symbol(), "•");
-        assert_eq!(buffer[(23, 4)].symbol(), "•");
-        terminal.draw(|frame| draw_corgi_sprite(frame, area, CorgiMotion::Replying, Duration::ZERO)).unwrap();
-        assert_eq!(terminal.backend().buffer()[(22, 4)].symbol(), "✦");
-        terminal.draw(|frame| draw_corgi_sprite(frame, area, CorgiMotion::Replying, Duration::from_millis(320))).unwrap();
-        assert_eq!(terminal.backend().buffer()[(23, 4)].symbol(), "✦");
     }
 }
 
@@ -714,5 +660,58 @@ impl App {
             frame.render_stateful_widget(list, popup, state);
         }
         self.screen_buffer = Some(frame.buffer_mut().clone());
+    }
+}
+
+#[cfg(test)]
+mod corgi_tests {
+    use super::*;
+    use ratatui::{backend::TestBackend, Terminal};
+
+    fn visible_pixels(motion: CorgiMotion, elapsed: Duration) -> Vec<(u16, u16, Color, Color)> {
+        let mut terminal = Terminal::new(TestBackend::new(30, 12)).unwrap();
+        terminal.draw(|frame| draw_corgi_sprite(frame, Rect::new(1, 1, 28, 10), motion, elapsed)).unwrap();
+        let buffer = terminal.backend().buffer();
+        (0..12).flat_map(|y| (0..30).filter_map(move |x| {
+            let cell = &buffer[(x, y)];
+            matches!(cell.symbol(), "▀" | "▄").then_some((x, y, cell.fg, cell.bg))
+        })).collect()
+    }
+
+    #[test]
+    fn corgi_stays_anchored_with_subtle_activity_lights() {
+        let first = visible_pixels(CorgiMotion::Idle, Duration::ZERO);
+        assert!(first.len() > 20);
+        assert_eq!(first, visible_pixels(CorgiMotion::Idle, Duration::from_secs(2)));
+        for (motion, mid) in [(CorgiMotion::Thinking, 500), (CorgiMotion::Replying, 450)] {
+            let a = visible_pixels(motion, Duration::ZERO);
+            let b = visible_pixels(motion, Duration::from_millis(mid));
+            let a: std::collections::BTreeMap<_, _> = a.into_iter().map(|(x, y, fg, bg)| ((x, y), (fg, bg))).collect();
+            let b: std::collections::BTreeMap<_, _> = b.into_iter().map(|(x, y, fg, bg)| ((x, y), (fg, bg))).collect();
+            let silhouette_change = a.keys().collect::<std::collections::BTreeSet<_>>()
+                .symmetric_difference(&b.keys().collect()).count();
+            assert!(silhouette_change < 10, "身体轮廓应保持稳定，实际变化 {silhouette_change} 格");
+            let changed = a.keys().chain(b.keys()).collect::<std::collections::BTreeSet<_>>()
+                .into_iter().filter(|key| a.get(*key) != b.get(*key)).count();
+            assert!(changed >= 4, "局部动作应可见，实际 {changed} 个格子");
+            let changed_in = |range: std::ops::Range<u16>| (1..4).flat_map(|y| range.clone().map(move |x| (x, y)))
+                .filter(|key| a.get(key) != b.get(key)).count();
+            assert!(changed_in(11..14) > 0, "左耳应变化");
+            assert!(changed_in(18..21) > 0, "右耳应同步变化");
+        }
+    }
+
+    #[test]
+    fn activity_cues_are_visible_without_moving_the_sprite() {
+        let mut terminal = Terminal::new(TestBackend::new(30, 12)).unwrap();
+        let area = Rect::new(1, 1, 28, 10);
+        terminal.draw(|frame| draw_corgi_sprite(frame, area, CorgiMotion::Thinking, Duration::from_millis(800))).unwrap();
+        let buffer = terminal.backend().buffer();
+        assert_eq!(buffer[(22, 4)].symbol(), "•");
+        assert_eq!(buffer[(23, 4)].symbol(), "•");
+        terminal.draw(|frame| draw_corgi_sprite(frame, area, CorgiMotion::Replying, Duration::ZERO)).unwrap();
+        assert_eq!(terminal.backend().buffer()[(22, 4)].symbol(), "✦");
+        terminal.draw(|frame| draw_corgi_sprite(frame, area, CorgiMotion::Replying, Duration::from_millis(320))).unwrap();
+        assert_eq!(terminal.backend().buffer()[(23, 4)].symbol(), "✦");
     }
 }
