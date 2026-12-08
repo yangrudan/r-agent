@@ -1154,6 +1154,29 @@ mod tests {
     }
     #[tokio::test]
     async fn review_dag_runs_three_isolated_workers_before_verified_synthesis() {
+        exercise_review_dag(0).await;
+    }
+    #[tokio::test]
+    async fn review_dag_recovers_after_rate_limit_without_releasing_dependencies_early() {
+        exercise_review_dag(1).await;
+    }
+    #[tokio::test]
+    async fn review_dag_preserves_http_failure_when_no_report_was_submitted() {
+        exercise_review_dag(2).await;
+    }
+    #[tokio::test]
+    async fn review_dag_cancels_cooldown_wait_promptly() {
+        exercise_review_dag(3).await;
+    }
+    #[tokio::test]
+    async fn review_dag_bounds_cooldown_wait_by_task_deadline() {
+        exercise_review_dag(4).await;
+    }
+    #[tokio::test]
+    async fn review_dag_shared_breaker_does_not_spend_retries_while_cooling() {
+        exercise_review_dag(5).await;
+    }
+    async fn exercise_review_dag(rate_limit: u8) {
         use std::sync::{Arc, Mutex};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let (root, mut config, plan) = setup();
@@ -1164,7 +1187,7 @@ mod tests {
         config.base_url = url;
         config.model = "review-fixture".into();
         config.max_steps = 8;
-        config.task_timeout = 20;
+        config.task_timeout = if rate_limit >= 4 { 2 } else { 20 };
         config.trace_file = Some(root.path().join("review.trace.jsonl"));
         let contracts: Arc<BTreeMap<String, Contract>> = Arc::new(
             plan.nodes
@@ -1175,12 +1198,15 @@ mod tests {
         let barrier = Arc::new(tokio::sync::Barrier::new(3));
         let started = Arc::new(Mutex::new(BTreeSet::new()));
         let observed = started.clone();
+        let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let request_count = requests.clone();
         let server = tokio::spawn(async move {
             loop {
                 let (mut socket, _) = listener.accept().await.unwrap();
                 let contracts = contracts.clone();
                 let barrier = barrier.clone();
                 let observed = observed.clone();
+                let request_count = request_count.clone();
                 tokio::spawn(async move {
                     let mut bytes = Vec::new();
                     let mut buffer = [0; 4096];
@@ -1211,6 +1237,7 @@ mod tests {
                         bytes.extend_from_slice(&buffer[..n]);
                     }
                     let request: Value = serde_json::from_slice(&bytes[end..end + length]).unwrap();
+                    request_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let messages = request["messages"].as_array().unwrap();
                     let objects: Vec<Value> = messages
                         .iter()
@@ -1229,6 +1256,13 @@ mod tests {
                         tokio::time::timeout(std::time::Duration::from_secs(5), barrier.wait())
                             .await
                             .unwrap();
+                    }
+                    if rate_limit >= 2 || (rate_limit == 1 && first) {
+                        let seconds = if rate_limit >= 3 { 30 } else { 1 };
+                        let header = if rate_limit == 5 { String::new() } else { format!("Retry-After: {seconds}\r\n") };
+                        let response = format!("HTTP/1.1 429 Too Many Requests\r\n{header}Content-Length: 0\r\nConnection: close\r\n\r\n");
+                        socket.write_all(response.as_bytes()).await.unwrap();
+                        return;
                     }
                     let reads = objects.iter().any(|v| v["tool_result"] == "read_file");
                     let writes = objects.iter().any(|v| {
@@ -1278,7 +1312,8 @@ mod tests {
             }
         });
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let (_cancel, cancelled) = tokio::sync::watch::channel(false);
+        let (cancel, cancelled) = tokio::sync::watch::channel(false);
+        let began = std::time::Instant::now();
         let runner = tokio::spawn(crate::engine::run(
             plan.clone(),
             vec![config.clone(); 3],
@@ -1290,6 +1325,7 @@ mod tests {
         let mut controls = BTreeMap::new();
         let mut completed = BTreeSet::new();
         let mut synth_waited = false;
+        let mut cancelled_at = None;
         while let Some(event) = rx.recv().await {
             match event {
                 crate::engine::Event::Control(_, node, tx) => {
@@ -1312,12 +1348,43 @@ mod tests {
                 crate::engine::Event::NodeDone(_, node, _, None) => {
                     completed.insert(node);
                 }
+                crate::engine::Event::Agent(_, _, crate::agent::Event::Status(status))
+                    if rate_limit == 3 && status.contains("等待期间可取消") => {
+                        cancelled_at.get_or_insert_with(std::time::Instant::now);
+                        cancel.send(true).unwrap();
+                    },
                 crate::engine::Event::Done(_) => break,
                 _ => {}
             }
         }
         runner.await.unwrap();
         server.abort();
+        if rate_limit >= 3 {
+            if let Some(at) = cancelled_at { assert!(at.elapsed() < std::time::Duration::from_secs(2)); }
+            else { assert!(rate_limit >= 4); assert!(began.elapsed() < std::time::Duration::from_secs(5)); }
+            assert_eq!(requests.load(std::sync::atomic::Ordering::Relaxed), 3);
+            let progress = crate::workflow::Progress::load(root.path()).unwrap().unwrap();
+            assert!(progress.nodes.values().all(|node| node.state == "stopped"));
+            assert!(progress.nodes["review_performance"].result.as_ref().unwrap().contains("429"));
+            return;
+        }
+        if rate_limit > 0 { assert!(began.elapsed() >= std::time::Duration::from_secs(1)); }
+        if rate_limit == 2 {
+            let progress = crate::workflow::Progress::load(root.path()).unwrap().unwrap();
+            for node in ["review_performance", "review_functional", "review_architecture"] {
+                assert_eq!(progress.nodes[node].state, "failed");
+                let error = progress.nodes[node].result.as_ref().unwrap();
+                assert!(error.contains("429"), "{error}");
+                assert!(!error.contains("报告尚未提交"), "{error}");
+            }
+            assert_eq!(progress.nodes["review_synthesis"].state, "blocked");
+            assert_eq!(requests.load(std::sync::atomic::Ordering::Relaxed), 6);
+            let summary = crate::trace_summary::inspect(config.trace_file.as_ref().unwrap()).unwrap();
+            let markdown = crate::trace_summary::markdown(&summary);
+            assert!(markdown.contains("HTTP 429"));
+            assert!(markdown.contains("实际 HTTP 尝试：6"));
+            return;
+        }
         assert!(synth_waited);
         assert_eq!(started.lock().unwrap().len(), 3);
         assert_eq!(fs::read(root.path().join("demo.py")).unwrap(), original);

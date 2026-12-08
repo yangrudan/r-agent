@@ -11,6 +11,18 @@ fn validate_node_success(id: &str, plan: &crate::workflow::Plan, progress: &crat
     } else { crate::node_state::validate_success(id, plan, progress, sandbox) }
 }
 pub enum Event { Report(u64,String), NodeDone(u64,String,String,Option<String>), Done(u64), Agent(u64,String,agent::Event), Control(u64,String,mpsc::UnboundedSender<Control>) }
+fn select_model_config(configs: &[Config], start: usize) -> (usize, Option<std::time::Instant>) {
+    let mut earliest = None;
+    for offset in 0..configs.len() {
+        let index = (start + offset) % configs.len();
+        let config = &configs[index];
+        match config.model_pool().ok().and_then(|pool| pool.ready_at(config)) {
+            None => return (index, None),
+            Some(at) => { earliest = Some(earliest.map_or(at, |old: std::time::Instant| old.min(at))); },
+        }
+    }
+    (start % configs.len(), earliest)
+}
 pub(crate) fn incomplete_autopilot_result(task: &str, answer: &str, history: &[Message]) -> Option<String> {
     let text = answer.trim();
     if let Some(reason) = text.strip_prefix("AUTOPILOT_BLOCKED:") {
@@ -36,7 +48,7 @@ pub async fn run(
     configs: Vec<Config>,
     tx: mpsc::UnboundedSender<Event>,
     run_id: u64,
-    cancelled: tokio::sync::watch::Receiver<bool>,
+    mut cancelled: tokio::sync::watch::Receiver<bool>,
     previous: Option<crate::workflow::Progress>,
 ) {
     use std::collections::{HashMap, HashSet};
@@ -111,10 +123,16 @@ pub async fn run(
     let mut next_model = 0usize;
     let mut ready=HashSet::new();
     let mut attempt_times=HashMap::new();
+    let mut retry_times: HashMap<String, tokio::time::Instant> = HashMap::new();
+    let deadline = shared_budget.deadline(configs[0].task_timeout);
+    let mut deadline_reached = false;
+    let mut cancel_watch_open = true;
     'schedule: while done.len() < plan.nodes.len() {
-        if !*cancelled.borrow() {
+        if !*cancelled.borrow() && !deadline_reached {
             for node in &plan.nodes {
                 if started.contains(&node.id) || done.contains_key(&node.id) { continue; }
+                if retry_times.get(&node.id).is_some_and(|at| *at > tokio::time::Instant::now()) { continue; }
+                retry_times.remove(&node.id);
                 for dependency in &node.depends_on {
                     if done.get(dependency).is_some_and(|r| r.is_ok())
                         && validate_node_success(dependency, &plan, &progress, &configs[0], &verification_sandbox).is_err() {
@@ -143,7 +161,13 @@ pub async fn run(
                     if let Some(t)=&workflow_trace {t.node_event(&node.id,0,"node_waiting",serde_json::json!({"reason":"worker_capacity"}));}
                     break;
                 }
-                let mut config = configs[next_model % configs.len()].clone();
+                let (index, wait_until) = select_model_config(&configs, next_model);
+                let mut config = configs[index].clone();
+                if let Some(at) = wait_until {
+                    retry_times.insert(node.id.clone(), tokio::time::Instant::from_std(at));
+                    if let Some(t)=&workflow_trace { t.node_event(&node.id,attempts.get(&node.id).copied().unwrap_or(0),"node_waiting",serde_json::json!({"reason":"model_cooldown","delay_ms":at.saturating_duration_since(std::time::Instant::now()).as_millis()})); }
+                    continue;
+                }
                 config.workspace = root.clone();
                 config.autopilot = true;
                 config.node_checks = node.acceptance.clone();
@@ -155,7 +179,7 @@ pub async fn run(
                 }
                 config.budget = shared_budget.clone();
                 config.derived_input = true;
-                next_model += 1;
+                next_model = index + 1;
                 let node_id = node.id.clone();
                 let count = attempts.entry(node_id.clone()).or_insert(0); *count += 1;
                 config.trace = workflow_trace.as_ref().map(|t| t.node_attempt(&node_id, *count, config.api_key.clone()));
@@ -224,6 +248,7 @@ pub async fn run(
                                     agent::Outcome {
                                         side_effect_started: false,
                                         retryable: false,
+                                        retry_at: None,
                                         history: initial,
                                         error: Some(format!("审查源码预读失败：{error:?}")),
                                         cancelled: false,
@@ -243,8 +268,24 @@ pub async fn run(
                 });
             }
         }
-        if running.is_empty() { break; }
-        match running.join_next().await {
+        if running.is_empty() && (retry_times.is_empty() || *cancelled.borrow()) { break; }
+        let wake = retry_times.values().copied().filter(|at| *at > tokio::time::Instant::now()).min().unwrap_or(deadline).min(deadline);
+        let completed = tokio::select! {
+            completed = running.join_next(), if !running.is_empty() => completed,
+            _ = tokio::time::sleep_until(wake), if !retry_times.is_empty() && !*cancelled.borrow() => {
+                if tokio::time::Instant::now() >= deadline {
+                    deadline_reached = true;
+                    retry_times.clear();
+                    if running.is_empty() { break; }
+                }
+                continue;
+            },
+            changed = cancelled.changed(), if cancel_watch_open && !*cancelled.borrow() => {
+                cancel_watch_open = changed.is_ok();
+                continue;
+            },
+        };
+        match completed {
             Some(Ok((node, outcome, input_versions, attempt_trace))) => {
                 let answer = outcome.history.iter().rev().find_map(|message| {
                     if let Message::Assistant(text) = message { Some(text.clone()) } else { None }
@@ -290,22 +331,33 @@ pub async fn run(
                     };
                     match tokio::time::timeout_at(shared_budget.deadline(configs[0].task_timeout), checked).await {
                         Ok(Ok((receipt, state))) => { error = None; verification = Some(receipt); data = Some(state); },
-                        Ok(Err(failure)) => error = Some(format!("节点独立验收失败：{failure:#}")),
-                        Err(_) => error = Some("节点验收达到任务总时限".into()),
+                        Ok(Err(failure)) => {
+                            let secondary = format!("节点独立验收失败：{failure:#}");
+                            if let Some(primary) = &error {
+                                if let Some(t) = &attempt_trace { t.log("review_recovery_failed", serde_json::json!({"primary_error":primary,"secondary_error":secondary})); }
+                            } else { error = Some(secondary); }
+                        },
+                        Err(_) => { if error.is_none() { error = Some("节点验收达到任务总时限".into()); } },
                     }
                 }
                 let had_side_effect = outcome.side_effect_started;
+                if let Some(t) = &attempt_trace {
+                    t.log("node_attempt_finished", serde_json::json!({"error":error,"duration_ms":attempt_times.get(&node).map(|at|at.elapsed().as_millis())}));
+                }
                 let explicit_block = error.as_deref().is_some_and(|message| message.starts_with("节点受阻："));
                 if error.is_some() && outcome.retryable && !explicit_block && !*cancelled.borrow() && !had_side_effect && attempts.get(&node).copied().unwrap_or(0) < 2 {
+                    let retry_at = outcome.retry_at.map(tokio::time::Instant::from_std)
+                        .unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(1));
                     started.remove(&node);
-                    if let Some(t)=&workflow_trace {t.node_event(&node,attempts[&node],"node_retry_scheduled",serde_json::json!({"error":error,"delay_ms":1000}));}
+                    retry_times.insert(node.clone(), retry_at);
+                    let delay = retry_at.saturating_duration_since(tokio::time::Instant::now());
+                    if let Some(t)=&workflow_trace {t.node_event(&node,attempts[&node],"node_retry_scheduled",serde_json::json!({"error":error,"reason":error,"action":"wait_then_retry","delay_ms":delay.as_millis()}));}
                     progress.nodes.insert(node.clone(), crate::workflow::NodeProgress { state: "retrying".into(), result: error, model: None, verification: None, data: None });
                     if let Err(save_error) = progress.save(&root) {
                         let _ = tx.send(Event::NodeDone(run_id, node, String::new(), Some(format!("保存重试状态失败：{save_error}"))));
                         break;
                     }
-                    let _ = tx.send(Event::Agent(run_id, node, agent::Event::Status("无副作用的节点失败；1 秒后进行最后一次重试".into())));
-                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    let _ = tx.send(Event::Agent(run_id, node, agent::Event::Status(format!("节点失败且无副作用；等待约 {} 秒后进行最后一次重试，等待期间可取消", delay.as_secs().saturating_add(1)))));
                     continue;
                 }
                 let state = if error.is_some() && had_side_effect { "needs_review" } else if *cancelled.borrow() { "stopped" } else if explicit_block { "blocked" } else if error.is_some() { "failed" } else { "succeeded" };
@@ -347,10 +399,12 @@ pub async fn run(
     }
     for node in &plan.nodes {
         if !done.contains_key(&node.id) && !started.contains(&node.id) {
-            let message = if *cancelled.borrow() { "用户停止，未执行" } else { "依赖未完成，未执行" };
-            progress.nodes.insert(node.id.clone(), crate::workflow::NodeProgress { state: "stopped".into(), result: Some(message.into()), model: None, verification: None, data: None });
+            let message = if *cancelled.borrow() { "用户停止，未执行" } else if deadline_reached { "任务总时限到达，未执行重试" } else { "依赖未完成，未执行" };
+            let detail = progress.nodes.get(&node.id).and_then(|n| n.result.as_ref())
+                .map_or_else(|| message.to_owned(), |cause| format!("{cause}；{message}"));
+            progress.nodes.insert(node.id.clone(), crate::workflow::NodeProgress { state: "stopped".into(), result: Some(detail.clone()), model: None, verification: None, data: None });
             if let Some(t)=&workflow_trace {t.node_event(&node.id,0,"node_finished",serde_json::json!({"state":"stopped","reason":message}));}
-            let _ = tx.send(Event::NodeDone(run_id, node.id.clone(), String::new(), Some(message.into())));
+            let _ = tx.send(Event::NodeDone(run_id, node.id.clone(), String::new(), Some(detail)));
         }
     }
     for node in &plan.nodes {

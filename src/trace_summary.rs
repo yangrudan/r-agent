@@ -19,16 +19,22 @@ pub struct Node {
     checks_passed: usize,
     checks_failed: usize,
     failures: BTreeSet<String>,
+    root_failure: Option<Value>,
+    terminal_failure: Option<Value>,
     recoveries: Vec<Value>,
     dependencies: Vec<String>,
     blocked_by: Vec<String>,
     resumed: bool,
     usage: Value,
+    #[serde(skip)]
+    attempt_durations: BTreeMap<String, u64>,
 }
 #[derive(Default, Clone)]
 struct Request {
     usage: TokenUsage,
     node_id: Option<String>,
+    http_attempts: BTreeSet<u64>,
+    skipped_models: BTreeSet<String>,
 }
 #[derive(Default, Serialize)]
 pub struct Execution {
@@ -73,7 +79,9 @@ fn usage(requests: &BTreeMap<String, Request>) -> Value {
         macro_rules! sum {($($field:ident),*)=>{$(if let Some(n)=request.usage.$field {totals.$field=Some(totals.$field.unwrap_or(0).saturating_add(n));})*};}
         sum!(input, output, reasoning, cached, total);
     }
-    json!({"requests":requests.len(),"reported_requests":requests.values().filter(|r|r.usage.reported()).count(),
+    json!({"requests":requests.len(),"http_attempts":requests.values().map(|r|r.http_attempts.len()).sum::<usize>(),
+        "skipped_models":requests.values().map(|r|r.skipped_models.len()).sum::<usize>(),
+        "reported_requests":requests.values().filter(|r|r.usage.reported()).count(),
         "input_coverage":requests.values().filter(|r|r.usage.input.is_some()).count(),
         "output_coverage":requests.values().filter(|r|r.usage.output.is_some()).count(),"known_totals":totals})
 }
@@ -209,7 +217,7 @@ pub fn inspect(path: &Path) -> Result<Summary> {
             _ => {}
         }
         if let Some(request) = row["request_id"].as_str() {
-            if matches!(event, "model_request" | "model_response") {
+            if matches!(event, "model_request" | "model_response" | "http_attempt" | "model_skipped") {
                 let entry = group.requests.entry(request.into()).or_default();
                 if let Some(node) = row["node_id"].as_str() {
                     entry.node_id = Some(node.into());
@@ -219,6 +227,12 @@ pub fn inspect(path: &Path) -> Result<Summary> {
                         entry.usage.merge(&usage);
                     }
                 }
+                if event == "http_attempt" {
+                    entry.http_attempts.insert(data["attempt"].as_u64().unwrap_or(1));
+                }
+                if event == "model_skipped" {
+                    if let Some(model) = data["model"].as_str() { entry.skipped_models.insert(model.into()); }
+                }
             }
         }
         let recovery = if matches!(
@@ -226,7 +240,7 @@ pub fn inspect(path: &Path) -> Result<Summary> {
             "generation_recovery" | "protocol_recovery" | "node_retry_scheduled"
         ) {
             Some(
-                json!({"failure":data["failure"],"action":data["action"],"reason":data["reason"],"attempt_id":row["attempt_id"]}),
+                json!({"failure":data["failure"],"action":data["action"],"reason":data["reason"],"delay_ms":data["delay_ms"],"attempt_id":row["attempt_id"]}),
             )
         } else {
             None
@@ -234,14 +248,33 @@ pub fn inspect(path: &Path) -> Result<Summary> {
         if let Some(recovery) = &recovery {
             group.recoveries.push(recovery.clone());
         }
-        if event == "verification_check_passed" {
+        if matches!(event, "verification_check_passed" | "review_verification_passed") {
             group.checks_passed += 1;
         }
-        if event == "verification_check_failed" {
+        if matches!(event, "verification_check_failed" | "review_verification_failed") {
             group.checks_failed += 1;
         }
         if let Some(node) = row["node_id"].as_str() {
             let entry = group.nodes.entry(node.into()).or_default();
+            // Keep the first observed failure as a cause candidate; subsequent
+            // cooldown / verification failures describe its effects, not a replacement.
+            let cause = match event {
+                "http_error" => Some(json!({"kind":"http_error","status":data["status"],"model":data["model"],"request_id":row["request_id"]})),
+                "model_skipped" => Some(json!({"kind":"model_cooldown","model":data["model"],"request_id":row["request_id"]})),
+                _ => None,
+            };
+            if let Some(cause) = cause {
+                entry.failures.insert(if event == "http_error" { format!("http_{}",data["status"]) } else { "model_cooldown".into() });
+                if entry.root_failure.is_none() { entry.root_failure = Some(cause.clone()); }
+                entry.terminal_failure = Some(cause);
+            }
+            if matches!(event, "run_end" | "node_attempt_finished") {
+                if let Some(attempt) = row["attempt_id"].as_str() {
+                    if let Some(duration) = data["duration_ms"].as_u64().or_else(|| row["elapsed_ms"].as_u64()) {
+                        entry.attempt_durations.insert(attempt.into(), duration);
+                    }
+                }
+            }
             match event {
                 "node_started" => {
                     entry.state = "running".into();
@@ -268,12 +301,13 @@ pub fn inspect(path: &Path) -> Result<Summary> {
                         entry.models.insert(model.into());
                     }
                 }
-                "verification_check_passed" => entry.checks_passed += 1,
+                "verification_check_passed" | "review_verification_passed" => entry.checks_passed += 1,
                 "verification_check_failed" => {
                     entry.checks_failed += 1;
                     entry.failures.insert("verification_failed".into());
                 }
                 "review_verification_failed" => {
+                    entry.checks_failed += 1;
                     entry.failures.insert("review_contract_failed".into());
                 }
                 "outputs_verification_failed" => {
@@ -302,6 +336,9 @@ pub fn inspect(path: &Path) -> Result<Summary> {
             summary.warnings.insert("unfinished_node".into());
         }
         for (id, node) in &mut group.nodes {
+            if !node.attempt_durations.is_empty() {
+                node.duration_ms = Some(node.attempt_durations.values().copied().sum());
+            }
             node.usage = usage(
                 &group
                     .requests
@@ -379,8 +416,9 @@ pub fn markdown(summary: &Summary) -> String {
             group.usage["reported_requests"],
             group.usage["requests"]
         ));
+        text.push_str(&format!("实际 HTTP 尝试：{}；模型因冷却跳过：{}；上述请求数为逻辑请求。\n", group.usage["http_attempts"], group.usage["skipped_models"]));
         if !group.nodes.is_empty() {
-            text.push_str("\n| 节点 | 状态 | 尝试数 | 耗时 | 验收通过/失败 | 阻塞来源 |\n|---|---|---:|---|---|---|\n");
+            text.push_str("\n| 节点 | 状态 | 尝试数 | 尝试累计耗时 | 验收通过/失败 | 阻塞来源 |\n|---|---|---:|---|---|---|\n");
             for (id, node) in &group.nodes {
                 text.push_str(&format!(
                     "| {} | {}{} | {} | {} | {}/{} | {} |\n",
@@ -405,6 +443,12 @@ pub fn markdown(summary: &Summary) -> String {
             }
         }
         for (id, node) in &group.nodes {
+            if let Some(cause) = &node.root_failure {
+                let description = if cause["kind"] == "http_error" { format!("HTTP {}", cause["status"]) } else { "模型处于冷却期，请求未发送".into() };
+                text.push_str(&format!("\n- {}：最初观测错误 {} · 模型 {} · 请求 {}{}\n", cell(id), description,
+                    cell(cause["model"].as_str().unwrap_or("未知")), cell(cause["request_id"].as_str().unwrap_or("未知")),
+                    if node.terminal_failure.as_ref().is_some_and(|c| c["kind"] == "model_cooldown") { "；后续请求被冷却拦截" } else { "" }));
+            }
             if !node.models.is_empty() {
                 text.push_str(&format!(
                     "\n- {}：模型 {}；已报告用量 {}\n",
@@ -426,9 +470,10 @@ pub fn markdown(summary: &Summary) -> String {
         }
         for recovery in &group.recoveries {
             text.push_str(&format!(
-                "\n- 恢复：{} → {}\n",
+                "\n- 恢复：{} → {}{}\n",
                 cell(recovery["failure"].as_str().unwrap_or("node_retry")),
-                cell(recovery["action"].as_str().unwrap_or("retry"))
+                cell(recovery["action"].as_str().unwrap_or("retry")),
+                recovery["delay_ms"].as_u64().map_or(String::new(), |ms| format!("（等待 {ms} ms）"))
             ));
         }
     }
@@ -483,6 +528,40 @@ pub fn export_for(path: &Path, expected:Option<&str>) -> Result<(std::path::Path
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn old_trace_preserves_http_cause_and_counts_real_attempts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("old.jsonl");
+        let mut rows = vec![
+            json!({"event":"workflow_started","data":{"nodes":[{"id":"a","depends_on":[]},{"id":"b","depends_on":["a"]}]}}),
+            json!({"event":"model_request","node_id":"a","request_id":"r1","data":{}}),
+            json!({"event":"http_attempt","node_id":"a","request_id":"r1","data":{"attempt":1}}),
+            json!({"event":"http_error","node_id":"a","request_id":"r1","data":{"status":429,"model":"fixture"}}),
+            json!({"event":"run_end","node_id":"a","attempt_id":"a1","elapsed_ms":100,"data":{}}),
+            json!({"event":"model_request","node_id":"a","request_id":"r2","data":{}}),
+            json!({"event":"model_skipped","node_id":"a","request_id":"r2","data":{"model":"fixture","state":"Cooldown"}}),
+            json!({"event":"run_end","node_id":"a","attempt_id":"a2","elapsed_ms":5,"data":{}}),
+            json!({"event":"review_verification_failed","node_id":"a","data":{"error":"PRIVATE_BODY"}}),
+            json!({"event":"node_finished","node_id":"a","data":{"state":"failed","duration_ms":5}}),
+            json!({"event":"node_finished","node_id":"b","data":{"state":"blocked"}}),
+            json!({"event":"workflow_finished","data":{"status":"failed"}}),
+        ];
+        for row in &mut rows { row["workflow_id"] = json!("w"); }
+        std::fs::write(&path, rows.iter().map(Value::to_string).collect::<Vec<_>>().join("\n")).unwrap();
+        let summary = inspect(&path).unwrap();
+        let group = &summary.executions["w"];
+        assert_eq!(group.usage["requests"], 2);
+        assert_eq!(group.usage["http_attempts"], 1);
+        assert_eq!(group.usage["skipped_models"], 1);
+        assert_eq!(group.nodes["a"].duration_ms, Some(105));
+        assert_eq!(group.nodes["a"].checks_failed, 1);
+        assert_eq!(group.checks_failed, 1);
+        assert_eq!(group.nodes["a"].root_failure.as_ref().unwrap()["status"], 429);
+        assert_eq!(group.nodes["b"].blocked_by, vec!["a"]);
+        let text = markdown(&summary);
+        assert!(text.contains("HTTP 429"));
+        assert!(!text.contains("PRIVATE_BODY"));
+    }
     #[test]
     fn trace_summary_deduplicates_usage_and_explains_blocking() {
         let dir = tempfile::tempdir().unwrap();

@@ -65,6 +65,7 @@ pub enum Event {
 pub struct Outcome {
     pub side_effect_started: bool,
     pub retryable: bool,
+    pub retry_at: Option<std::time::Instant>,
     pub history: Vec<Message>,
     pub error: Option<String>,
     pub cancelled: bool,
@@ -540,6 +541,7 @@ pub async fn run(
             return Outcome {
                 side_effect_started: false,
                 retryable: false,
+                retry_at: None,
                 history,
                 error: Some(format!("{error:#}")),
                 cancelled: false,
@@ -700,6 +702,7 @@ pub async fn run(
         .await
     };
     let mut retryable = true;
+    let mut retry_at = None;
     let mut error = match tokio::time::timeout_at(
         deadline,
         until_idle(
@@ -713,6 +716,7 @@ pub async fn run(
         Ok(Some(Ok(()))) => None,
         Ok(Some(Err(error))) => {
             retryable = error.downcast_ref::<crate::recovery::Stop>().is_none();
+            retry_at = error.downcast_ref::<crate::pool::Unavailable>().map(|e| e.retry_at);
             Some(format!("{error:#}"))
         }
         Ok(None) => Some(format!(
@@ -765,6 +769,7 @@ pub async fn run(
     Outcome {
         side_effect_started,
         retryable,
+        retry_at,
         history,
         error,
         cancelled,
