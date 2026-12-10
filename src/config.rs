@@ -28,6 +28,8 @@ impl Provider {
 #[derive(Parser, Clone)]
 #[command(name = "R", version, about)]
 pub struct Config {
+    #[command(subcommand)]
+    pub command: Option<crate::diagnose::Command>,
     /// 模型服务提供方
     #[arg(long, env = "R_AGENT_PROVIDER", value_enum, default_value = "maas")]
     pub provider: Provider,

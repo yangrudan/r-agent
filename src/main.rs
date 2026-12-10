@@ -3,6 +3,7 @@ mod budget;
 mod engine;
 mod api;
 mod cli;
+mod diagnose;
 mod config;
 mod files;
 mod message;

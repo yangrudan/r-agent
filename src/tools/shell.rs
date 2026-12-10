@@ -130,7 +130,7 @@ impl Capture {
 
 /// Drain both pipes to EOF even after capture limits, so producers never SIGPIPE
 /// merely because the UI stopped retaining output. No line buffering is required.
-async fn collect(child: &mut tokio::process::Child, output: &mut (dyn FnMut(OutputChunk) + Send)) -> Result<Value> {
+pub(crate) async fn collect(child: &mut tokio::process::Child, output: &mut (dyn FnMut(OutputChunk) + Send)) -> Result<Value> {
     let mut stdout = child.stdout.take().context("缺少 stdout")?;
     let mut stderr = child.stderr.take().context("缺少 stderr")?;
     let (mut out, mut err) = (Capture::default(), Capture::default());

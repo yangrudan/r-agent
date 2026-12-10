@@ -57,6 +57,9 @@ pub async fn run() -> Result<()> {
     let matches = Config::command().get_matches();
     let mut config = Config::from_arg_matches(&matches)?;
     config.initialize(&matches);
+    if let Some(crate::diagnose::Command::Diagnose(args)) = config.command.clone() {
+        return crate::diagnose::command(&config, args).await;
+    }
     config.load_acceptance_policy()?;
     if config.mcp_config.is_none() {
         config.mcp_config = default_mcp_config();

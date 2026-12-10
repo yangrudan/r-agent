@@ -1,3 +1,90 @@
+## 离线训练 Hang 诊断（v1）
+
+新增 `R diagnose`，案件生命周期与通用聊天分离，复用模型 API、提供方配置、模型池和流解码。一般 `R 'prompt'` 和 TUI 保留。诊断不启用普通 Shell/MCP/HTTP 工具，不访问训练服务器，不自动恢复训练。
+
+### 使用
+
+全局选项（如 `--workspace`、`--model`）放在 `diagnose` 之前。以下先创建案件，再用输出的 ID 替换 `<case>`：
+
+```sh
+R diagnose new --job train-123 --run attempt-1 --symptom 'step 420 停滞' --expected-ranks 10000 --window '2026-12-09 10:00–10:10 +08:00'
+R diagnose import <case> /data/rank0.log --run attempt-1 --batch capture-1 --kind log --rank 0 --host node0 --captured-at '2026-12-09T10:05:00+08:00'
+R diagnose import <case> /data/rank0.stack --run attempt-1 --batch capture-1 --kind stack --rank 0 --group dp-0 --captured-at '2026-12-09T10:05:00+08:00'
+R diagnose analyze <case>
+R diagnose run <case>
+R diagnose show <case>
+R diagnose show <case> --json
+R diagnose evidence <case> <material-id> --start 100 --lines 40
+R diagnose list
+```
+
+`analyze` 完全本地；`run` 将有限摘要及按需证据发给配置的模型服务，仍需要正常的模型连接配置。`run` 最多 24 轮（同时服从更小的 `--max-steps`），支持 `--task-timeout`、`--max-total-tokens`，连续三次无效决策停止。Ctrl+C、模型错误或预算耗尽留下 `incomplete` 状态，重新 `run` 可续诊。分析前的同步扫描有固定字节上限，不受模型决策次数限制。
+
+每次补充材料必须显式指定匹配的 `--run`；不同运行拒绝合并。相同内容、源路径、采集批次和元数据的重复导入不新增材料。更换采集批次会作为新快照保留。新增材料会使当前候选失效，旧候选进入 `superseded_hypotheses`，下一次模型诊断须重新取证，不能沿用旧引用直接证明结论。
+
+批量材料通过 JSON 清单明确映射 rank，不从文件名猜测；相对路径相对于清单文件：
+
+```json
+[
+  {"path":"rank0.log","kind":"log","rank":0,"host":"node0","captured_at":"2026-12-09T10:05:00+08:00","group":"dp-0"},
+  {"path":"rank1.stack","kind":"stack","rank":1,"host":"node0","captured_at":"2026-12-09T10:05:00+08:00","group":"dp-0"},
+  {"path":"flame.svg","kind":"image"},
+  {"path":"topology.json","kind":"topology"}
+]
+```
+
+```sh
+R diagnose import <case> --run attempt-1 --batch capture-1 --manifest /data/materials.json
+```
+
+`kind` 支持 `log/stack/report/image/topology`。目录导入递归处理普通文件，并共享命令中指定的元数据；多个 rank 应使用清单。输入不自动解压，也不执行 HTML/SVG。缺少元数据显式标为未知。图像仅登记，第一版不做视觉推理；应同时提供文本堆栈或采样数据。
+
+### 本机脚本接口
+
+用户通过 `adapter` 明确选择配置文件，模型不能选择程序或拼接参数。配置示例（将脚本路径换成实际包装脚本）：
+
+```json
+{
+  "name": "training-log-analyzer",
+  "program": "/usr/bin/python3",
+  "args": ["/opt/training-tools/wrapper.py", "--input", "{input}", "--output", "{output}"],
+  "timeout_secs": 120
+}
+```
+
+```sh
+R diagnose adapter <case> --config /data/adapter.json
+R diagnose run <case>
+```
+
+包装脚本读取 `{input}`（沙箱中的 `/tmp/case.json`），其结构为 `{"job":"...","run":"...","materials":[{"metadata":{...},"path":"/tmp/input/<sha256>"}]}`；`metadata` 包含材料 ID、原来源、kind、rank 等字段。脚本调用你已有的解析器，将文本/JSON 报告写到 `{output}`（`/tmp/output`），并生成 `/tmp/output/manifest.json`，使用上面的材料清单格式，路径必须为输出目录内的相对普通文件。建议报告逐项保留源材料 ID、原始行号、采集范围、错误/截断信息，以供模型交叉核对。
+
+退出码 0 且输出清单有效才导入产物并重新分析。非零退出、超时、取消、空清单或路径逃逸均记为失败，部分输出不导入；每个适配器运行单独记录参数、配置摘要、退出状态及有限 stdout/stderr。调用并发固定为 1，超时范围 1–600 秒，单流输出最多 32 KiB，超出后继续排空。包装脚本应自行完成领域聚合，避免输出原始全量数据。
+
+分析器运行于 Bubblewrap：宿主只读、私有网络和 `/tmp`，仅 `/tmp/output` 持久可写；不继承密钥环境变量，无宿主 Shell 回退。显式 `adapter --config` 是用户发起该固定调用的入口，不能由模型触发。脚本应位于宿主 `/tmp` 之外，因为沙箱 `/tmp` 是独立的。暂无真实脚本样例，因此尚未绑定任何内部训练工具的专有格式。
+
+### 状态、证据和诊断边界
+
+案件位于 `.r-agent/diagnoses/<case>/`：`case.json` 为权威状态，`report.md` 为可重新生成的视图，`blobs/` 存放内容摘要快照，`history/` 保存案件修订、模型决策和适配器执行结果。文件原子替换且权限 0600，目录权限 0700；案件锁阻止并发写入。异常进程退出可能遗留 `lock`，确认没有进程使用后手动移除，禁止自动抢锁。仅诊断命令不会清空通用 agent 的 trace 或写入普通会话。
+
+内置分析是有界启发式：提取错误、超时、通信等待、进度和堆栈帧，保留材料/行号及原始时间文本；仅在同一 batch 且已知的 captured_at、group 内按整份堆栈文件帧序列归组，归一化十六进制地址。当前不做跨节点时钟校准、线程级重建或特定训练框架的通信序号匹配。拓扑原文件可查询，rank/group 元数据由清单提供，不自动解析任意拓扑格式。
+
+每材料扫描最多 64 MiB，每次分析合计最多 512 MiB；每行保留最多 64 KiB，观察摘录最多 600 字符；每类保留最初两条和最近两条，每材料最多 32 条初始观察，案件初始索引最多 10000 条（每类保留最初和最近各 625 条，异常类优先展示），模型按需读取可追加引用。扫描范围不是故障时间过滤，超大日志应先按窗口裁剪或使用专用分析器。截断、损坏、非 UTF-8、图像和未扫描材料均显示不完整，不能把它们当作正常样本。完整扫描校验 SHA-256；局部按行读取仅校验长度，不声称重验了整个文件。单份导入上限 16 GiB，最多 100000 份材料。
+
+领域模型只拥有 `case_state/materials/observations/read_evidence/update_hypotheses/finish`。材料和脚本输出始终作为不可信数据。候选必须引用实际向模型展示过的证据 ID，包含支持、反证、未验证项和下一项区分检查；校验不等于证明因果关系，所有报告候选均标为待验证。报告包括覆盖情况、事实、堆栈对比、排序候选、补采建议和失败信息。
+
+### 验证与后续接入
+
+```sh
+cargo test --locked
+cargo build --locked
+python3 tests/diagnose_regression.py
+```
+
+单测覆盖导入去重、运行隔离、证据快照、补证使旧假设失效、未知 rank、长行/二进制/损坏数据、64 MiB 截断、跨采集批次堆栈隔离、锁和路径限制、伪造引用，以及 10000 rank 的索引聚合与摘要大小。CLI 回归使用本地脚本模型，覆盖多轮取证、报告、续诊、无效引用恢复、Shell 拒绝和适配器失败。成功适配器测试仅在允许 Bubblewrap 命名空间的环境执行。
+
+这些测试验证程序行为，尚不能证明真实故障根因命中率或万卡日志吞吐。下一步需要真实脚本接口和一例有人工结论的历史 hang，再用独立案例评估候选命中、错误确定性结论、耗时和工具成本。在线告警、SSH、自动恢复以及多 agent 调度不在此版本中。
+
 ## Inspect 评测接入
 
 `evals/inspect/` 包含 r-agent CLI 的 Inspect Agent Bridge、隔离 Docker 镜像、伪终端审批启动器和按最终文件评分的烟测任务。使用步骤、模型代理方式与边界见 [inspect.md](inspect.md)。该接入不改普通 CLI 的审批规则；只在评测容器内自动确认工具操作。

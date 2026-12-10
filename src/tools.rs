@@ -1,5 +1,5 @@
 mod http;
-mod shell;
+pub(crate) mod shell;
 
 use crate::{config::Config, parser::ToolCall};
 use crate::skills::{self, Skill};
