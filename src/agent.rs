@@ -515,6 +515,17 @@ fn select_skill(
         .and_then(|text| requested_skill(text, skills))
 }
 
+fn greeting_reply(prompt: &str) -> Option<&'static str> {
+    let word = prompt.trim().trim_end_matches(['!', '！', '.', '。']).trim_end();
+    if matches!(word, "你好" | "您好" | "嗨") {
+        Some("你好！有什么可以帮你的吗？")
+    } else if word.eq_ignore_ascii_case("hello") || word.eq_ignore_ascii_case("hi") {
+        Some("Hello! How can I help?")
+    } else {
+        None
+    }
+}
+
 pub async fn run(
     mut config: Config,
     history: Vec<Message>,
@@ -653,12 +664,27 @@ pub async fn run(
                 emit(Event::Status(format!("未确认的操作 {}：{} {}。请先核实外部结果；不会自动重试", entry.id, entry.tool, entry.target)));
             }
         }
+        let greeting = if history.is_empty() && config.provider == crate::config::Provider::Maas
+            && config.model == "auto" && !config.autopilot && !config.derived_input
+            && config.review.is_none() && sandbox.active_skill.is_none()
+        {
+            greeting_reply(&prompt)
+        } else {
+            None
+        };
         if config.derived_input {
             history.push(Message::User(prompt));
         } else {
             add_user(prompt, &mut sandbox, &mut history).await?;
         }
         checkpoint(&history, &mut emit);
+        if let Some(answer) = greeting {
+            emit(Event::Status("实际模型：本地问候".into()));
+            emit(Event::Content(answer.into()));
+            history.push(Message::Assistant(answer.into()));
+            checkpoint(&history, &mut emit);
+            return Ok(());
+        }
         if let Some(path) = &config.mcp_config {
             emit(Event::Phase("发现 MCP 工具"));
             let root = sandbox.root.clone();
