@@ -106,6 +106,50 @@ impl Drop for StreamTrace {
 }
 
 pub async fn models(config: &Config) -> Result<Vec<String>> {
+    if config.provider == crate::config::Provider::Maas {
+        return maas_catalog(config, true).await;
+    }
+    fetch_models(config).await
+}
+
+async fn maas_catalog(config: &Config, force: bool) -> Result<Vec<String>> {
+    let pool = config.model_pool()?;
+    let mut cache = pool.catalog.lock().await;
+    if let Some((at, ids)) = cache.as_ref() {
+        if !force && at.elapsed().as_secs() < 60 {
+            return Ok(ids.clone());
+        }
+    }
+    match fetch_models(config).await {
+        Ok(ids) => {
+            *cache = Some((std::time::Instant::now(), ids.clone()));
+            Ok(ids)
+        }
+        Err(_) if !force && cache.is_some() => Ok(cache.as_ref().unwrap().1.clone()),
+        Err(error) => Err(error),
+    }
+}
+
+pub(crate) async fn resolve_models(config: &Config) -> Result<Config> {
+    let mut resolved = config.clone();
+    if config.provider == crate::config::Provider::Maas && (config.model == "auto" || config.discover_fallbacks) {
+        let ids = match maas_catalog(config, false).await {
+            Ok(ids) => ids,
+            Err(_) if config.model != "auto" => Vec::new(),
+            Err(error) => return Err(error),
+        };
+        if config.model == "auto" {
+            resolved.model = ids.first().context("MaaS 当前没有列出可用模型")?.clone();
+        }
+        if config.discover_fallbacks {
+            resolved.fallback_models = ids.into_iter().filter(|id| id != &resolved.model).collect();
+        }
+        resolved.discover_fallbacks = false;
+    }
+    Ok(resolved)
+}
+
+async fn fetch_models(config: &Config) -> Result<Vec<String>> {
     let response = config.model_pool()?.models(config).await?;
     if config.provider == crate::config::Provider::Mimo
         && matches!(response.status().as_u16(), 404 | 405)
@@ -137,7 +181,7 @@ pub async fn models(config: &Config) -> Result<Vec<String>> {
             }
         }
     }
-    if ids.is_empty() {
+    if ids.is_empty() && config.provider != crate::config::Provider::Maas {
         bail!("服务返回空模型列表");
     }
     Ok(ids)
@@ -148,6 +192,8 @@ pub async fn stream(
     messages: &[Value],
     mut emit: impl FnMut(Delta) -> Result<()>,
 ) -> Result<StreamReport> {
+    let resolved = resolve_models(config).await?;
+    let config = &resolved;
     if let Some(trace) = &config.trace {
         trace.begin_request();
     }

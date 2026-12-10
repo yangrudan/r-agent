@@ -436,13 +436,7 @@ fn requires_explicit_final(history: &[Message]) -> bool {
 }
 
 fn protocol_fallback_model(config: &Config) -> Option<String> {
-    if config.provider != crate::config::Provider::Maas { return config.fallback_models.iter().find(|model| *model != &config.model).cloned(); }
     config.fallback_models.iter().find(|model| *model != &config.model).cloned()
-        .or_else(|| Some(if config.model == "DeepSeek-V4-Flash" {
-            "DeepSeek-V4.1-Flash".into()
-        } else {
-            "DeepSeek-V4-Flash".into()
-        }))
 }
 
 fn tool_label(call: &crate::parser::ToolCall) -> String {
@@ -909,6 +903,8 @@ async fn inner(
                 Control::Approve { .. } => {}
             }
         }
+        let resolved = api::resolve_models(config).await?;
+        let config = &resolved;
         config.budget.check(config.max_total_tokens)?;
         emit(Event::Phase("构建模型请求"));
         let mut request_config = config.clone();
@@ -1579,7 +1575,7 @@ mod tests {
     #[test]
     fn maas_protocol_repair_switches_to_another_model() {
         let config = Config::parse_from(["R"]);
-        assert_eq!(protocol_fallback_model(&config).as_deref(), Some("DeepSeek-V4.1-Flash"));
+        assert!(protocol_fallback_model(&config).is_none());
         let mut custom = config.clone();
         custom.fallback_models = vec!["GLM-5.3".into()];
         assert_eq!(protocol_fallback_model(&custom).as_deref(), Some("GLM-5.3"));

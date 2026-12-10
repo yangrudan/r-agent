@@ -79,6 +79,7 @@ impl ModelState {
 pub struct ModelPool {
     client: reqwest::Client,
     endpoint: Url,
+    pub(crate) catalog: tokio::sync::Mutex<Option<(Instant, Vec<String>)>>,
     nodes: Mutex<Vec<ModelState>>,
 }
 impl ModelPool {
@@ -91,10 +92,12 @@ impl ModelPool {
                 .redirect(reqwest::redirect::Policy::none())
                 .build()?,
             endpoint: config.endpoint()?,
+            catalog: Default::default(),
             nodes: Mutex::new(
                 config
                     .models_in_priority()?
                     .into_iter()
+                    .filter(|model| model != "auto")
                     .map(|model| ModelState {
                         model,
                         health: Health::Healthy,
@@ -320,8 +323,9 @@ impl ModelPool {
                             }
                             bail!("模型服务返回 HTTP {status}，请检查 API 地址、模型名及请求参数");
                         }
-                        if status.is_server_error() || status.as_u16() == 429 {
-                            let delay = retry_delay(response.headers());
+                        let denied = config.provider == crate::config::Provider::Maas && matches!(status.as_u16(), 401 | 403 | 404);
+                        if status.is_server_error() || status.as_u16() == 429 || denied {
+                            let delay = retry_delay(response.headers()).or_else(|| (denied || status.as_u16() == 429).then_some(COOLDOWN));
                             if let Some(delay) = delay {
                                 let Some(until) = Instant::now().checked_add(delay) else {
                                     return Err(crate::recovery::Stop(format!("HTTP {status} 的 Retry-After 超出可调度范围，停止自动重试")).into());
@@ -457,6 +461,12 @@ mod tests {
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
             let mut models = Vec::new();
+            let (mut catalog, _) = listener.accept().await.unwrap();
+            let mut buf = [0; 4096];
+            let read = catalog.read(&mut buf).await.unwrap();
+            assert!(buf[..read].starts_with(b"GET /v1/models "));
+            let data = r#"{"data":[{"id":"new-primary"},{"id":"new-backup"}]}"#;
+            catalog.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{data}", data.len()).as_bytes()).await.unwrap();
             for status in [429, 200] {
                 let (mut socket, _) = listener.accept().await.unwrap();
                 let mut request = Vec::new();
@@ -487,13 +497,15 @@ mod tests {
             }
             models
         });
-        let config = Config::parse_from(["r-agent", "--base-url", &format!("http://{address}/v1"), "--fallback-models", "Kimi-K3,GLM-5.3"]);
-        let pool = ModelPool::new(&config).unwrap();
+        let mut config = Config::parse_from(["r-agent", "--base-url", &format!("http://{address}/v1"), "--model", "auto"]);
+        config.discover_fallbacks = true;
+        let config = crate::api::resolve_models(&config).await.unwrap();
+        let pool = config.model_pool().unwrap();
         let mut statuses = Vec::new();
         let response = pool.request(&config, Some(&json!({"messages": []})), |status| { statuses.push(status); Ok(()) }).await.unwrap();
         assert_eq!(response.status(), 200);
-        assert_eq!(server.await.unwrap(), ["DeepSeek-V4-Flash", "Kimi-K3"]);
-        assert!(statuses.iter().any(|status| status.contains("模型切换：DeepSeek-V4-Flash → Kimi-K3（HTTP 429")));
+        assert_eq!(server.await.unwrap(), ["new-primary", "new-backup"]);
+        assert!(statuses.iter().any(|status| status.contains("模型切换：new-primary → new-backup（HTTP 429")));
     }
 
     fn node(epoch: u64) -> ModelState {
