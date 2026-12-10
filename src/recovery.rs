@@ -56,6 +56,29 @@ pub fn next_output_budget(configured: u64, current: Option<u64>) -> u64 {
         .max(configured)
 }
 pub fn anomalous(text: &str) -> bool {
+    // Some providers stream the same complete protocol object repeatedly
+    // without newlines. Detect this before a token-limit retry copies the loop.
+    let trimmed = text.trim_start();
+    if trimmed.starts_with('{') {
+        let prefix = &trimmed.as_bytes()[..trimmed.len().min(1024)];
+        let mut objects = serde_json::Deserializer::from_slice(prefix).into_iter::<serde_json::Value>();
+        if let Some(Ok(value)) = objects.next() {
+            if value["type"] == "final" {
+                let first = &trimmed[..objects.byte_offset()];
+                let mut rest = &trimmed[first.len()..];
+                if (0..3).all(|_| {
+                    if let Some(tail) = rest.trim_start().strip_prefix(first) {
+                        rest = tail;
+                        true
+                    } else {
+                        false
+                    }
+                }) {
+                    return true;
+                }
+            }
+        }
+    }
     if [
         "<｜end▁of▁repo▁name｜>",
         "<｜begin▁of▁repo",
@@ -237,3 +260,14 @@ impl std::fmt::Display for Stop {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { self.0.fmt(f) }
 }
 impl std::error::Error for Stop {}
+
+#[cfg(test)]
+mod repeated_final_tests {
+    #[test]
+    fn streamed_final_loop_is_detected_before_truncation() {
+        let answer = r#"{"type":"final","content":"你好"}"#;
+        assert!(!super::anomalous(answer));
+        assert!(super::anomalous(&[answer; 4].join(" ")));
+        assert!(!super::anomalous(&format!("Example: {}", answer.repeat(4))));
+    }
+}
