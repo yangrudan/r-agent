@@ -148,6 +148,7 @@ const COMMANDS: &[&str] = &[
     "/plan",
     "/review",
     "/autopilot",
+    "/diagnose",
     "/quit",
 ];
 
@@ -956,6 +957,29 @@ impl App {
             } else {
                 "没有待审批操作；模型还没有提交有效工具调用".into()
             };
+            return false;
+        }
+        if input == "/diagnose" {
+            let content = r#"Hang 诊断支持导入训练日志、堆栈，分析候选原因和证据，并在补充材料后续诊。
+
+在终端 Shell 中运行以下命令，把路径和运行编号替换为实际值：
+
+```bash
+case_id=$(R diagnose new --job train --run run-001 --symptom '训练停止进展')
+R diagnose import "$case_id" /path/to/rank0.log --run run-001 --batch initial --rank 0
+R diagnose analyze "$case_id"
+R diagnose show "$case_id"
+# 调用已配置的模型进行诊断
+R diagnose run "$case_id"
+R diagnose show "$case_id"
+```
+
+本地 analyze 无需模型。run 需要模型服务凭据。用 R diagnose --help 查看所有子命令。"#;
+            self.turns.push(Turn { prompt: input.clone(), model: "R".into(), content: content.into(), ..Turn::default() });
+            self.save_session();
+            self.scroll_back = 0;
+            self.reset_input();
+            self.status = "已显示 Hang 诊断使用指南".into();
             return false;
         }
         if input == "/session" {

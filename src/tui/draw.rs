@@ -179,7 +179,7 @@ impl App {
                 Line::from(format!("➜ model · {} / {}", self.config.provider.label(), self.config.model)).fg(CREAM),
                 Line::from("➜ tools · read / write / shell").fg(GREEN),
                 Line::from("➜ 输入任务并按 Enter；/plan 创建执行图。").fg(CYAN),
-                Line::from("➜ 输入 / 查看命令；执行中继续输入可调整任务。").fg(DIM_CYAN),
+                Line::from("➜ 输入 / 查看命令；/diagnose 查看新增 Hang 诊断用法。").fg(DIM_CYAN),
             ];
             frame.render_widget(Paragraph::new(lines).style(Style::new().bg(PANEL)).alignment(ratatui::layout::Alignment::Right), welcome);
         }

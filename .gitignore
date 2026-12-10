@@ -3,6 +3,7 @@
 
 *.trace.jsonl
 r-agent-trace.jsonl
+*.json
 
 .r-agent/
 
