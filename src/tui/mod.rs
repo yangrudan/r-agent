@@ -1375,7 +1375,7 @@ impl App {
             else { (self.config.provider, selection) };
         if !self.models.iter().any(|m| m == selection || m.ends_with(&format!(" · {selection}"))) && selection != self.config.model { return None; }
         let mut config = match provider { crate::config::Provider::Maas => self.maas_profile.clone(), crate::config::Provider::Mimo => self.mimo_profile.clone(), crate::config::Provider::DeepSeek => self.deepseek_profile.clone() };
-        config.model = model.to_owned(); config.fallback_models.clear();
+        config.model = model.to_owned(); config.fallback_models.clear(); config.discover_fallbacks = false;
         config.workspace = self.config.workspace.clone();
         config.required_node_checks = self.config.required_node_checks.clone();
         config.acceptance_file = self.config.acceptance_file.clone();
@@ -1546,6 +1546,7 @@ impl App {
                     self.config.base_url = profile.base_url.clone();
                     self.config.api_key = profile.api_key.clone();
                     self.config.fallback_models = profile.fallback_models.clone();
+                    self.config.discover_fallbacks = profile.discover_fallbacks;
                     self.config.pool = profile.pool.clone();
                     self.config.context_window_tokens = None;
                     self.context = None;
