@@ -24,10 +24,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        self.server.json_modes.append(body.get("response_format"))
         messages = body["messages"]
         state = json.loads(messages[1]["content"])
         if self.server.mode == "invalid":
             answer = tool("finish", hypotheses=[dict(cause="network", supports=["invented"], counters=[], missing=["peer stacks"], next_check="collect")], next_checks=["collect"])
+        elif self.server.mode == "overrun" and not self.server.requests:
+            answer = tool("execute_shell", command="touch MUST_NOT_EXIST") + tool("finish", hypotheses=[], next_checks=["collect"])
         elif self.server.mode == "shell":
             answer = tool("execute_shell", command="touch MUST_NOT_EXIST")
         else:
@@ -55,6 +58,7 @@ class Diagnosis(unittest.TestCase):
         self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.server.mode = "valid"
         self.server.requests = []
+        self.server.json_modes = []
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
         self.case = self.run_cli("new", "--job", "j", "--run", "r1", "--symptom", "hang", "--expected-ranks", "10000").stdout.strip()
         self.log = self.root / "rank.log"
@@ -105,6 +109,16 @@ class Diagnosis(unittest.TestCase):
         self.server.mode = "valid"
         self.run_cli("run", self.case)
         self.assertIsNone(self.state()["last_error"])
+
+    def test_stream_overrun_recovers_and_never_executes_partial_tool(self):
+        self.server.mode = "overrun"
+        self.run_cli("run", self.case)
+        state = self.state()
+        self.assertEqual(state["status"], "diagnosed_unconfirmed")
+        self.assertFalse((self.root / "MUST_NOT_EXIST").exists())
+        self.assertTrue(any(run["name"] == "model_generation" and run["status"] == "rejected" for run in state["tool_runs"]))
+        self.assertTrue(all(mode == {"type": "json_object"} for mode in self.server.json_modes))
+        self.assertIsNone(state["last_error"])
 
     def test_model_cannot_execute_shell(self):
         self.server.mode = "shell"

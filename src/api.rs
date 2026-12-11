@@ -133,11 +133,21 @@ async fn maas_catalog(config: &Config, force: bool) -> Result<Vec<String>> {
 pub(crate) async fn resolve_models(config: &Config) -> Result<Config> {
     let mut resolved = config.clone();
     if config.provider == crate::config::Provider::Maas && (config.model == "auto" || config.discover_fallbacks) {
-        let ids = match maas_catalog(config, false).await {
+        let mut ids = match maas_catalog(config, false).await {
             Ok(ids) => ids,
             Err(_) if config.model != "auto" => Vec::new(),
             Err(error) => return Err(error),
         };
+        let pool = config.model_pool()?;
+        ids.sort_by_key(|id| {
+            let name = id.to_ascii_lowercase();
+            (
+                !pool.model_available(id),
+                name.starts_with("021"),
+                name.contains("thinking") || name.contains("reasoner"),
+                !name.contains("flash"),
+            )
+        });
         if config.model == "auto" {
             resolved.model = ids.first().context("MaaS 当前没有列出可用模型")?.clone();
         }
@@ -193,7 +203,34 @@ pub async fn stream(
     mut emit: impl FnMut(Delta) -> Result<()>,
 ) -> Result<StreamReport> {
     let resolved = resolve_models(config).await?;
-    let config = &resolved;
+    let mut actual_model = resolved.model.clone();
+    let result = {
+        let request = stream_inner(&resolved, messages, |delta| {
+            if let Delta::Model(model) = &delta { actual_model = model.clone(); }
+            emit(delta)
+        });
+        tokio::time::timeout(Duration::from_secs(resolved.generation_timeout), request)
+            .await.unwrap_or_else(|_| Err(anyhow::anyhow!("generation_deadline")))
+    };
+    if let Err(error) = &result {
+        if error.downcast_ref::<crate::recovery::OutputFault>().is_some()
+            || error.to_string() == "generation_deadline"
+            || crate::recovery::transient_stream_error(error)
+        {
+            resolved.model_pool()?.generation_failed(&actual_model);
+            if let Some(trace) = &resolved.trace {
+                trace.log("model_health", json!({"model":actual_model,"state":"Cooldown","reason":"generation_failed","cooldown_seconds":60}));
+            }
+        }
+    }
+    result
+}
+
+async fn stream_inner(
+    config: &Config,
+    messages: &[Value],
+    mut emit: impl FnMut(Delta) -> Result<()>,
+) -> Result<StreamReport> {
     if let Some(trace) = &config.trace {
         trace.begin_request();
     }
@@ -225,6 +262,9 @@ pub async fn stream(
         trace.check_async().await?;
     }
     let mut payload = json!({"model":config.model,"messages":messages,"stream":true,"max_tokens":config.max_tokens});
+    if config.json_response {
+        payload["response_format"] = json!({"type":"json_object"});
+    }
     if !config.no_stream_usage {
         payload["stream_options"] = json!({"include_usage":true});
     }
@@ -565,8 +605,9 @@ fn publish(
                 emit(Delta::Phase("正在回复"))?;
             }
             report.content_bytes += text.len();
-            if detailed {
-                content.push_str(&text);
+            content.push_str(&text);
+            if content.len() > 1024 * 1024 || crate::recovery::anomalous(content) {
+                return Err(crate::recovery::OutputFault.into());
             }
             emit(Delta::Content(text))
         }
@@ -634,6 +675,61 @@ mod tests {
             .map(|p| format!("data: {p}\n\n").into_bytes())
             .collect();
         decode_chunks(model, chunks).await
+    }
+
+    #[tokio::test]
+    async fn rejects_protocol_overrun_before_stream_completion() {
+        for prefix in [
+            r#"{"type":"final","content":"hello"}"#,
+            r#"{"type":"tool_call","name":"list_dir","arguments":{"path":"."}}"#,
+        ] {
+            let first = json!({"choices":[{"delta":{"content":prefix}}]}).to_string();
+            let extra = json!({"choices":[{"delta":{"content":" {"}}]}).to_string();
+            // No finish_reason or DONE. A client waiting for EOF fails this assertion.
+            let error = decode("scripted", &[&first, &extra]).await.unwrap_err();
+            assert!(error.downcast_ref::<crate::recovery::OutputFault>().is_some());
+        }
+        let valid = r#"{"type":"final","content":"literal } { and \"quoted\""}"#;
+        let event = json!({"choices":[{"delta":{"content":valid}}]}).to_string();
+        decode("scripted", &[&event, "[DONE]"]).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn auto_selection_skips_models_with_generation_failures() {
+        let mut config = Config::parse_from(["R", "--model", "flash-a", "--fallback-models", "flash-b"]);
+        let pool = config.model_pool().unwrap();
+        *pool.catalog.lock().await = Some((std::time::Instant::now(),
+            vec!["thinking".into(), "flash-a".into(), "flash-b".into()]));
+        config.model = "auto".into();
+        config.discover_fallbacks = true;
+        assert_eq!(resolve_models(&config).await.unwrap().model, "flash-a");
+        pool.generation_failed("flash-a");
+        assert!(!pool.model_available("flash-a"));
+        assert_eq!(resolve_models(&config).await.unwrap().model, "flash-b");
+        config.model = "flash-a".into();
+        assert_eq!(resolve_models(&config).await.unwrap().model, "flash-a");
+    }
+
+    #[tokio::test]
+    async fn auto_priority_places_021_after_other_available_models() {
+        let mut config = Config::parse_from(["R", "--model", "auto"]);
+        config.discover_fallbacks = true;
+        let pool = config.model_pool().unwrap();
+        *pool.catalog.lock().await = Some((std::time::Instant::now(), vec![
+            "021SFM-Flash".into(), "Kimi-K3.1-Pro".into(),
+            "DeepSeek-V4.1-Flash".into(), "021SFM-Thinking".into(), "GLM-5.3".into(),
+        ]));
+        let resolved = resolve_models(&config).await.unwrap();
+        assert_eq!(resolved.models_in_priority().unwrap(), [
+            "DeepSeek-V4.1-Flash", "Kimi-K3.1-Pro", "GLM-5.3",
+            "021SFM-Flash", "021SFM-Thinking",
+        ]);
+        config.model = "021SFM-Flash".into();
+        config.discover_fallbacks = false;
+        config.fallback_models = vec!["021SFM-Thinking".into(), "GLM-5.3".into()];
+        assert_eq!(resolve_models(&config).await.unwrap().models_in_priority().unwrap(), [
+            "021SFM-Flash", "021SFM-Thinking", "GLM-5.3",
+        ]);
     }
 
     fn contents(deltas: &[Delta]) -> Vec<String> {

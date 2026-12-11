@@ -116,6 +116,19 @@ impl ModelPool {
             .await
             .context("读取模型列表超时")??)
     }
+    pub fn model_available(&self, model: &str) -> bool {
+        self.nodes.lock().unwrap().iter().find(|node| node.model == model)
+            .is_none_or(|node| !matches!(node.health, Health::Cooldown(until) if until > Instant::now()))
+    }
+
+    pub fn generation_failed(&self, model: &str) {
+        let mut nodes = self.nodes.lock().unwrap();
+        if let Some(node) = nodes.iter_mut().find(|node| node.model == model) {
+            node.health = Health::Cooldown(Instant::now() + COOLDOWN);
+            node.epoch += 1;
+        }
+    }
+
     pub fn summary(&self) -> Vec<String> {
         let now = Instant::now();
         self.nodes

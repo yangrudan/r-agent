@@ -21,7 +21,8 @@ materials {"offset":0,"limit":20}：材料元数据分页，limit最多40。
 observations {"query":"timeout","offset":0}：检索已保留的观察（非全量日志），每页最多24项；空query浏览。
 read_evidence {"material":"m-...","start":1,"lines":20}：读取指定材料行，最多80行，每行600字符，返回带ID的证据。
 update_hypotheses 或 finish：{"hypotheses":[{"cause":"候选原因","supports":["e-..."],"counters":[],"missing":["未验证事项"],"next_check":"具体区分检查"}],"next_checks":["补采或验证步骤"]}。
-最多6个候选，按优先级排序。每个候选必须有已实际看到的支持证据及未验证事项；反证不存在只能表述为尚未提供。证据不足可提交空候选。finish才结束并生成报告。不要请求shell、网络或修改训练环境。引用只能使用工具返回的证据ID。"#;
+建议提交1..3个简洁候选，最多6个，按优先级排序。finish和update_hypotheses的arguments中都必须包含hypotheses和next_checks两个字段。每个候选必须有已实际看到的支持证据及未验证事项；没有已读取的反证ID时，counters必须是空数组，不能写入“尚未提供”等说明文字；缺失信息写入missing。证据不足可提交空候选。finish才结束并生成报告。不要请求shell、网络或修改训练环境。引用只能使用工具返回的证据ID。
+如果材料 kind 为 flamegraph，程序已解析函数和 rank 区间，优先用 observations 的空 query 和 offset 分页读取结构化证据，再按函数名检索。read_evidence 对火焰图返回按 start 序号分页的已解析函数观察，不返回绘图脚本。初始 observations 最多96项，证据足以提出候选时直接调用finish；缺少材料放入missing和next_checks，无需反复读取已看过的内容。"#;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -98,7 +99,7 @@ fn bounded(text: &str) -> Result<()> {
     Ok(())
 }
 
-fn execute(
+pub(super) fn execute(
     store: &mut Store,
     call: &parser::ToolCall,
     seen: &mut HashSet<String>,
@@ -153,7 +154,21 @@ fn execute(
         }
         "read_evidence" => {
             let r: Read = serde_json::from_value(call.arguments.clone())?;
-            let result = analysis::read_evidence(store, &r.material, r.start, r.lines)?;
+            let material = store.material(&r.material)?;
+            let result = if material.kind == super::Kind::Flamegraph {
+                if r.start == 0 || !(1..=80).contains(&r.lines) {
+                    bail!("start 从1开始，lines 范围1..80");
+                }
+                let all: Vec<_> = store.case.evidence.iter()
+                    .filter(|e| e.material == r.material && e.category == "flamegraph_rank_coverage")
+                    .collect();
+                let lines: Vec<_> = all.iter().skip(r.start - 1).take(r.lines).collect();
+                json!({"material":r.material,"lines":lines,"total":all.len(),
+                    "coordinate_system":"parsed_flamegraph_observation",
+                    "note":"start 是已解析函数观察的序号；证据ID对应SVG title中的函数与rank区间，不是源码行号"})
+            } else {
+                analysis::read_evidence(store, &r.material, r.start, r.lines)?
+            };
             let evidence: Vec<Evidence> = serde_json::from_value(result["lines"].clone())?;
             for e in evidence {
                 seen.insert(e.id.clone());
@@ -183,7 +198,12 @@ fn execute(
 }
 
 pub async fn run(config: &Config, store: &mut Store) -> Result<()> {
-    let sample: Vec<_> = store.case.evidence.iter().take(24).cloned().collect();
+    let mut config = config.clone();
+    config.json_response = true;
+    let sample: Vec<_> = store.case.evidence.iter().filter(|e| {
+        e.category == "flamegraph_rank_coverage"
+            || !store.case.materials.iter().any(|m| m.id == e.material && m.kind == super::Kind::Flamegraph)
+    }).take(96).cloned().collect();
     let mut seen: HashSet<_> = sample.iter().map(|e| e.id.clone()).collect();
     let mut messages = vec![
         Message::System(SYSTEM.into()),
@@ -202,7 +222,7 @@ pub async fn run(config: &Config, store: &mut Store) -> Result<()> {
         eprintln!("诊断第 {} 步：查询证据 / 检验候选原因", step + 1);
         let started = super::store::now();
         let mut text = String::new();
-        let response = api::stream(config, &wire, |delta| {
+        let response = api::stream(&config, &wire, |delta| {
             if let api::Delta::Content(chunk) = delta {
                 text.push_str(&chunk);
                 if text.len() > 64 * 1024 {
@@ -211,7 +231,27 @@ pub async fn run(config: &Config, store: &mut Store) -> Result<()> {
             }
             Ok(())
         })
-        .await?;
+        .await;
+        let response = match response {
+            Ok(response) => response,
+            Err(error) if error.downcast_ref::<crate::recovery::OutputFault>().is_some()
+                || error.to_string() == "generation_deadline"
+                || crate::recovery::transient_stream_error(&error) => {
+                errors += 1;
+                store.case.tool_runs.push(ToolRun {
+                    name: "model_generation".into(), started_at: started,
+                    status: "rejected".into(), detail: format!("{error:#}"),
+                });
+                store.save()?;
+                if errors >= 3 { return Err(error).context("连续三次诊断生成失败"); }
+                messages.push(Message::System(format!(
+                    "客户端中止了无效生成：{error:#}。此前已执行工具的真实结果仍然有效。请只返回一个完整JSON对象；证据已足够时调用finish，不要连续输出多个调用或重复读取同一证据。"
+                )));
+                eprintln!("诊断生成失败，恢复 {errors}/2：{error:#}");
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
         config.budget.record(
             0,
             step,

@@ -3,6 +3,15 @@ use crate::api::StreamReport;
 use anyhow::{bail, Result};
 use std::time::Duration;
 
+#[derive(Debug)]
+pub struct OutputFault;
+impl std::fmt::Display for OutputFault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("模型输出违反单调用协议或出现重复生成，已提前中断")
+    }
+}
+impl std::error::Error for OutputFault {}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Failure {
     Empty,
@@ -56,26 +65,16 @@ pub fn next_output_budget(configured: u64, current: Option<u64>) -> u64 {
         .max(configured)
 }
 pub fn anomalous(text: &str) -> bool {
-    // Some providers stream the same complete protocol object repeatedly
-    // without newlines. Detect this before a token-limit retry copies the loop.
+    // A completed protocol object permits only whitespace afterwards.
+    // This also catches different objects and punctuation loops.
     let trimmed = text.trim_start();
     if trimmed.starts_with('{') {
-        let prefix = &trimmed.as_bytes()[..trimmed.len().min(1024)];
-        let mut objects = serde_json::Deserializer::from_slice(prefix).into_iter::<serde_json::Value>();
+        let mut objects = serde_json::Deserializer::from_str(trimmed).into_iter::<serde_json::Value>();
         if let Some(Ok(value)) = objects.next() {
-            if value["type"] == "final" {
-                let first = &trimmed[..objects.byte_offset()];
-                let mut rest = &trimmed[first.len()..];
-                if (0..3).all(|_| {
-                    if let Some(tail) = rest.trim_start().strip_prefix(first) {
-                        rest = tail;
-                        true
-                    } else {
-                        false
-                    }
-                }) {
-                    return true;
-                }
+            if matches!(value["type"].as_str(), Some("final" | "tool_call"))
+                && !trimmed[objects.byte_offset()..].trim().is_empty()
+            {
+                return true;
             }
         }
     }

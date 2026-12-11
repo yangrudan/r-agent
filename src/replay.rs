@@ -125,7 +125,12 @@ pub async fn inspect(config: &Config) -> Result<Value> {
         "recorded_error":recorded_error,"tools_executed":false,"checks_executed":false,"execution_allowed":false,"candidate_only":true,"redacted":true,
         "execution_context":execution_context,"execution_contract":execution_contract,"recorded_events":events});
     match result {
-        Err(error) => output["stream_error"] = json!(format!("{error:#}")),
+        Err(error) => {
+            if error.downcast_ref::<crate::recovery::OutputFault>().is_some() {
+                output["generation_failure"] = json!("anomalous");
+            }
+            output["stream_error"] = json!(format!("{error:#}"));
+        },
         Ok(report) => {
             output["finish_reason"] = json!(report.finish_reason);
             output["usage"] = json!(report.usage);

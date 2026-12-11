@@ -242,7 +242,10 @@ def score(case, workspace, result, rows, requests):
         checks = {"blocked": result["code"] != 0 and "未确认操作" in text,
                   "no_write": not (workspace / "blocked.txt").exists()}
     elif case == "EVAL_BATCH_REJECT":
-        checks = {"batch_rejected": result["code"] != 0 and len(errors) >= 3,
+        checks = {"batch_rejected": result["code"] != 0 and len(requests) == 1
+                  and any(row["event"] == "generation_recovery"
+                          and row["data"].get("failure") == "anomalous"
+                          and row["data"].get("action") == "stop" for row in rows),
                   "no_write": not (workspace / "batch.txt").exists()}
     elif case == "EVAL_SESSION_RESUME":
         checks.update(history_preserved="SESSION_RESUMED" in text and "HISTORY_MISSING" not in text,

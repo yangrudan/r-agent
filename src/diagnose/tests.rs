@@ -322,3 +322,28 @@ fn last_rank_failure_survives_ten_thousand_rank_sampling() {
     assert_eq!(store.case.evidence[0].material, last.id);
     assert_eq!(store.case.evidence[0].category, "process_error");
 }
+
+#[test]
+fn model_reads_parsed_flamegraph_evidence_instead_of_drawing_script() {
+    let (dir, mut store) = fixture();
+    let path = dir.path().join("capture.svg");
+    fs::write(&path, r#"<svg><script>drawing_code_only()</script><title>wait(source.py:42)@0-3|4</title></svg>"#).unwrap();
+    store.import("attempt-1", "b", vec![entry(path, Kind::Flamegraph, None)]).unwrap();
+    analysis::analyze(&mut store).unwrap();
+    let material = store.case.materials[0].id.clone();
+    let call = crate::parser::ToolCall {
+        kind: "tool_call".into(),
+        name: "read_evidence".into(),
+        arguments: serde_json::json!({"material":material,"start":1,"lines":10}),
+    };
+    let mut seen = HashSet::new();
+    let (result, finished) = reasoning::execute(&mut store, &call, &mut seen).unwrap();
+    assert!(!finished);
+    assert_eq!(result["coordinate_system"], "parsed_flamegraph_observation");
+    assert_eq!(result["lines"].as_array().unwrap().len(), 1);
+    assert!(result["lines"][0]["text"].as_str().unwrap().contains("source.py:42"));
+    assert!(!result.to_string().contains("drawing_code_only"));
+    assert!(seen.contains(result["lines"][0]["id"].as_str().unwrap()));
+    // The CLI's raw evidence reader still exposes the original snapshot.
+    assert!(analysis::read_evidence(&store, &material, 1, 1).unwrap().to_string().contains("drawing_code_only"));
+}

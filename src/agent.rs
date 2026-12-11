@@ -141,6 +141,7 @@ fn request_messages(
     excerpt_older: bool,
 ) -> Vec<Value> {
     let mut instructions = system(config, sandbox);
+    instructions.push_str("\nR-agent 内置 diagnose 子命令支持离线训练 Hang 诊断：导入日志、堆栈等材料，按 run/rank/批次记录来源，本地异常扫描与堆栈归组，模型基于证据提出候选原因、反证和下一步检查，补充材料后续诊，并保存案件和 Markdown 报告。用户可在 TUI 用 /diagnose 查看指南，或在 Shell 用 R diagnose --help。回答内置能力概览时直接依据这些已提供的信息；只有实际运行或检查用户材料时才需要调用工具。");
     if matches!(history.iter().rev().filter(|message| matches!(message, Message::User(_))).nth(1),
         Some(Message::User(text)) if text.starts_with("Autopilot 计划：")) {
         instructions.push_str("\n回答上一轮 Autopilot 的状态时，以历史中已记录的节点结果为准。未明确记录为等待审批、用户取消或工具失败的事件，不要推断为这些原因。");
@@ -515,17 +516,6 @@ fn select_skill(
         .and_then(|text| requested_skill(text, skills))
 }
 
-fn greeting_reply(prompt: &str) -> Option<&'static str> {
-    let word = prompt.trim().trim_end_matches(['!', '！', '.', '。']).trim_end();
-    if matches!(word, "你好" | "您好" | "嗨") {
-        Some("你好！有什么可以帮你的吗？")
-    } else if word.eq_ignore_ascii_case("hello") || word.eq_ignore_ascii_case("hi") {
-        Some("Hello! How can I help?")
-    } else {
-        None
-    }
-}
-
 pub async fn run(
     mut config: Config,
     history: Vec<Message>,
@@ -664,27 +654,12 @@ pub async fn run(
                 emit(Event::Status(format!("未确认的操作 {}：{} {}。请先核实外部结果；不会自动重试", entry.id, entry.tool, entry.target)));
             }
         }
-        let greeting = if history.is_empty() && config.provider == crate::config::Provider::Maas
-            && config.model == "auto" && !config.autopilot && !config.derived_input
-            && config.review.is_none() && sandbox.active_skill.is_none()
-        {
-            greeting_reply(&prompt)
-        } else {
-            None
-        };
         if config.derived_input {
             history.push(Message::User(prompt));
         } else {
             add_user(prompt, &mut sandbox, &mut history).await?;
         }
         checkpoint(&history, &mut emit);
-        if let Some(answer) = greeting {
-            emit(Event::Status("实际模型：本地问候".into()));
-            emit(Event::Content(answer.into()));
-            history.push(Message::Assistant(answer.into()));
-            checkpoint(&history, &mut emit);
-            return Ok(());
-        }
         if let Some(path) = &config.mcp_config {
             emit(Event::Phase("发现 MCP 工具"));
             let root = sandbox.root.clone();
@@ -867,6 +842,12 @@ fn recover_generation(
         if let Some(t)=&config.trace {t.log("generation_recovery",json!({"failure":failure.code(),"action":"stop","error":format!("{error:#}")}));}
         return Err(crate::recovery::Stop(format!("{error:#}")).into());
     }
+    if failure.needs_switch() {
+        let pool = config.model_pool()?;
+        if pool.model_available(current) {
+            pool.generation_failed(current);
+        }
+    }
     if failure.exhausted_output_budget() {
         state.recovery_output_tokens = Some(crate::recovery::next_output_budget(
             config.max_tokens,
@@ -1038,9 +1019,9 @@ async fn inner(
         };
         let report = match result {
             Wait::Done(Ok(report)) => report,
-            Wait::Done(Err(error)) if abnormal || error.to_string() == "generation_deadline" || crate::recovery::transient_stream_error(&error) => {
+            Wait::Done(Err(error)) if abnormal || error.downcast_ref::<crate::recovery::OutputFault>().is_some() || error.to_string() == "generation_deadline" || crate::recovery::transient_stream_error(&error) => {
                 recovery_budget.charge_time(request_started.elapsed());
-                let failure = if abnormal {
+                let failure = if abnormal || error.downcast_ref::<crate::recovery::OutputFault>().is_some() {
                     crate::recovery::Failure::Anomalous
                 } else if error.to_string() == "generation_deadline" {
                     crate::recovery::Failure::Deadline

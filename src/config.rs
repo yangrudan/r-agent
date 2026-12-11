@@ -81,6 +81,8 @@ pub struct Config {
     /// 将 reasoning_content 实时显示在标准错误中
     #[arg(long)]
     pub show_reasoning: bool,
+    #[arg(skip)]
+    pub json_response: bool,
     /// 建连超时（秒）
     #[arg(long, default_value = "10", value_parser = clap::value_parser!(u64).range(1..))]
     pub connect_timeout: u64,
@@ -88,7 +90,7 @@ pub struct Config {
     #[arg(long, default_value = "120", value_parser = clap::value_parser!(u64).range(1..))]
     pub idle_timeout: u64,
     /// 单次生成总时限；持续有效输出仍受此硬上限约束（秒）
-    #[arg(long, default_value = "600", value_parser = clap::value_parser!(u64).range(1..=3600))]
+    #[arg(long, default_value = "120", value_parser = clap::value_parser!(u64).range(1..=3600))]
     pub generation_timeout: u64,
     /// 等待首个思考/正文或相邻有效内容的最长间隔（秒）
     #[arg(long, default_value = "120", value_parser = clap::value_parser!(u64).range(1..))]
