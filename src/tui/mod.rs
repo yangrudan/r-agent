@@ -36,6 +36,7 @@ enum Update {
     Models(Result<Vec<String>, String>),
     Monitor(Result<Vec<MonitorModel>, String>),
     Terminal(Event),
+    Clarified(u64, Result<crate::workflow::Intent, String>),
     Planned(u64, Result<crate::workflow::Plan, String>),
     Reviewed(u64, Result<crate::workflow::Plan, String>),
     AutoControl(u64, String, mpsc::UnboundedSender<Control>),
@@ -248,6 +249,7 @@ struct App {
     exit_armed_at: Option<Instant>,
     model_task: Option<JoinHandle<()>>,
     plan: Option<crate::workflow::Plan>,
+    planning_dialogue: Option<PlanningDialogue>,
     plan_model_offer: Option<Vec<String>>,
     auto_model_selection: std::collections::HashSet<String>,
     auto_controls: std::collections::HashMap<String, mpsc::UnboundedSender<Control>>,
@@ -257,6 +259,47 @@ struct App {
     auto_cancel: Option<tokio::sync::watch::Sender<bool>>,
     planning_active: bool,
     perf_exporting: bool,
+}
+
+#[derive(Default)]
+struct PlanningDialogue {
+    messages: Vec<Message>,
+    ready: bool,
+    questions: std::collections::VecDeque<crate::workflow::Question>,
+    custom_answer: bool,
+    total_questions: usize,
+    answered_questions: usize,
+}
+
+impl PlanningDialogue {
+    fn current_question(&self) -> Option<String> {
+        self.questions.front().map(|question| {
+            let mut text = format!("需求澄清 · 第 {}/{} 题\n{}\n", self.answered_questions + 1, self.total_questions, question.prompt);
+            for (index, option) in question.options.iter().enumerate() {
+                text.push_str(&format!("{}. {}\n", index + 1, option));
+            }
+            text.push_str("4. 自定义\n输入 1、2、3 选择，或直接输入自定义回答；输入 4 后可填写任意内容（包括数字）。");
+            text
+        })
+    }
+
+    fn accept_intent(&mut self, intent: crate::workflow::Intent) -> String {
+        self.ready = intent.questions.is_empty();
+        self.custom_answer = false;
+        let additional = self.total_questions > 0 && !intent.questions.is_empty();
+        self.total_questions += intent.questions.len();
+        self.questions = intent.questions.into();
+        let mut text = format!("需求理解：{}\n", intent.summary);
+        if let Some(question) = self.current_question() {
+            if additional { text.push_str(&format!("根据已补充的信息，还需追加 {} 个问题，总计 {} 题。\n", self.questions.len(), self.total_questions)); }
+            text.push_str(&question);
+        } else {
+            if self.total_questions > 0 { text.push_str(&format!("已回答 {}/{} 题。\n", self.answered_questions, self.total_questions)); }
+            text.push_str("请回复「确认」生成 DAG，或继续补充、纠正需求。");
+        }
+        self.messages.push(Message::Assistant(text.clone()));
+        text
+    }
 }
 
 impl Drop for App {
@@ -273,6 +316,7 @@ impl Drop for App {
 
 impl App {
     fn attach_session(&mut self, session: Session) {
+        self.planning_dialogue = None;
         self.history = session.history.clone();
         self.turns = session.turns.iter().cloned().map(Turn::from).collect();
         self.status = format!("会话 {} · 已恢复 {} 轮", session.id, self.turns.len());
@@ -358,6 +402,7 @@ impl App {
             exit_armed_at: None,
             model_task: None,
             plan: saved_plan,
+            planning_dialogue: None,
             plan_model_offer: None,
             auto_model_selection: std::collections::HashSet::new(),
             auto_controls: std::collections::HashMap::new(),
@@ -751,6 +796,28 @@ impl App {
                 }
                 self.save_session();
             }
+            Update::Clarified(id, result) if self.generation.is_some() && id == self.request_id => {
+                if let Some(turn) = self.turns.last_mut() { turn.finish(); }
+                self.planning_active = false;
+                self.generation = None;
+                match result {
+                    Ok(intent) => {
+                        let Some(dialogue) = &mut self.planning_dialogue else { return; };
+                        let text = dialogue.accept_intent(intent);
+                        if let Some(turn) = self.turns.last_mut() { turn.content = text; }
+                        self.status = if dialogue.ready {
+                            "需求已整理：回复「确认」生成 DAG，或继续补充".into()
+                        } else {
+                            format!("等待回答第 {}/{} 题", dialogue.answered_questions + 1, dialogue.total_questions)
+                        };
+                    }
+                    Err(error) => {
+                        if let Some(turn) = self.turns.last_mut() { turn.note = error.clone(); }
+                        self.status = format!("需求澄清失败：{error}；可补充信息或回复「重试」");
+                    }
+                }
+                self.save_session();
+            }
             Update::Planned(id, result) if self.generation.is_some() && id == self.request_id => {
                 if let Some(turn) = self.turns.last_mut() { turn.finish(); }
                 self.planning_active = false;
@@ -758,6 +825,7 @@ impl App {
                 self.controls = None;
                 match result {
                     Ok(plan) => {
+                        self.planning_dialogue = None;
                         let offer = self.default_maas_models();
                         self.plan_model_offer = (!offer.is_empty()).then_some(offer.clone());
                         self.auto_model_selection = offer.iter().cloned().collect();
@@ -1097,6 +1165,7 @@ R diagnose show "$case_id"
             let tx = self.tx.clone();
             let config = self.config.clone();
             self.plan = None;
+            self.planning_dialogue = None;
             self.plan_model_offer = None;
             self.planning_active = true;
             self.status = "正在冻结审查范围并建立四节点DAG".into();
@@ -1159,17 +1228,8 @@ R diagnose show "$case_id"
             if task.trim().is_empty() { self.status = "用法：/plan 任务描述".into(); return false; }
             self.plan = None;
             self.plan_model_offer = None;
-            self.remember_input(&input); self.reset_input();
-            self.run_at = Instant::now();
-            self.turns.push(Turn { prompt: input.clone(), model: self.config.model.clone(), started_at: Some(self.run_at), ..Turn::default() });
-            self.request_id += 1; let id = self.request_id;
-            let tx = self.tx.clone(); let config = self.config.clone(); let task = task.to_owned();
-            self.status = "正在生成 DAG 计划".into();
-            self.planning_active = true;
-            self.generation = Some(tokio::spawn(async move {
-                let result = crate::workflow::create(&config, &task).await.map_err(|e| format!("{e:#}"));
-                let _ = tx.send(Update::Planned(id, result));
-            }));
+            self.planning_dialogue = Some(PlanningDialogue::default());
+            self.continue_planning(input.clone(), task.to_owned());
             return false;
         }
         if input == "/model" {
@@ -1261,6 +1321,10 @@ R diagnose show "$case_id"
             return false;
         }
         if self.generation.is_some() {
+            if self.planning_active {
+                self.status = "正在分析需求或生成计划；输入已保留，请等待或 Esc 停止".into();
+                return false;
+            }
             if self.stopping {
                 self.status = "正在停止，请稍候；执行结果会先保存".into();
                 return false;
@@ -1310,6 +1374,7 @@ R diagnose show "$case_id"
             self.turns.clear();
             self.history.clear();
             self.plan = None;
+            self.planning_dialogue = None;
             self.plan_model_offer = None;
             self.auto_model_selection.clear();
             let _ = std::fs::remove_file(self.config.workspace.join(".r-agent/plan.json"));
@@ -1326,6 +1391,7 @@ R diagnose show "$case_id"
         {
             if let Some((name, _)) = crate::skills::invocation(&input) {
                 if crate::skills::find(&self.config.workspace, name).is_ok() {
+                    self.planning_dialogue = None;
                     self.plan_model_offer = None;
                     self.remember_input(&input);
                     self.reset_input();
@@ -1344,11 +1410,82 @@ R diagnose show "$case_id"
                 }
             }
         }
+        if self.planning_dialogue.is_some()
+            && !input.starts_with("/read ") && !input.starts_with("/skill ") && !input.starts_with('$')
+        {
+            let answer = input.strip_prefix("/steer ").unwrap_or(&input).to_owned();
+            self.continue_planning(input, answer);
+            return false;
+        }
+        self.planning_dialogue = None;
         self.plan_model_offer = None;
         self.remember_input(&input);
         self.reset_input();
         self.start(input);
         false
+    }
+
+    fn continue_planning(&mut self, input: String, mut answer: String) {
+        let Some(dialogue) = &mut self.planning_dialogue else { return; };
+        if let Some(question) = dialogue.questions.front() {
+            if !dialogue.custom_answer {
+                match answer.trim() {
+                    "1" | "2" | "3" => {
+                        let index = answer.trim().parse::<usize>().expect("validated option") - 1;
+                        answer = question.options[index].clone();
+                    }
+                    "4" => {
+                        dialogue.custom_answer = true;
+                        self.status = "自定义回答：请输入内容后按 Enter（数字也会作为原文提交）".into();
+                        self.remember_input(&input);
+                        self.reset_input();
+                        return;
+                    }
+                    text if !text.is_empty() && text.chars().all(|c| c.is_ascii_digit()) => {
+                        self.status = "无效选项：请输入 1、2、3，或输入 4 自定义；也可直接输入文字".into();
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+            dialogue.custom_answer = false;
+        }
+        let generate = dialogue.ready && matches!(answer.trim().to_lowercase().as_str(), "确认" | "确认生成" | "y" | "yes");
+        dialogue.messages.push(Message::User(answer));
+        if dialogue.questions.pop_front().is_some() { dialogue.answered_questions += 1; }
+        let next_question = dialogue.current_question();
+        if let Some(text) = &next_question { dialogue.messages.push(Message::Assistant(text.clone())); }
+        let conversation = dialogue.messages.clone();
+        if !generate { dialogue.ready = false; }
+        self.remember_input(&input);
+        self.reset_input();
+        self.run_at = Instant::now();
+        self.scroll_back = 0;
+        self.turns.push(Turn { prompt: input, model: self.config.model.clone(), started_at: Some(self.run_at), ..Turn::default() });
+        if let Some(text) = next_question {
+            if let Some(turn) = self.turns.last_mut() {
+                turn.content = text;
+                turn.finish();
+            }
+            let dialogue = self.planning_dialogue.as_ref().expect("active planning dialogue");
+            self.status = format!("等待回答第 {}/{} 题", dialogue.answered_questions + 1, dialogue.total_questions);
+            self.save_session();
+            return;
+        }
+        self.request_id += 1;
+        let id = self.request_id;
+        let tx = self.tx.clone();
+        let config = self.config.clone();
+        self.status = if generate { "正在根据已确认需求生成 DAG 计划".into() } else { "正在识别意图并整理需求问题".into() };
+        self.planning_active = true;
+        self.generation = Some(tokio::spawn(async move {
+            let update = if generate {
+                Update::Planned(id, crate::workflow::create(&config, &conversation).await.map_err(|e| format!("{e:#}")))
+            } else {
+                Update::Clarified(id, crate::workflow::clarify(&config, &conversation).await.map_err(|e| format!("{e:#}")))
+            };
+            let _ = tx.send(update);
+        }));
     }
 
     fn default_maas_models(&self) -> Vec<String> {
@@ -1474,7 +1611,10 @@ R diagnose show "$case_id"
     }
 
     fn cancel(&mut self) {
-        if self.generation.is_none() { return; }
+        if self.generation.is_none() {
+            if self.planning_dialogue.take().is_some() { self.status = "已退出需求澄清".into(); }
+            return;
+        }
         if self.workflow_active {
             if let Some(cancel) = &self.auto_cancel { let _ = cancel.send(true); }
             for tx in self.auto_controls.values() { let _ = tx.send(Control::Cancel); }
@@ -1488,6 +1628,7 @@ R diagnose show "$case_id"
         if self.planning_active {
             if let Some(job) = self.generation.take() { job.abort(); }
             self.planning_active = false;
+            self.planning_dialogue = None;
             if let Some(turn) = self.turns.last_mut() { turn.finish(); }
             self.save_session();
             self.status = "已停止生成计划".into();
@@ -1618,6 +1759,8 @@ R diagnose show "$case_id"
                 .is_some_and(|p| p.nodes.iter().any(|n| n.review.is_some()))
         {
             "REVIEW DAG"
+        } else if self.planning_dialogue.is_some() {
+            "PLAN"
         } else if self.auto_mode {
             "AUTO"
         } else {
@@ -2037,6 +2180,202 @@ mod tests {
         let config = Config::parse_from(["r-agent"]);
         let (tx, _) = mpsc::unbounded_channel();
         App::new(config, tx)
+    }
+
+    #[tokio::test]
+    async fn plan_clarifies_multiple_rounds_before_creating_dag() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let root = tempfile::tempdir().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let responses = vec![
+                json!({"summary":"", "questions":[]}),
+                json!("无效初始回答"),
+                json!(""),
+                json!({"summary":"用户希望改进项目，范围未定", "questions":[{"prompt":"希望交付什么？","options":["交付代码","交付接口文档","交付测试"]},{"prompt":"成功标准是什么？","options":["只读检查，不修改文件","补齐文档","运行验证"]}]}),
+                json!({"summary":"交付接口文档，验收尚未确定", "questions":[{"prompt":"文档需要覆盖哪些接口？","options":["全部公共接口","仅新增接口","仅变更接口"]}]}),
+                json!("无效末轮回答：下面直接讲解原始问题"),
+                json!({"summary":"只读检查 SPEC.md 中全部公共接口的文档完整性", "questions":[]}),
+                json!({"goal":"检查全部公共接口文档", "nodes":[{"id":"inspect", "task":"读取 SPEC.md 检查公共接口文档完整性", "kind":"observe", "depends_on":[], "acceptance":[{"type":"read", "path":"SPEC.md"}]}]}),
+            ];
+            let mut requests = Vec::new();
+            for response in responses {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut bytes = Vec::new();
+                let mut buffer = [0; 4096];
+                let end = loop {
+                    let n = socket.read(&mut buffer).await.unwrap();
+                    assert!(n > 0);
+                    bytes.extend_from_slice(&buffer[..n]);
+                    if let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") { break end + 4; }
+                };
+                let length: usize = String::from_utf8_lossy(&bytes[..end]).lines()
+                    .find_map(|line| line.to_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse().unwrap())).unwrap();
+                while bytes.len() < end + length {
+                    let n = socket.read(&mut buffer).await.unwrap();
+                    assert!(n > 0);
+                    bytes.extend_from_slice(&buffer[..n]);
+                }
+                requests.push(serde_json::from_slice::<serde_json::Value>(&bytes[end..end + length]).unwrap());
+                let body = format!("data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+                    json!({"choices":[{"delta":{"content":response.as_str().map(str::to_owned).unwrap_or_else(|| response.to_string())}}]}),
+                    json!({"choices":[{"delta":{},"finish_reason":"stop"}]}));
+                let header = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                socket.write_all(header.as_bytes()).await.unwrap();
+                socket.write_all(body.as_bytes()).await.unwrap();
+            }
+            requests
+        });
+        let mut config = Config::parse_from(["R", "--base-url", &format!("http://{address}/v1"), "--model", "test-planner", "--workspace", root.path().to_str().unwrap()]);
+        config.trace_file = Some(root.path().join("clarification-trace.jsonl"));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut app = App::new(config, tx);
+        for (index, input) in ["/plan 改进项目", "重试", "2", "只读检查，不修改文件", "只读检查 SPEC.md 中全部公共接口的文档完整性", "确认"].into_iter().enumerate() {
+            app.input = input.into();
+            let previous_id = app.request_id;
+            app.submit();
+            assert_eq!(app.planning_active, index != 2);
+            assert_eq!(app.operation_mode(), "PLAN");
+            if index == 0 {
+                // Submitting while the request is active must retain the input.
+                app.input = "稍后补充".into();
+                app.submit();
+                assert_eq!(app.input, "稍后补充");
+            }
+            if index == 2 {
+                assert_eq!(app.request_id, previous_id, "已有问题应直接逐题展示，不重新请求模型");
+                assert!(app.generation.is_none());
+                assert!(rx.try_recv().is_err());
+            } else {
+                let update = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.unwrap().unwrap();
+                app.update(update);
+            }
+            let content = &app.turns.last().unwrap().content;
+            if index == 1 {
+                assert!(content.contains("第 1/2 题"));
+                assert!(content.contains("希望交付什么？"));
+                assert!(!content.contains("成功标准是什么？"), "一次只能展示一个问题");
+            } else if index == 2 {
+                assert!(content.contains("第 2/2 题"));
+                assert!(content.contains("成功标准是什么？"));
+                assert!(!content.contains("希望交付什么？"));
+            } else if index == 3 {
+                assert!(content.contains("追加 1 个问题，总计 3 题"));
+                assert!(content.contains("第 3/3 题"));
+            } else if index == 4 {
+                assert!(content.contains("已回答 3/3 题"));
+            }
+            if index < 5 {
+                assert!(app.plan.is_none());
+                assert!(app.plan_model_offer.is_none());
+                assert!(!root.path().join(".r-agent/plan.json").exists());
+                assert_eq!(app.planning_dialogue.as_ref().unwrap().ready, index == 4);
+            }
+            if index == 0 { assert!(app.status.contains("需求澄清失败")); }
+        }
+        let requests = server.await.unwrap();
+        assert_eq!(requests.len(), 8, "格式修正最多两次，末轮非JSON应自动恢复");
+        for request in &requests { assert_eq!(request["response_format"], json!({"type":"json_object"})); }
+        for index in [1, 2, 6] {
+            assert!(requests[index]["messages"].as_array().unwrap().iter().all(|m| !m["content"].as_str().unwrap().contains("无效初始回答") && !m["content"].as_str().unwrap().contains("无效末轮回答")), "无效响应不得进入修正请求");
+        }
+        let final_messages = requests[7]["messages"].as_array().unwrap();
+        for text in ["改进项目", "交付接口文档", "只读检查，不修改文件", "只读检查 SPEC.md 中全部公共接口的文档完整性", "确认"] {
+            assert!(final_messages.iter().any(|m| m["role"] == "user" && m["content"] == text));
+        }
+        assert!(final_messages.iter().any(|m| m["role"] == "assistant" && m["content"].as_str().unwrap().contains("需求理解")));
+        let first_question = final_messages.iter().position(|m| m["role"] == "assistant" && m["content"].as_str().unwrap().contains("希望交付什么？")).unwrap();
+        assert_eq!(final_messages[first_question + 1]["content"], "交付接口文档");
+        assert!(final_messages[first_question + 2]["content"].as_str().unwrap().contains("成功标准是什么？"));
+        assert_eq!(final_messages[first_question + 3]["content"], "只读检查，不修改文件");
+        assert!(app.planning_dialogue.is_none());
+        assert!(app.plan.is_some());
+        assert!(root.path().join(".r-agent/plan.json").exists());
+        assert!(!app.workflow_active, "生成计划仍须保留原有执行选择流程");
+        let trace = std::fs::read_to_string(root.path().join("clarification-trace.jsonl")).unwrap();
+        assert!(trace.contains("clarification_rejected"));
+        for text in ["无效初始回答", "无效末轮回答", "交付接口文档", "只读检查，不修改文件"] { assert!(!trace.contains(text), "默认 trace 不得包含正文"); }
+    }
+
+    #[tokio::test]
+    async fn plan_options_resolve_numbers_and_accept_custom_numeric_answers() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = app();
+        app.config.workspace = root.path().to_path_buf();
+        let mut dialogue = PlanningDialogue::default();
+        let text = dialogue.accept_intent(crate::workflow::Intent {
+            summary: "选择需求范围".into(),
+            questions: (1..=4).map(|i| crate::workflow::Question {
+                prompt: format!("问题{i}"), options: vec!["第一种范围".into(), "第二种范围".into(), "第三种范围".into()],
+            }).collect(),
+        });
+        assert!(text.contains("第 1/4 题"));
+        assert!(text.contains("1. 第一种范围\n2. 第二种范围\n3. 第三种范围\n4. 自定义"));
+        app.planning_dialogue = Some(dialogue);
+        app.input = "5".into();
+        app.submit();
+        assert_eq!(app.input, "5");
+        assert_eq!(app.planning_dialogue.as_ref().unwrap().answered_questions, 0);
+        assert!(app.status.contains("无效选项"));
+        for (input, expected, answered) in [("3", "第三种范围", 1), ("1", "第一种范围", 2)] {
+            app.input = input.into();
+            app.submit();
+            let dialogue = app.planning_dialogue.as_ref().unwrap();
+            assert_eq!(dialogue.messages[dialogue.messages.len() - 2], Message::User(expected.into()));
+            assert_eq!(dialogue.answered_questions, answered);
+            assert!(app.generation.is_none());
+        }
+        let before = app.planning_dialogue.as_ref().unwrap().messages.len();
+        app.input = "4".into();
+        app.submit();
+        let dialogue = app.planning_dialogue.as_ref().unwrap();
+        assert!(dialogue.custom_answer);
+        assert_eq!(dialogue.messages.len(), before);
+        assert_eq!(dialogue.answered_questions, 2);
+        assert!(app.input.is_empty());
+        app.input = "42".into();
+        app.submit();
+        let dialogue = app.planning_dialogue.as_ref().unwrap();
+        assert!(!dialogue.custom_answer);
+        assert_eq!(dialogue.messages[dialogue.messages.len() - 2], Message::User("42".into()));
+        assert_eq!(dialogue.answered_questions, 3);
+        assert!(app.turns.last().unwrap().content.contains("第 4/4 题"));
+        app.cancel();
+        assert!(app.planning_dialogue.is_none());
+    }
+
+    #[tokio::test]
+    async fn plan_cancellation_clear_and_stale_updates_do_not_reuse_dialogue() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = app();
+        app.config.workspace = root.path().to_path_buf();
+        app.input = "/plan 初始目标".into();
+        app.submit();
+        let old_id = app.request_id;
+        app.cancel();
+        assert!(app.planning_dialogue.is_none());
+        assert!(app.generation.is_none());
+        app.input = "/plan 新目标".into();
+        app.submit();
+        app.update(Update::Clarified(old_id, Ok(crate::workflow::Intent { summary: "过期结果".into(), questions: vec![] })));
+        assert!(!app.planning_dialogue.as_ref().unwrap().ready);
+        assert!(app.planning_active);
+        if let Some(job) = &app.generation { job.abort(); }
+        app.update(Update::Clarified(app.request_id, Ok(crate::workflow::Intent { summary: "新需求".into(), questions: vec![] })));
+        app.input = "/project/api".into();
+        app.submit();
+        let dialogue = app.planning_dialogue.as_ref().unwrap();
+        assert!(!dialogue.ready, "纠正需求必须重新澄清");
+        assert_eq!(dialogue.messages.last(), Some(&Message::User("/project/api".into())), "绝对路径也可作为澄清回答");
+        app.cancel();
+        app.planning_dialogue = Some(PlanningDialogue::default());
+        app.cancel();
+        assert!(app.planning_dialogue.is_none(), "等待回答时 Esc 也能退出");
+        app.planning_dialogue = Some(PlanningDialogue::default());
+        app.input = "/clear".into();
+        app.submit();
+        assert!(app.planning_dialogue.is_none());
     }
 
     #[tokio::test]

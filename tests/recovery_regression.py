@@ -20,7 +20,15 @@ class Model(http.server.BaseHTTPRequestHandler):
         self.requests.append(body)
         n = len(self.requests)
         content, reasoning, finish = '', '', 'stop'
-        if self.case == 'thinking':
+        if self.case in ('empty_then_denied', 'empty_then_all_denied'):
+            if body['model'] != 'primary':
+                if body['model'] == 'backup' or self.case == 'empty_then_all_denied':
+                    self.send_response(401)
+                    self.send_header('Content-Length', '0')
+                    self.end_headers()
+                    return
+                content = 'RECOVERED_AFTER_EMPTY_AND_401'
+        elif self.case == 'thinking':
             if n == 1:
                 reasoning, finish = 'thinking only', 'length'
             else:
@@ -104,7 +112,7 @@ def main():
     results = []
     try:
         with tempfile.TemporaryDirectory(prefix='r-agent-recovery-') as tmp:
-            for case, count, success in [('thinking',2,True), ('degenerate',2,False), ('stream_eof_then_complete',2,True), ('protocol_then_thinking',3,False), ('protocol_exhausts_each_model',5,False), ('protocol_then_two_truncations',5,True), ('truncated',3,False), ('truncated_then_complete',2,True), ('model_reentry_after_progress',6,True), ('recovery_epoch_after_tool_progress',5,True), ('source',4,True)]:
+            for case, count, success in [('empty_then_denied',3,True), ('empty_then_all_denied',3,False), ('thinking',2,True), ('degenerate',2,False), ('stream_eof_then_complete',2,True), ('protocol_then_thinking',3,False), ('protocol_exhausts_each_model',5,False), ('protocol_then_two_truncations',5,True), ('truncated',3,False), ('truncated_then_complete',2,True), ('model_reentry_after_progress',6,True), ('recovery_epoch_after_tool_progress',5,True), ('source',4,True)]:
                 Model.case, Model.requests = case, []
                 workspace = Path(tmp)/case
                 workspace.mkdir()
@@ -113,7 +121,7 @@ def main():
                 prompt = '请阅读代码，分析 a.py' if case == 'source' else 'answer briefly'
                 env = dict(os.environ, R_AGENT_WEB_SEARCH_PROBE='', XDG_CONFIG_HOME=str(workspace/'config'))
                 env.pop('R_AGENT_MCP_CONFIG', None)
-                result = subprocess.run([str(args.bin.resolve()), '--provider','maas', '--base-url',f'http://127.0.0.1:{server.server_port}/v1','--model','primary','--fallback-models','backup', '--workspace', str(workspace),'--max-steps','12',prompt],env=env,capture_output=True,text=True,timeout=15)
+                result = subprocess.run([str(args.bin.resolve()), '--provider','maas', '--base-url',f'http://127.0.0.1:{server.server_port}/v1','--model','primary','--fallback-models',('backup,third' if case.startswith('empty_then_') else 'backup'), '--workspace', str(workspace),'--max-steps','12',prompt],env=env,capture_output=True,text=True,timeout=15)
                 requests = Model.requests
                 expected_budgets = ({'truncated':[8192, 16384, 32768],
                                      'truncated_then_complete':[8192, 16384],
@@ -122,6 +130,13 @@ def main():
                 checks = {'count':len(requests)==count, 'outcome':(result.returncode==0)==success,
                           'budget':([r['max_tokens'] for r in requests] == expected_budgets
                                     if expected_budgets else requests[0]['max_tokens']==8192)}
+                if case.startswith('empty_then_'):
+                    checks['models'] = [r['model'] for r in requests] == ['primary','backup','third']
+                    checks['no_rejected_primary_retry'] = sum(r['model']=='primary' for r in requests) == 1
+                    if case == 'empty_then_denied':
+                        checks['recovered_answer'] = 'RECOVERED_AFTER_EMPTY_AND_401' in result.stdout
+                    else:
+                        checks['http_cause_preserved'] = '401' in result.stderr
                 if case == 'truncated_then_complete':
                     checks['recovered_answer'] = 'RECOVERED_LONG_ANSWER' in result.stdout
                 if case == 'stream_eof_then_complete':

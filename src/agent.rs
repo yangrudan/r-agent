@@ -386,8 +386,20 @@ fn unsupported_save_claim(answer: &str, history: &[Message]) -> bool {
 }
 
 fn unsupported_runtime_claim(answer: &str, history: &[Message]) -> bool {
-    if !["可运行", "正常运行", "运行通过", "打开后可用", "功能正常", "可以正常打开"]
-        .iter().any(|phrase| answer.contains(phrase)) { return false; }
+    let claims_runtime = answer.split(['。', '！', '!', '？', '?', '；', ';', '\n', '，', ',']).any(|clause| {
+        ["可运行", "正常运行", "运行通过", "打开后可用", "功能正常", "可以正常打开"].iter().any(|phrase| {
+            clause.match_indices(phrase).any(|(index, _)| {
+                let prefix = ["但是", "不过", "然而", "但"].iter().fold(&clause[..index], |prefix, marker| {
+                    prefix.rsplit_once(marker).map_or(prefix, |(_, tail)| tail)
+                });
+                let negative = ["明确排除", "不包括", "不包含", "不要求", "不需要", "无需", "不能保证", "无法保证", "不保证", "没有证据", "尚未验证", "未经验证", "尚不支持"]
+                    .iter().any(|marker| prefix.contains(marker))
+                    || ["不", "未", "没", "没有", "无法", "不能"].iter().any(|marker| prefix.trim_end().ends_with(marker));
+                !negative
+            })
+        })
+    });
+    if !claims_runtime { return false; }
     let turn_start = history.iter().rposition(|message| matches!(message, Message::User(_))).map_or(0, |index| index + 1);
     let Some(write_index) = (turn_start..history.len()).rev().find(|&index| matches!(
         &history[index], Message::ToolResult { name, outcome: ToolOutcome::Success(_) }
@@ -917,13 +929,14 @@ async fn inner(
         let mut request_config = config.clone();
         if state.protocol_fallback {
             request_config.model = state.recovery_model.clone().or_else(|| protocol_fallback_model(config)).expect("恢复必须已选择备用模型");
-            request_config.fallback_models.clear();
             emit(Event::Status(format!("当前模型连续输出不可执行结果，改用 {} 继续本轮", request_config.model)));
         }
+        // Generation recovery excludes rejected models, but an HTTP denial of
+        // the next candidate must still be able to use the remaining queue.
+        request_config.fallback_models = config.models_in_priority()?.into_iter()
+            .filter(|model| model != &request_config.model && !rejected_models.contains(model))
+            .collect();
         request_config.max_tokens = state.recovery_output_tokens.unwrap_or(config.max_tokens);
-        if state.inference_retries > 0 {
-            request_config.fallback_models.clear();
-        }
         let (mut messages, _, excerpted) =
             excerpted_request_messages(&request_config, sandbox, history, state.inference_retries)?;
         if let Some(partial) = draft.take() {
@@ -1551,6 +1564,11 @@ mod tests {
         history.push(Message::ToolResult { name: "write_file".into(), outcome: ToolOutcome::Success(json!({"path":"index.html","content_verified":true,"runtime_verified":false})) });
         assert!(unsupported_runtime_claim("页面可以正常打开。", &history));
         assert!(!unsupported_runtime_claim("文件已写入，尚未运行验证。", &history));
+        assert!(!unsupported_runtime_claim("明确排除：论文综述体系、可运行的端到端训练脚本、benchmark 实测。", &history));
+        assert!(!unsupported_runtime_claim("文档不要求提供可运行的示例代码。", &history));
+        assert!(!unsupported_runtime_claim("不能保证程序正常运行。", &history));
+        assert!(unsupported_runtime_claim("不要求提供可运行代码，但页面可以正常打开。", &history));
+        assert!(unsupported_runtime_claim("尚未验证，页面可以正常打开。", &history));
         history.push(Message::ToolResult { name: "execute_shell".into(), outcome: ToolOutcome::Success(json!({"exit_code":0})) });
         assert!(!unsupported_runtime_claim("页面可以正常打开。", &history));
         history.push(Message::ToolResult { name: "edit_file".into(), outcome: ToolOutcome::Success(json!({"path":"index.html"})) });

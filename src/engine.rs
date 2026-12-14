@@ -11,6 +11,21 @@ fn validate_node_success(id: &str, plan: &crate::workflow::Plan, progress: &crat
     } else { crate::node_state::validate_success(id, plan, progress, sandbox) }
 }
 pub enum Event { Report(u64,String), NodeDone(u64,String,String,Option<String>), Done(u64), Agent(u64,String,agent::Event), Control(u64,String,mpsc::UnboundedSender<Control>) }
+fn worker_config(configs: &[Config], index: usize) -> Config {
+    let mut config = configs[index].clone();
+    if let Ok(endpoint) = config.endpoint() {
+        for candidate in configs {
+            if candidate.provider == config.provider && candidate.api_key == config.api_key
+                && candidate.endpoint().ok().as_ref() == Some(&endpoint)
+                && candidate.model != config.model && candidate.model != "auto"
+                && !config.fallback_models.contains(&candidate.model)
+            {
+                config.fallback_models.push(candidate.model.clone());
+            }
+        }
+    }
+    config
+}
 fn select_model_config(configs: &[Config], start: usize) -> (usize, Option<std::time::Instant>) {
     let mut earliest = None;
     for offset in 0..configs.len() {
@@ -162,7 +177,7 @@ pub async fn run(
                     break;
                 }
                 let (index, wait_until) = select_model_config(&configs, next_model);
-                let mut config = configs[index].clone();
+                let mut config = worker_config(&configs, index);
                 if let Some(at) = wait_until {
                     retry_times.insert(node.id.clone(), tokio::time::Instant::from_std(at));
                     if let Some(t)=&workflow_trace { t.node_event(&node.id,attempts.get(&node.id).copied().unwrap_or(0),"node_waiting",serde_json::json!({"reason":"model_cooldown","delay_ms":at.saturating_duration_since(std::time::Instant::now()).as_millis()})); }
@@ -441,6 +456,87 @@ mod verification_tests {
     use clap::Parser;
     use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn selected_worker_fallbacks_keep_provider_endpoint_and_credentials() {
+        let base = Config::parse_from(["R", "--base-url", "http://127.0.0.1:1/v1", "--model", "primary"]);
+        let mut peer = base.clone(); peer.model = "peer".into();
+        let mut other_endpoint = peer.clone(); other_endpoint.model = "other_endpoint".into(); other_endpoint.base_url = "http://127.0.0.1:2/v1".into();
+        let mut other_provider = peer.clone(); other_provider.model = "other_provider".into(); other_provider.provider = crate::config::Provider::Mimo;
+        let mut other_key = peer.clone(); other_key.model = "other_key".into(); other_key.api_key = Some("different-test-key".into());
+        let configs = vec![base, peer.clone(), peer, other_endpoint, other_provider, other_key];
+        let worker = worker_config(&configs, 0);
+        assert_eq!(worker.fallback_models, ["peer"]);
+        assert_eq!(worker_config(&configs, 1).fallback_models, ["primary"]);
+        assert!(configs[0].fallback_models.is_empty());
+    }
+
+    #[tokio::test]
+    async fn document_final_from_live_trace_releases_dependencies_with_selected_model_failover() {
+        for inject_empty in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let required = vec!["深度学习中的 Transformer", "数学推导", "实现细节", "三千字以上", "典型应用场景", "不要求提供可直接运行的示例代码"];
+            let mut responses = Vec::new();
+            if inject_empty { responses.push(String::new()); }
+            responses.extend([
+                serde_json::json!({"type":"tool_call","name":"write_file","arguments":{"path":"SPEC.md","content":required.join("\n")}}).to_string(),
+                include_str!("../tests/fixtures/transformer-spec-final.txt").to_owned(),
+                serde_json::json!({"type":"tool_call","name":"read_file","arguments":{"path":"SPEC.md"}}).to_string(),
+                "已读取规格文档。".into(),
+            ]);
+            let server = tokio::spawn(async move {
+                let mut models = Vec::new();
+                for response in responses {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    let mut data = Vec::new(); let mut buffer = [0; 4096];
+                    let end = loop {
+                        let n = socket.read(&mut buffer).await.unwrap(); assert!(n > 0);
+                        data.extend_from_slice(&buffer[..n]);
+                        if let Some(end) = data.windows(4).position(|w| w == b"\r\n\r\n") { break end + 4; }
+                    };
+                    let length: usize = String::from_utf8_lossy(&data[..end]).lines().find_map(|l| l.to_lowercase().strip_prefix("content-length:").map(|s| s.trim().parse().unwrap())).unwrap();
+                    while data.len() < end + length { let n = socket.read(&mut buffer).await.unwrap(); assert!(n > 0); data.extend_from_slice(&buffer[..n]); }
+                    let request: serde_json::Value = serde_json::from_slice(&data[end..end + length]).unwrap();
+                    models.push(request["model"].as_str().unwrap().to_owned());
+                    let body = format!("data: {}\n\ndata: {}\n\ndata: [DONE]\n\n", serde_json::json!({"choices":[{"delta":{"content":response}}]}), serde_json::json!({"choices":[{"delta":{},"finish_reason":"stop"}]}));
+                    let header = format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                    socket.write_all(header.as_bytes()).await.unwrap(); socket.write_all(body.as_bytes()).await.unwrap();
+                }
+                models
+            });
+            let mut config = Config::parse_from(["R", "--base-url", &format!("http://{address}/v1"), "--model", "primary", "--workspace", root.path().to_str().unwrap()]);
+            config.mcp_config = None; config.skills = false;
+            let mut peer = config.clone(); peer.model = "peer".into();
+            let plan: Plan = serde_json::from_value(serde_json::json!({"goal":"交付并读取规格文档","nodes":[
+                {"id":"spec","task":"创建 SPEC.md 规格文档","kind":"artifact","acceptance":[{"type":"file","path":"SPEC.md","contains":required}]},
+                {"id":"consumer","task":"读取规格文档","kind":"observe","depends_on":["spec"],"acceptance":[{"type":"read","path":"SPEC.md"}]}
+            ]})).unwrap();
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let (_cancel, cancelled) = tokio::sync::watch::channel(false);
+            let runner = tokio::spawn(run(plan, vec![config, peer], tx, 400, cancelled, None));
+            tokio::time::timeout(Duration::from_secs(10), async {
+                let mut controls = std::collections::HashMap::new();
+                while let Some(event) = rx.recv().await {
+                    match event {
+                        Event::Control(_, node, control) => { controls.insert(node, control); }
+                        Event::Agent(_, node, agent::Event::Approval { token, .. }) => {
+                            controls[&node].send(Control::Approve { token, allow: true }).unwrap();
+                        }
+                        Event::Done(_) => break,
+                        _ => {}
+                    }
+                }
+                runner.await.unwrap();
+            }).await.unwrap();
+            let models = server.await.unwrap();
+            assert_eq!(models.len(), if inject_empty { 5 } else { 4 });
+            if inject_empty { assert_eq!(&models[..2], ["primary", "peer"]); }
+            let saved = Progress::load(root.path()).unwrap().unwrap();
+            for node in saved.nodes.values() { assert_eq!(node.state, "succeeded"); assert!(node.verification.is_some()); }
+        }
+    }
 
     async fn scripted_model(recover: bool) -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
