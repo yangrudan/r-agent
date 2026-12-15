@@ -35,6 +35,9 @@ pub enum Control {
 }
 #[derive(Debug)]
 pub enum Event {
+    // Only accepted answers may cross the UI boundary. In-flight tokens still
+    // refresh idle timers, without entering stdout or a saved display turn.
+    DraftProgress(usize),
     Content(String),
     ToolOutput { tool: String, chunk: tools::OutputChunk },
     Reasoning(String),
@@ -359,26 +362,6 @@ fn file_excerpt(text: &str) -> String {
     format!("[客户端请求节选：头部与声明；省略部分不能视作已完整展示]\n{excerpt}")
 }
 
-fn preview_boundary(response: &str) -> usize {
-    if response.trim_start().starts_with(['{', '[', '`', '<']) {
-        return 0;
-    }
-    const TAGS: [&str; 2] = ["<｜DSML｜", "<tool_call>"];
-    if let Some(index) = TAGS.iter().filter_map(|tag| response.find(tag)).min() {
-        return index;
-    }
-    let keep = (1..=response.len().min(32))
-        .rev()
-        .find(|count| {
-            response.is_char_boundary(response.len() - count)
-                && TAGS
-                    .iter()
-                    .any(|tag| tag.starts_with(&response[response.len() - count..]))
-        })
-        .unwrap_or(0);
-    response.len() - keep
-}
-
 fn failed_tool_intent(response: &str) -> bool {
     let trimmed = response.trim_start();
     (trimmed.starts_with('{') && trimmed.chars().take(256).collect::<String>().contains("\"tool_call\""))
@@ -599,7 +582,7 @@ pub async fn run(
                 return;
             }
         }
-        if matches!(&event, Event::Content(_) | Event::ToolOutput { .. } | Event::Reasoning(_) | Event::Phase(_) | Event::SteerApplied(_) | Event::Context(_) | Event::Approval { .. } | Event::ApprovalClosed | Event::History(_)) {
+        if matches!(&event, Event::DraftProgress(_) | Event::Content(_) | Event::ToolOutput { .. } | Event::Reasoning(_) | Event::Phase(_) | Event::SteerApplied(_) | Event::Context(_) | Event::Approval { .. } | Event::ApprovalClosed | Event::History(_)) {
             progress_tx.send_replace(tokio::time::Instant::now());
         }
         if let Some(trace) = &event_trace {
@@ -1026,8 +1009,6 @@ async fn inner(
         }
         let source_required = crate::source_evidence::required(history, task_start);
         let mut response = String::new();
-        let mut visible = false;
-        let mut preview_sent = 0;
         let mut actual_model = request_config.model.clone();
         request_config.trace_execution=json!({"protocol_repairs":state.repairs,"generation_retries":state.inference_retries,"recovery_attempts":recovery_budget.attempts,"source_required":source_required,"review_dimension":config.review.as_ref().map(|r|r.dimension),"must_retry_tool":state.must_retry_tool});
         let request_started = std::time::Instant::now();
@@ -1063,12 +1044,7 @@ async fn inner(
                             abnormal = true;
                             bail!("异常生成已提前取消");
                         }
-                        let boundary = if source_required { 0 } else { preview_boundary(&response) };
-                        if boundary > preview_sent {
-                            visible = true;
-                            emit(Event::Content(response[preview_sent..boundary].to_owned()));
-                            preview_sent = boundary;
-                        }
+                        emit(Event::DraftProgress(response.len()));
                     }
                 }
                 Ok(())
@@ -1149,7 +1125,6 @@ async fn inner(
         state.recovery_output_tokens = None;
         if let Some(call) = &report.tool_call {
             response = serde_json::to_string(call)?;
-            visible = false;
             emit(Event::Reset);
         }
         emit(Event::Phase("解析与校验"));
@@ -1293,12 +1268,7 @@ async fn inner(
         };
         match action {
             Action::Final(answer) => {
-                if !visible || answer != response {
-                    emit(Event::Reset);
-                    emit(Event::Content(answer.clone()));
-                } else if preview_sent < answer.len() {
-                    emit(Event::Content(answer[preview_sent..].to_owned()));
-                }
+                emit(Event::Content(answer.clone()));
                 history.push(Message::Assistant(answer));
                 checkpoint(history, emit);
                 return Ok(());
@@ -1608,23 +1578,6 @@ mod tests {
         assert_eq!(until_idle(worker, &mut rx, Duration::from_millis(35)).await, Some(7));
         let (_tx, mut rx) = watch::channel(tokio::time::Instant::now());
         assert_eq!(until_idle(std::future::pending::<()>(), &mut rx, Duration::from_millis(15)).await, None);
-    }
-
-    #[test]
-    fn partial_control_tags_are_held_until_tool_classification() {
-        let prefix = "先读文件。";
-        for tag in ["<tool_call>", "<｜DSML｜"] {
-            for (end, _) in tag.char_indices().skip(1) {
-                assert_eq!(
-                    preview_boundary(&format!("{prefix}{}", &tag[..end])),
-                    prefix.len()
-                );
-            }
-            assert_eq!(
-                preview_boundary(&format!("{prefix}{tag}参数")),
-                prefix.len()
-            );
-        }
     }
 
     #[test]

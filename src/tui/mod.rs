@@ -651,6 +651,9 @@ impl App {
                         finished,
                         complete,
                     } => self.usage.update(id, step, &usage, finished, complete),
+                    AgentEvent::DraftProgress(bytes) => {
+                        self.status = format!("生成中 · {bytes} 字节 · 等待验收");
+                    }
                     AgentEvent::Content(text) => {
                         if let Some(turn) = self.turns.last_mut() {
                             turn.content.push_str(&text);
