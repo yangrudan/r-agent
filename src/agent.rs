@@ -807,6 +807,7 @@ struct LoopState {
     inference_retries: usize,
     recovery_output_tokens: Option<u64>,
     must_retry_tool: bool,
+    observations: Observations,
     repeated: String,
     repetitions: u32,
     shell_calls: u8,
@@ -830,6 +831,7 @@ impl LoopState {
         self.validation_repairs = 0;
         self.repairs = 0;
         self.must_retry_tool = false;
+        self.observations = Observations::default();
         self.repeated.clear();
         self.repetitions = 0;
         self.shell_limit_reported = false;
@@ -1446,8 +1448,18 @@ async fn inner(
                     call.name != "execute_shell"
                         || value.get("exit_code").and_then(Value::as_i64) == Some(0)
                 });
+                let fresh = tool_progress && state.observations.observe(
+                    &call.name, &response, result.as_ref().unwrap(),
+                );
                 record_tool(history, &response, &call.name, result, emit);
-                if tool_progress {
+                if state.observations.stale >= 4 {
+                    bail!("连续 4 次工具调用重复已有结果，没有新进展，已停止循环");
+                }
+                if state.observations.stale == 2 {
+                    history.push(Message::System("工具结果重复，请使用已有证据交付，或改变方法获取新信息。".into()));
+                    checkpoint(history, emit);
+                }
+                if fresh {
                     recovery_budget.reset_epoch();
                     state.on_progress();
                     if let Some(t) = &config.trace {
@@ -1890,4 +1902,37 @@ fn prose_delivery_needs_current_matching_artifact() {
     assert!(!verified_delivery("已完成 otherdoc.md", &history, &sandbox));
     std::fs::write(path, "two").unwrap();
     assert!(!verified_delivery("已完成 doc.md", &history, &sandbox));
+}
+
+#[derive(Default)]
+struct Observations {
+    seen: std::collections::HashSet<[u8; 32]>,
+    stale: usize,
+}
+
+impl Observations {
+    fn observe(&mut self, name: &str, request: &str, result: &Value) -> bool {
+        use sha2::{Digest, Sha256};
+        if matches!(name, "write_file" | "edit_file" | "submit_review") {
+            self.seen.clear();
+        }
+        let key = Sha256::new().chain_update(request).chain_update([0])
+            .chain_update(result.to_string()).finalize().into();
+        let fresh = self.seen.insert(key);
+        self.stale = if fresh { 0 } else { self.stale + 1 };
+        fresh
+    }
+}
+
+#[test]
+fn alternating_observations_need_new_evidence() {
+    let mut observations = Observations::default();
+    for request in ["A", "B", "A", "B", "A", "B"] {
+        observations.observe("read_file", request, &json!(1));
+    }
+    assert_eq!(observations.stale, 4);
+    assert!(observations.observe("read_file", "B", &json!(2)));
+    assert_eq!(observations.stale, 0);
+    observations.observe("edit_file", "C", &json!(1));
+    assert!(observations.observe("read_file", "A", &json!(1)));
 }
