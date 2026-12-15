@@ -406,9 +406,11 @@ fn unsupported_runtime_claim(answer: &str, history: &[Message]) -> bool {
         &history[index], Message::ToolResult { name, outcome: ToolOutcome::Success(_) }
             if matches!(name.as_str(), "write_file" | "edit_file" | "submit_review")
     )) else { return false; };
-    !history[write_index + 1..].iter().any(|message| matches!(message,
-        Message::ToolResult { name, outcome: ToolOutcome::Success(_) } if name == "execute_shell"
-    ))
+    !history[write_index + 1..].iter().rev().find_map(|m| match m {
+        Message::ToolResult { name, outcome } if name == "execute_shell" =>
+            Some(matches!(outcome, ToolOutcome::Success(_))),
+        _ => None,
+    }).unwrap_or(false)
 }
 
 /// A short promise to perform a tool action is not a completed answer, including
@@ -1867,8 +1869,8 @@ fn verified_delivery(answer: &str, history: &[Message], sandbox: &Sandbox) -> bo
     }
     for message in history.iter().rev().take_while(|m| !matches!(m, Message::User(_))) {
         let Message::ToolResult { name, outcome } = message else { continue };
-        let ToolOutcome::Success(data) = outcome else { return false };
         if !matches!(name.as_str(), "write_file" | "edit_file") { continue; }
+        let ToolOutcome::Success(data) = outcome else { return false };
         let Some(path) = data["path"].as_str() else { return false };
         let relative = std::path::Path::new(path).strip_prefix(&sandbox.root)
             .ok().and_then(|p| p.to_str()).unwrap_or(path);
@@ -1900,6 +1902,14 @@ fn prose_delivery_needs_current_matching_artifact() {
     assert!(verified_delivery("已完成 [doc.md](doc.md)", &history, &sandbox));
     assert!(!verified_delivery("正在处理 doc.md", &history, &sandbox));
     assert!(!verified_delivery("已完成 otherdoc.md", &history, &sandbox));
+    let mut recovered = history.to_vec();
+    for ok in [true, false, false, true, true] {
+        recovered.push(Message::tool_result("execute_shell", if ok {
+            ToolOutcome::Success(json!({"exit_code":0}))
+        } else { ToolOutcome::Failure("exit 1".into()) }));
+        assert_eq!(unsupported_runtime_claim("可运行", &recovered), !ok);
+    }
+    assert!(verified_delivery("已完成 doc.md", &recovered, &sandbox));
     std::fs::write(path, "two").unwrap();
     assert!(!verified_delivery("已完成 doc.md", &history, &sandbox));
 }
