@@ -46,8 +46,25 @@ pub fn append_output(buffer: &mut String, tool: &str, chunk: &OutputChunk) {
 pub const OUTPUT_LIMIT: usize = 32 * 1024;
 const FILE_LIMIT: u64 = 256 * 1024;
 
+#[derive(PartialEq, Eq, Hash)]
+struct ReadKey {
+    path: PathBuf,
+    range: (usize, usize),
+    stamp: (u64, u64, u64, i64, i64, i64, i64),
+}
+
+impl ReadKey {
+    fn new(path: &Path, range: (usize, usize), file: &File) -> Result<Self> {
+        use std::os::unix::fs::MetadataExt;
+        let m = file.metadata()?;
+        Ok(Self { path: path.into(), range, stamp: (m.dev(), m.ino(), m.len(),
+            m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec()) })
+    }
+}
+
 #[derive(Clone)]
 pub struct Sandbox {
+    reads: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<ReadKey, Value>>>,
     pub root: PathBuf,
     pub http_hosts: Vec<String>,
     pub web_search: Option<reqwest::Url>,
@@ -101,6 +118,7 @@ impl Sandbox {
             search_excluded.push(absolute.canonicalize().unwrap_or(absolute));
         }
         Ok(Self {
+            reads: Default::default(),
             search_excluded,
             review: config.review.clone(),
             root,
@@ -435,7 +453,11 @@ pub fn prepare(sandbox: &Sandbox, call: &ToolCall) -> Result<Plan> {
             if file.metadata()?.len() > 16 * 1024 * 1024 {
                 bail!("文件超过本次读取器的 16 MiB 扫描预算，请先缩小文件");
             }
-            let reader = BufReader::new(file.take(16 * 1024 * 1024));
+            let key = ReadKey::new(&path, (args.start_line, end), &file)?;
+            if let Some(hit) = sandbox.reads.lock().unwrap().get(&key) {
+                return Ok(Plan::Read(hit.clone()));
+            }
+            let reader = BufReader::new((&file).take(16 * 1024 * 1024));
             let mut content = String::new();
             let mut next_line = None;
             let mut reached = 0;
@@ -458,9 +480,15 @@ pub fn prepare(sandbox: &Sandbox, call: &ToolCall) -> Result<Plan> {
             if content.is_empty() && next_line.is_some() {
                 bail!("单行超过 32 KiB，请用其他方式处理该文件");
             }
-            Ok(Plan::Read(
-                json!({"path":path,"content":content,"content_sha256":format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(content.as_bytes())),"next_line":next_line,"last_scanned_line":reached}),
-            ))
+            let result = json!({"path":path,"content":content,
+                "content_sha256":format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(content.as_bytes())),
+                "next_line":next_line,"last_scanned_line":reached});
+            if key == ReadKey::new(&path, key.range, &file)? {
+                let mut cache = sandbox.reads.lock().unwrap();
+                if cache.len() >= 32 { cache.clear(); }
+                cache.insert(key, result.clone());
+            }
+            Ok(Plan::Read(result))
         }
         "list_dir" => {
             let args: DirArgs = serde_json::from_value(call.arguments.clone())?;
@@ -1200,6 +1228,24 @@ mod tests {
             arguments,
         }
     }
+    #[test]
+    fn cache_revalidates_identity_and_range() {
+        let dir = tempfile::tempdir().unwrap();
+        let sb = sandbox(dir.path());
+        let read = |line| {
+            let request = call("read_file", json!({"path":"f","start_line":line,"end_line":line}));
+            let Plan::Read(data) = prepare(&sb.clone(), &request).unwrap() else { panic!() };
+            data["content"].clone()
+        };
+        fs::write(dir.path().join("f"), "a\nb").unwrap();
+        assert_eq!(read(1), read(1));
+        assert_eq!(sb.reads.lock().unwrap().len(), 1);
+        assert_eq!(read(2), "2: b\n");
+        fs::write(dir.path().join("tmp"), "c\nd").unwrap();
+        fs::rename(dir.path().join("tmp"), dir.path().join("f")).unwrap();
+        assert_eq!(read(1), "1: c\n");
+    }
+
     #[test]
     fn company_domains_are_explicitly_allowed_without_guessing_public_or_private() {
         let hosts = vec!["*.zhejianglab.org".into()];
