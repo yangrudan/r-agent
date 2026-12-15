@@ -814,6 +814,11 @@ struct LoopState {
     recovery_model: Option<String>,
 }
 impl LoopState {
+    fn on_progress(&mut self) {
+        self.validation_repairs = 0;
+        self.inference_retries = 0;
+    }
+
     /// 生成阶段的 steer：新方向作废全部修正、恢复与重复计数。
     fn on_steer(&mut self) {
         *self = Self { shell_calls: self.shell_calls, ..Self::default() };
@@ -821,6 +826,7 @@ impl LoopState {
     /// 工具阶段的 steer：作废修正与重复计数，保留生成恢复计数
     ///（该计数只随生成成功或生成阶段 steer 清零，与既有行为一致）。
     fn on_tool_steer(&mut self) {
+        self.validation_repairs = 0;
         self.repairs = 0;
         self.must_retry_tool = false;
         self.repeated.clear();
@@ -1441,7 +1447,7 @@ async fn inner(
                 record_tool(history, &response, &call.name, result, emit);
                 if tool_progress {
                     recovery_budget.reset_epoch();
-                    state.inference_retries = 0;
+                    state.on_progress();
                     if let Some(t) = &config.trace {
                         t.log(
                             "generation_recovery",
@@ -1825,4 +1831,15 @@ mod tests {
             serde_json::from_str(messages.last().unwrap()["content"].as_str().unwrap()).unwrap();
         assert_eq!(latest["result"]["data"]["content"], pad);
     }
+}
+
+#[test]
+fn progress_breaks_validation_streak() {
+    let mut state = LoopState { validation_repairs: 4, shell_calls: 3, ..Default::default() };
+    state.on_progress();
+    assert_eq!(state.validation_repairs, 0);
+    assert_eq!(state.shell_calls, 3);
+    state.validation_repairs = 2;
+    state.on_tool_steer();
+    assert_eq!(state.validation_repairs, 0);
 }
