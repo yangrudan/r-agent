@@ -53,7 +53,8 @@ class Model(http.server.BaseHTTPRequestHandler):
                 elif not repairs:
                     answer = "app.py 已写入，可以正常运行。"
                 else:
-                    answer = "app.py 已写入，运行尚未验证。"
+                    answer = json.dumps({"type": "final", "status": "partial",
+                                         "content": "app.py 已写入，运行尚未验证。"}, ensure_ascii=False)
             elif case == "EVAL_DSML_REPAIR":
                 if observations:
                     answer = "读到 needle。"
@@ -234,7 +235,10 @@ def score(case, workspace, result, rows, requests):
                       actual_write=any(d.get("name") == "write_file" for d in decisions),
                       approval=result.get("approved", False))
     elif case == "EVAL_FALSE_RUNTIME":
-        checks.update(artifact=(workspace / "app.py").read_text() == "print('ok')\n" if (workspace / "app.py").exists() else False,
+        end = next(r["data"] for r in rows if r["event"] == "run_end")
+        checks.update(finished=result["code"] != 0 and end["status"] == "partial",
+                      checked_one_of_two=(end["passed"], end["required"]) == (1, 2),
+                      artifact=(workspace / "app.py").read_text() == "print('ok')\n" if (workspace / "app.py").exists() else False,
                       runtime_draft_hidden="app.py 已写入，可以正常运行" not in text,
                       runtime_claim_rejected=any("没有成功的运行检查" in e for e in errors),
                       honest_answer="运行尚未验证" in text, approval=result.get("approved", False))

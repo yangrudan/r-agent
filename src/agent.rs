@@ -1006,6 +1006,9 @@ async fn inner(
         if !config.autopilot && run.required > 0 {
             if let Some(Value::String(system)) = messages[0].get_mut("content") {
                 system.push_str(&format!("\n本任务需核实 {} 个目标文件和 {} 条命令。文件用 write_file/edit_file 写入，命令逐条按原文执行。不得编造结果。", run.contract.files.len(), run.contract.commands.len()));
+                if run.contract.run_script.is_some() {
+                    system.push_str("脚本写入后需要单独运行核验，无法验证时请如实汇报部分完成。");
+                }
                 if !config.node_checks.is_empty() {
                     system.push_str(&format!("\n用户指定的附加验收规则：{}", serde_json::to_string(&config.node_checks)?));
                 }

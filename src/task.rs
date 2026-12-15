@@ -13,6 +13,7 @@ pub struct Contract {
     // None means no literal content was specified, not that the file is optional.
     pub files: BTreeMap<String, Option<String>>,
     pub commands: BTreeSet<String>,
+    pub run_script: Option<String>,
 }
 
 // Ignore action words embedded in literal data. Match on a byte-aligned copy
@@ -43,6 +44,11 @@ static COMMAND: LazyLock<Regex> = LazyLock::new(|| {
 static CONTENT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
     r#"(?i)^(?:[\s,，:：]*(?:文件)?(?:准确|精确)?内容(?:必须|均|都|应|严格|恰好)?(?:为|是|写|[:：])|[\s,]*(?:with (?:the )?(?:exact )?(?:content|text)|containing)\b)\s*(.+)$"#
+).unwrap()
+});
+static RUN_SCRIPT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+    r"(?i)(?:验证|检查|测试)(?:它|脚本|程序)?(?:能否|是否可以|是否能|能不能|可以)?(?:正常)?运行|并运行(?:它|该脚本|该程序)?(?:$|[，。])|\b(?:and|then) run it\b"
 ).unwrap()
 });
 static NON_ACTION: LazyLock<Regex> = LazyLock::new(|| {
@@ -133,6 +139,16 @@ impl Contract {
                 }
             }
         }
+        if self.files.len() == 1
+            && RUN_SCRIPT
+                .find_iter(&masked)
+                .any(|m| !NON_ACTION.is_match(&masked[..m.start()]))
+        {
+            let path = self.files.keys().next().unwrap();
+            if !interpreters(path).is_empty() {
+                self.run_script = Some(path.clone());
+            }
+        }
     }
 
     fn extract_files(&mut self, clause: &str, masked: &str, root: &Path) {
@@ -182,8 +198,42 @@ impl Contract {
     }
 
     pub fn len(&self) -> usize {
-        self.files.len() + self.commands.len()
+        self.files.len() + self.commands.len() + usize::from(self.run_script.is_some())
     }
+}
+
+fn interpreters(path: &str) -> &'static [&'static str] {
+    match Path::new(path).extension().and_then(|s| s.to_str()) {
+        Some("py") => &["python3", "python"],
+        Some("js" | "mjs" | "cjs") => &["node"],
+        Some("sh") => &["sh", "bash"],
+        _ => &[],
+    }
+}
+
+// Match observed invocations only. These patterns never grant execution permission.
+fn script_passed(history: &[Message], path: &str) -> bool {
+    let mut candidates = vec![format!("./{path}")];
+    for interpreter in interpreters(path) {
+        for arg in [
+            path.to_owned(),
+            format!("./{path}"),
+            format!("'{path}'"),
+            format!("\"{path}\""),
+        ] {
+            candidates.push(format!("{interpreter} {arg}"));
+        }
+    }
+    candidates
+        .iter()
+        .filter_map(|command| {
+            verification::last_command(history, command).map(|(i, outcome)| (i, outcome, command))
+        })
+        .max_by_key(|(i, _, _)| *i)
+        .is_some_and(|(_, outcome, command)| {
+            matches!(outcome, crate::message::ToolOutcome::Success(data)
+            if data["command"] == command.as_str() && data["exit_code"].as_i64() == Some(0))
+        })
 }
 
 #[derive(Default, Debug)]
@@ -257,6 +307,15 @@ impl Contract {
                     .push(format!("{path:?} 内容与用户指定的原文不符"));
             } else {
                 result.passed += 1;
+            }
+        }
+        if let Some(path) = &self.run_script {
+            if last_write.is_some_and(|i| script_passed(&task[i + 1..], path)) {
+                result.passed += 1;
+            } else {
+                result.missing.push(format!(
+                    "{path:?} 写入后没有成功的运行检查，请单独运行该脚本"
+                ));
             }
         }
         for command in &self.commands {
@@ -467,6 +526,15 @@ mod tests {
                 Message::tool_result("execute_shell", result),
             ]
         };
+        let program = infer("请写入 app.py 并验证能否运行");
+        assert_eq!(program.len(), 2);
+        let mut script = vec![write("app.py", "print(1)")];
+        script.extend(command("echo python3 app.py", true));
+        assert_eq!(program.assess(&script, &sandbox).passed, 1);
+        script.extend(command("python3 app.py", true));
+        assert_eq!(program.assess(&script, &sandbox).passed, 2);
+        script.extend(command("python app.py", false));
+        assert_eq!(program.assess(&script, &sandbox).passed, 1);
         let mut h = vec![Message::Assistant("已完成 a.txt 和 b.txt，测试通过".into())];
         std::fs::write(dir.path().join("b.txt"), "OK").unwrap();
         assert_eq!(contract.assess(&h, &sandbox).missing.len(), 3);
