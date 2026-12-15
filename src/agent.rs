@@ -148,6 +148,7 @@ fn request_messages(
         instructions.push_str("\n回答上一轮 Autopilot 的状态时，以历史中已记录的节点结果为准。未明确记录为等待审批、用户取消或工具失败的事件，不要推断为这些原因。");
     }
     if requires_explicit_final(history) {
+        instructions.push_str(&resume_hint(history));
         instructions.push_str("\n用户正在续接当前任务。还有可执行的工作时，立即发出一个工具调用。只有已有交付结果、确实缺少用户输入、或遇到具体阻塞时，才用 {\"type\":\"final\",\"content\":\"交付结果、具体问题或阻塞原因\"} 结束；进度播报不能结束本轮。");
     }
     let mut messages: Vec<Message> = Vec::new();
@@ -382,7 +383,7 @@ fn unsupported_save_claim(answer: &str, history: &[Message]) -> bool {
         _ => None,
     }).take(6).any(|text| ["存", "写入", "创建文件", "生成文件"].iter().any(|word| text.contains(word)));
     if !requested_write && !promises_write { return false; }
-    !history.iter().rev().take_while(|message| !matches!(message, Message::User(_)))
+    !task_history(history).iter().rev()
         .any(|message| matches!(message, Message::ToolResult { name, outcome: ToolOutcome::Success(_) } if matches!(name.as_str(), "write_file" | "edit_file" | "submit_review")))
 }
 
@@ -401,7 +402,7 @@ fn unsupported_runtime_claim(answer: &str, history: &[Message]) -> bool {
         })
     });
     if !claims_runtime { return false; }
-    let turn_start = history.iter().rposition(|message| matches!(message, Message::User(_))).map_or(0, |index| index + 1);
+    let turn_start = history.len() - task_history(history).len();
     let Some(write_index) = (turn_start..history.len()).rev().find(|&index| matches!(
         &history[index], Message::ToolResult { name, outcome: ToolOutcome::Success(_) }
             if matches!(name.as_str(), "write_file" | "edit_file" | "submit_review")
@@ -1859,9 +1860,40 @@ fn progress_breaks_validation_streak() {
     assert_eq!(state.validation_repairs, 0);
 }
 
+fn task_history(history: &[Message]) -> &[Message] {
+    for (i, m) in history.iter().enumerate().rev() {
+        if matches!(m, Message::User(_)) && !requires_explicit_final(&history[..=i]) {
+            return &history[i..];
+        }
+    }
+    history
+}
+
+fn resume_hint(history: &[Message]) -> String {
+    let task = task_history(history);
+    let mut writes = 0;
+    let mut checks = 0;
+    let mut failed = false;
+    for m in task {
+        if let Message::ToolResult { name, outcome } = m {
+            failed = matches!(outcome, ToolOutcome::Failure(_));
+            if failed { continue; }
+            match name.as_str() {
+                "write_file" | "edit_file" => { writes += 1; checks = 0; }
+                "execute_shell" => checks += 1,
+                _ => {}
+            }
+        }
+    }
+    let next = if failed { "先核对最后一次失败，不能假设操作已成功" }
+        else if writes > 0 { "先核对已有产物与目标的差距，保留已完成内容，只补缺失步骤" }
+        else { "从已有观察继续，避免重复读取" };
+    format!("\n任务恢复点：成功写入 {writes} 次，最近写入后成功命令 {checks} 次。{next}。")
+}
+
 fn delivery_allowed(answer: &str, history: &[Message], sandbox: &Sandbox, explicit: bool) -> bool {
     let continuation = requires_explicit_final(history);
-    let wrote = history.iter().rev().take_while(|m| !matches!(m, Message::User(_)))
+    let wrote = task_history(history).iter().rev()
         .any(|m| matches!(m, Message::ToolResult { name, outcome: ToolOutcome::Success(_) }
             if matches!(name.as_str(), "write_file" | "edit_file")));
     if wrote && completion_claim(answer) {
@@ -1883,7 +1915,7 @@ fn verified_delivery(answer: &str, history: &[Message], sandbox: &Sandbox) -> bo
     }
     let mut checked = std::collections::HashSet::new();
     let mut mentioned = false;
-    for message in history.iter().rev().take_while(|m| !matches!(m, Message::User(_))) {
+    for message in task_history(history).iter().rev() {
         let Message::ToolResult { name, outcome } = message else { continue };
         if !matches!(name.as_str(), "write_file" | "edit_file") { continue; }
         let ToolOutcome::Success(data) = outcome else {
@@ -1930,6 +1962,10 @@ fn prose_delivery_needs_current_matching_artifact() {
         assert_eq!(unsupported_runtime_claim("可运行", &recovered), !ok);
     }
     assert!(verified_delivery("已完成 doc.md", &recovered, &sandbox));
+    recovered.insert(0, Message::User("写 doc.md".into()));
+    recovered.push(Message::User("继续".into()));
+    assert!(resume_hint(&recovered).contains("成功写入 1 次"));
+    assert!(delivery_allowed("已完成 doc.md", &recovered, &sandbox, false));
     let mut second = history[0].clone();
     if let Message::ToolResult { outcome: ToolOutcome::Success(value), .. } = &mut second {
         value["path"] = json!("second.md");
