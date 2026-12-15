@@ -15,6 +15,7 @@ mod replay;
 mod session;
 mod skills;
 mod sse;
+mod task;
 mod tools;
 mod mcp;
 mod trace;

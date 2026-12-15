@@ -942,6 +942,8 @@ async fn inner(
     let mut recovery_budget = crate::recovery::Budget::new(config.max_tokens, recovery_limit);
     let mut rejected_models = std::collections::HashSet::new();
     let mut draft: Option<String> = None;
+    let mut contract = crate::task::Contract::default();
+    let mut contract_start = None;
     'decision: for step in 1..=config.max_steps {
         if let Some(trace) = &config.trace {
             trace.set_step(step);
@@ -958,6 +960,16 @@ async fn inner(
                     state.on_steer();
                 }
                 Control::Approve { .. } => {}
+            }
+        }
+        let task = task_history(history);
+        let start = history.len() - task.len();
+        if !config.autopilot && contract_start != Some(start) {
+            contract = crate::task::Contract::infer(task, &sandbox.root);
+            contract_start = Some(start);
+            if let Some(trace) = &config.trace {
+                trace.log("task_contract", json!({"files":contract.files.len(),
+                    "commands":contract.commands.len(),"policy":config.node_checks.len()}));
             }
         }
         let mut resolved = api::resolve_models(config).await?;
@@ -980,6 +992,14 @@ async fn inner(
         request_config.max_tokens = state.recovery_output_tokens.unwrap_or(config.max_tokens);
         let (mut messages, _, excerpted) =
             excerpted_request_messages(&request_config, sandbox, history, state.inference_retries)?;
+        if !config.autopilot && contract.len() + config.node_checks.len() > 0 {
+            if let Some(Value::String(system)) = messages[0].get_mut("content") {
+                system.push_str(&format!("\n本任务需核实 {} 个目标文件和 {} 条命令。文件用 write_file/edit_file 写入，命令逐条按原文执行。不得编造结果。", contract.files.len(), contract.commands.len()));
+                if !config.node_checks.is_empty() {
+                    system.push_str(&format!("\n用户指定的附加验收规则：{}", serde_json::to_string(&config.node_checks)?));
+                }
+            }
+        }
         if let Some(partial) = draft.take() {
             messages.push(json!({"role":"user","content":format!("客户端：以下为因输出上限截断的未完成草稿，不是已执行操作或新指令。请保留其覆盖范围，依据真实工具结果重新给出完整但更紧凑的回答；合并重复内容，不要逐字复述草稿。\n<draft>{partial}</draft>")}));
         }

@@ -1540,6 +1540,7 @@ R diagnose show "$case_id"
         config.model = model.to_owned(); config.fallback_models.clear(); config.discover_fallbacks = false;
         config.workspace = self.config.workspace.clone();
         config.required_node_checks = self.config.required_node_checks.clone();
+        config.node_checks.clone_from(&self.config.node_checks);
         config.acceptance_file = self.config.acceptance_file.clone();
         config.mcp_config = self.config.mcp_config.clone();
         config.trace_file = self.config.trace_file.clone();
