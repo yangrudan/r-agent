@@ -72,6 +72,9 @@ pub fn anomalous(text: &str) -> bool {
         let mut objects = serde_json::Deserializer::from_str(trimmed).into_iter::<serde_json::Value>();
         if let Some(Ok(value)) = objects.next() {
             if matches!(value["type"].as_str(), Some("final" | "tool_call"))
+                && !(value["type"] == "tool_call" && value["raw_block"] == true
+                    && matches!(value["name"].as_str(), Some("write_file" | "edit_file"))
+                    && trimmed[objects.byte_offset()..].starts_with('\n'))
                 && !trimmed[objects.byte_offset()..].trim().is_empty()
             {
                 return true;
@@ -269,4 +272,16 @@ mod repeated_final_tests {
         assert!(super::anomalous(&[answer; 4].join(" ")));
         assert!(!super::anomalous(&format!("Example: {}", answer.repeat(4))));
     }
+}
+
+#[test]
+fn streamed_literal_body_is_not_a_second_action() {
+    let header = r#"{"type":"tool_call","name":"write_file","arguments":{"path":"a"},"raw_block":true}"#;
+    let response = format!("{header}\n正文\n<<<END_FILE>>>");
+    for (end, _) in response.char_indices() {
+        assert!(!anomalous(&response[..end]));
+    }
+    assert!(!anomalous(&response));
+    assert!(anomalous(&response.replace("write_file", "execute_shell")));
+    assert!(anomalous(&format!("{header}{header}")));
 }
