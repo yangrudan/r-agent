@@ -1867,24 +1867,30 @@ fn verified_delivery(answer: &str, history: &[Message], sandbox: &Sandbox) -> bo
     {
         return false;
     }
+    let mut checked = std::collections::HashSet::new();
+    let mut mentioned = false;
     for message in history.iter().rev().take_while(|m| !matches!(m, Message::User(_))) {
         let Message::ToolResult { name, outcome } = message else { continue };
         if !matches!(name.as_str(), "write_file" | "edit_file") { continue; }
-        let ToolOutcome::Success(data) = outcome else { return false };
+        let ToolOutcome::Success(data) = outcome else {
+            if checked.is_empty() { return false; }
+            continue;
+        };
         let Some(path) = data["path"].as_str() else { return false };
         let relative = std::path::Path::new(path).strip_prefix(&sandbox.root)
             .ok().and_then(|p| p.to_str()).unwrap_or(path);
-        if data["content_verified"] != true || !answer.split(|c: char|
-            !c.is_alphanumeric() && !"/._-".contains(c)).any(|s| s == relative || s == path)
-        {
+        if !checked.insert(relative) { continue; }
+        mentioned |= answer.split(|c: char| !c.is_alphanumeric() && !"/._-".contains(c))
+            .any(|s| s == relative || s == path);
+        if data["content_verified"] != true ||
+            !crate::verification::file_bytes(sandbox, relative).is_ok_and(|bytes| {
+                !bytes.is_empty() && data["content_sha256"] ==
+                    format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(bytes))
+            }) {
             return false;
         }
-        return crate::verification::file_bytes(sandbox, relative).is_ok_and(|bytes| {
-            !bytes.is_empty() && data["content_sha256"] ==
-                format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(bytes))
-        });
     }
-    false
+    mentioned
 }
 
 #[test]
@@ -1910,7 +1916,16 @@ fn prose_delivery_needs_current_matching_artifact() {
         assert_eq!(unsupported_runtime_claim("可运行", &recovered), !ok);
     }
     assert!(verified_delivery("已完成 doc.md", &recovered, &sandbox));
+    let mut second = history[0].clone();
+    if let Message::ToolResult { outcome: ToolOutcome::Success(value), .. } = &mut second {
+        value["path"] = json!("second.md");
+    }
+    recovered.push(second);
+    assert!(!verified_delivery("已完成 doc.md 和 second.md", &recovered, &sandbox));
+    std::fs::write(dir.path().join("second.md"), "one").unwrap();
+    assert!(verified_delivery("已完成 doc.md 和 second.md", &recovered, &sandbox));
     std::fs::write(path, "two").unwrap();
+    assert!(!verified_delivery("已完成 second.md", &recovered, &sandbox));
     assert!(!verified_delivery("已完成 doc.md", &history, &sandbox));
 }
 
