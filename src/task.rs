@@ -181,6 +181,100 @@ impl Contract {
     }
 }
 
+#[derive(Default, Debug)]
+pub struct Assessment {
+    pub passed: usize,
+    pub missing: Vec<String>,
+}
+
+impl Assessment {
+    pub fn require_complete(&self) -> anyhow::Result<()> {
+        if !self.missing.is_empty() {
+            anyhow::bail!(
+                "任务验收未通过：{}。请补齐缺失的操作；不能通过修改汇报措辞代替执行。",
+                self.missing.join("；")
+            );
+        }
+        Ok(())
+    }
+}
+
+impl Contract {
+    /// The candidate answer is intentionally absent. A file needs both a task-local
+    /// write receipt and matching bytes. Existing files alone are insufficient.
+    pub fn assess(&self, task: &[Message], sandbox: &crate::tools::Sandbox) -> Assessment {
+        use crate::message::ToolOutcome;
+        use sha2::{Digest, Sha256};
+        let mut result = Assessment::default();
+        let mut receipts = BTreeMap::new();
+        let mut last_write = None;
+        for (i, m) in task.iter().enumerate() {
+            let Message::ToolResult {
+                name,
+                outcome: ToolOutcome::Success(data),
+            } = m
+            else {
+                continue;
+            };
+            if !matches!(name.as_str(), "write_file" | "edit_file") {
+                continue;
+            }
+            last_write = Some(i);
+            if let Some(path) = data["path"]
+                .as_str()
+                .and_then(|p| relative(&sandbox.root, p))
+            {
+                receipts.insert(path, data);
+            }
+        }
+        for (path, expected) in &self.files {
+            let Some(receipt) = receipts.get(path) else {
+                result
+                    .missing
+                    .push(format!("{path:?} 没有本轮成功的文件写入结果"));
+                continue;
+            };
+            let Ok(bytes) = verification::file_bytes(sandbox, path) else {
+                result.missing.push(format!("{path:?} 不存在或无法读取"));
+                continue;
+            };
+            if receipt["content_verified"] != true
+                || receipt["content_sha256"] != format!("{:x}", Sha256::digest(&bytes))
+                || sandbox.resolve(path, true).is_err()
+            {
+                result.missing.push(format!("{path:?} 与写入凭据不匹配"));
+            } else if expected
+                .as_ref()
+                .is_some_and(|text| bytes != text.as_bytes())
+            {
+                result
+                    .missing
+                    .push(format!("{path:?} 内容与用户指定的原文不符"));
+            } else {
+                result.passed += 1;
+            }
+        }
+        for command in &self.commands {
+            match verification::last_command(task, command) {
+                Some((index, ToolOutcome::Success(data)))
+                    if data["command"] == command.as_str()
+                        && data["exit_code"].as_i64() == Some(0)
+                        && last_write.is_none_or(|i| i < index) =>
+                {
+                    result.passed += 1
+                }
+                Some((_, ToolOutcome::Failure(_))) => result
+                    .missing
+                    .push(format!("{command:?} 最近一次未成功，请核对错误或拒绝原因")),
+                _ => result
+                    .missing
+                    .push(format!("缺少当前版本的成功命令记录 {command:?}")),
+            }
+        }
+        result
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -241,5 +335,53 @@ mod tests {
             assert_eq!(infer(goal).len(), 0, "{goal}");
         }
         assert_eq!(infer("读取 input.md，然后保存到 output.md").files.len(), 1);
+    }
+    #[test]
+    fn a_write_receipt_is_not_the_goal() {
+        use crate::{config::Config, message::ToolOutcome, tools::Sandbox};
+        use clap::Parser;
+        use sha2::{Digest, Sha256};
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::parse_from(["R"]);
+        cfg.workspace = dir.path().into();
+        let sandbox = Sandbox::new(&cfg).unwrap();
+        let contract = infer("请创建文件 a.txt 和 b.txt，内容均为 OK。请运行 cargo test。");
+        let write = |path: &str, text: &str| {
+            std::fs::write(dir.path().join(path), text).unwrap();
+            Message::tool_result(
+                "write_file",
+                ToolOutcome::Success(serde_json::json!({
+                "path": dir.path().join(path), "content_verified":true,
+                "content_sha256":format!("{:x}", Sha256::digest(text))})),
+            )
+        };
+        let command = |text: &str, ok| {
+            let call = serde_json::json!({"type":"tool_call","name":"execute_shell","arguments":{"command":text}});
+            let result = if ok {
+                ToolOutcome::Success(serde_json::json!({"command":text,"exit_code":0}))
+            } else {
+                ToolOutcome::Failure("exit 1".into())
+            };
+            [
+                Message::Assistant(call.to_string()),
+                Message::tool_result("execute_shell", result),
+            ]
+        };
+        let mut h = vec![Message::Assistant("已完成 a.txt 和 b.txt，测试通过".into())];
+        std::fs::write(dir.path().join("b.txt"), "OK").unwrap();
+        assert_eq!(contract.assess(&h, &sandbox).missing.len(), 3);
+        h.push(write("a.txt", "OK"));
+        h.push(write("b.txt", "NO"));
+        h.extend(command("echo cargo test", true));
+        assert_eq!(contract.assess(&h, &sandbox).passed, 1);
+        h.extend(command("cargo test", true));
+        h.push(write("b.txt", "OK"));
+        assert_eq!(contract.assess(&h, &sandbox).passed, 2);
+        h.extend(command("cargo test", true));
+        contract.assess(&h, &sandbox).require_complete().unwrap();
+        h.extend(command("cargo test", false));
+        assert_eq!(contract.assess(&h, &sandbox).passed, 2);
+        std::fs::write(dir.path().join("a.txt"), "changed").unwrap();
+        assert_eq!(contract.assess(&h, &sandbox).passed, 1);
     }
 }

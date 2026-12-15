@@ -140,6 +140,18 @@ fn selected_inputs(sandbox: &Sandbox, paths: &[String], fingerprints: &Fingerpri
     }).map(|(k,v)|(k.clone(),v.clone())).collect())
 }
 
+// Pair the canonical invocation with the immediately following client receipt.
+// Even failures, which carry no command metadata, supersede earlier attempts.
+pub fn last_command<'a>(history: &'a [Message], command: &str) -> Option<(usize, &'a ToolOutcome)> {
+    history.windows(2).enumerate().rev().find_map(|(i, pair)| {
+        let [Message::Assistant(text), Message::ToolResult { name, outcome }] = pair else { return None };
+        if name != "execute_shell" { return None; }
+        let call = serde_json::from_str::<crate::parser::ToolCall>(text).ok()?;
+        (call.kind == "tool_call" && call.name == "execute_shell" && call.arguments["command"] == command)
+            .then_some((i + 1, outcome))
+    })
+}
+
 pub fn command_inputs(checks: &[Check], command: &str) -> Option<Vec<String>> {
     let mut inputs = Vec::new();
     for check in checks {
@@ -215,15 +227,10 @@ fn evaluate_impl(checks: &[Check], sandbox: &Sandbox, history: &[Message], trace
             }
             Check::Command { command, inputs, output_contains, min_tests } => {
                 let current = capture(sandbox, inputs)?;
-                // Pair with the canonical call. A later failed attempt must not
-                // resurrect an older success whose Failure string lost its command.
-                let attempt = history.windows(2).rev().find_map(|pair| {
-                    let Message::Assistant(text) = &pair[0] else { return None; };
-                    let call = serde_json::from_str::<crate::parser::ToolCall>(text).ok()?;
-                    (call.name == "execute_shell" && call.arguments["command"] == command.as_str()).then_some(&pair[1])
-                }).with_context(|| format!("缺少验收命令的真实记录：{command}"))?;
-                let Message::ToolResult { name, outcome: ToolOutcome::Success(evidence) } = attempt else { bail!("最近一次验收命令未成功：{command}"); };
-                if name != "execute_shell" || evidence["command"] != command.as_str() { bail!("验收命令结果与调用不匹配"); }
+                let (_, attempt) = last_command(history, command)
+                    .with_context(|| format!("缺少验收命令的真实记录：{command}"))?;
+                let ToolOutcome::Success(evidence) = attempt else { bail!("最近一次验收命令未成功：{command}"); };
+                if evidence["command"] != command.as_str() { bail!("验收命令结果与调用不匹配"); }
                 let recorded: Fingerprints = serde_json::from_value(evidence["verification_inputs"].clone()).context("命令缺少客户端输入指纹")?;
                 if evidence["exit_code"].as_i64() != Some(0) || evidence["verification_inputs_unchanged"] != true || selected_inputs(sandbox, inputs, &recorded)? != current {
                     bail!("命令验证失败或输入已变化，必须重新运行：{command}");

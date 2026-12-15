@@ -1169,6 +1169,20 @@ async fn inner(
                     crate::node_state::collect_traced("current", &config.node_outputs, sandbox, Default::default(), config.trace.as_ref())
                         .context("结构化输出验收未通过，请修正实际JSON文件而非最终回答")?;
                 }
+                if !config.autopilot {
+                    let task = task_history(history);
+                    if contract.len() > 0 {
+                        let report = contract.assess(task, sandbox);
+                        if let Some(t) = &config.trace {
+                            t.log("task_assessment", json!({"passed":report.passed,"missing":report.missing.len()}));
+                        }
+                        report.require_complete()?;
+                    }
+                    if !config.node_checks.is_empty() {
+                        crate::verification::evaluate_traced(&config.node_checks, sandbox, task,
+                            config.trace.as_ref(), "standalone_final").context("普通任务未通过用户指定的验收规则")?;
+                    }
+                }
                 if unsupported_save_claim(answer, history) {
                     return Err(anyhow::anyhow!("没有本轮成功的文件写入结果，不能承诺或声称已保存文件。请实际调用 write_file 或 edit_file，收到成功结果后再回答"));
                 }
@@ -1180,7 +1194,9 @@ async fn inner(
                 }
                 let explicit = serde_json::from_str::<Value>(&response)
                     .is_ok_and(|value| value["type"] == "final");
-                if !delivery_allowed(answer, history, sandbox, explicit) {
+                // Verified named deliverables do not require a specific sentence prefix.
+                if (config.autopilot || (contract.len() == 0 && config.node_checks.is_empty()))
+                    && !delivery_allowed(answer, history, sandbox, explicit) {
                     bail!("续接回合需要一个工具调用或明确的 JSON final。文件交付请列出路径并确认所有写入结果仍有效；如有阻塞，请说明具体原因");
                 }
             }
