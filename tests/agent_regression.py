@@ -267,6 +267,11 @@ def score(case, workspace, result, rows, requests):
         checks.update(history_preserved="SESSION_RESUMED" in text and "HISTORY_MISSING" not in text,
                       launch_trace_reset=events.count("run_start") == 1)
     elif case == "EVAL_TRACE_DELIVERY":
+        report = json.loads((workspace / "r-agent-trace.summary.json").read_text())
+        execution = report["executions"][rows[-1]["run_id"]]
+        checks.update(summary=execution["tool_successes"] == 2 and execution["parser_errors"] == 6
+                      and execution["status"] == "succeeded"
+                      and (workspace / "r-agent-trace.summary.md").is_file())
         artifact = workspace / "transformer.md"
         checks.update(artifact=artifact.exists() and artifact.read_text() == r"Attention $\sqrt{d_k}$",
                       statuses_rejected=sum("续接回合需要" in e for e in errors) == 6,

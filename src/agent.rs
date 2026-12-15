@@ -555,6 +555,7 @@ pub async fn run(
 ) -> Outcome {
     let mut side_effect_started = false;
     if !config.autopilot { config.budget = Default::default(); }
+    let standalone = config.trace.is_none() && !config.autopilot;
     let trace = if config.trace.is_some() { config.trace.clone() } else { match config
         .trace_file
         .as_ref()
@@ -587,6 +588,7 @@ pub async fn run(
     let deadline = config.budget.deadline(config.task_timeout);
     let event_budget = config.budget.clone();
     let mut sink = emit;
+    let event_sink = &mut sink;
     let event_trace = trace.clone();
     let mut phases = crate::trace::PhaseClock::default();
     let mut observed_history = history.len();
@@ -651,7 +653,7 @@ pub async fn run(
         if let Event::Usage { step, usage, finished: true, .. } = &event {
             event_budget.record(budget_run, *step, usage.total.or_else(|| usage.input.zip(usage.output).map(|(a,b)| a.saturating_add(b))));
         }
-        sink(event);
+        event_sink(event);
     };
     let mut history = history;
     let mut cancelled = false;
@@ -789,6 +791,16 @@ pub async fn run(
         trace.log("run_end",json!({"cancelled":cancelled,"error":error,"pending":pending.len(),"history_messages":history.len()}));
         if let Err(trace_error) = trace.check_async().await {
             error = Some(format!("{trace_error:#}"));
+        } else if standalone {
+            if let Some(path) = config.trace_file.clone() {
+                let id = trace.execution_id().to_owned();
+                let report = tokio::task::spawn_blocking(move ||
+                    crate::trace_summary::export_for(&path, Some(&id))).await;
+                match report {
+                    Ok(Ok((_, md))) => sink(Event::Status(format!("执行摘要：{}", md.display()))),
+                    other => sink(Event::Status(format!("执行摘要生成失败：{other:?}"))),
+                }
+            }
         }
     }
     Outcome {

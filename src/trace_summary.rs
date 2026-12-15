@@ -38,6 +38,11 @@ struct Request {
 }
 #[derive(Default, Serialize)]
 pub struct Execution {
+    tool_successes: usize,
+    tool_failures: usize,
+    parser_errors: usize,
+    http_errors: usize,
+    failovers: usize,
     kind: String,
     status: String,
     duration_ms: Option<u64>,
@@ -171,6 +176,11 @@ pub fn inspect(path: &Path) -> Result<Summary> {
             .into();
         }
         match event {
+            "parser_error" => group.parser_errors += 1,
+            "tool_result" if data["ok"] == true => group.tool_successes += 1,
+            "tool_result" if data["ok"] == false => group.tool_failures += 1,
+            "http_error" => group.http_errors += 1,
+            "model_failover" => group.failovers += 1,
             "workflow_started" => {
                 group.started = true;
                 group.kind = "workflow".into();
@@ -402,6 +412,10 @@ pub fn markdown(summary: &Summary) -> String {
             group
                 .duration_ms
                 .map_or("未知".into(), |n| format!("{n} ms"))
+        ));
+        text.push_str(&format!(
+            "\n工具成功 {} 次，失败 {} 次。解析或验收错误 {} 次，HTTP 错误 {} 次，模型切换 {} 次。\n",
+            group.tool_successes, group.tool_failures, group.parser_errors, group.http_errors, group.failovers
         ));
         let amount = |key: &str| {
             group.usage["known_totals"][key]
