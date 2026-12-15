@@ -20,6 +20,7 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_BIN = ROOT / "target/debug/R"
+STREAM_COMMAND = "printf 'STREAM_EARLY\\n'; sleep 0.6; printf 'STREAM_ERR\\n' >&2; sleep 0.6; printf 'STREAM_LATE\\n'"
 
 
 def call(name, **arguments):
@@ -140,7 +141,7 @@ class Model(http.server.BaseHTTPRequestHandler):
                     answer = call("read_file", path="sample.txt")
             elif case == "EVAL_STREAMING_SHELL":
                 answer = ("STREAM_FAILED: " + str(observations[-1]["result"]) if observations and not observations[-1]["result"]["ok"] else "STREAM_VERIFIED" if observations and observations[-1]["result"].get("data", {}).get("stdout") == "STREAM_EARLY\nSTREAM_LATE\n" and observations[-1]["result"].get("data", {}).get("stderr") == "STREAM_ERR\n" else
-                          call("execute_shell", command="printf 'STREAM_EARLY\\n'; sleep 0.6; printf 'STREAM_ERR\\n' >&2; sleep 0.6; printf 'STREAM_LATE\\n'"))
+                          call("execute_shell", command=STREAM_COMMAND))
             elif case == "EVAL_MCP_STDIO":
                 if observations:
                     answer = "MCP_TOOL_RESULT" if "fixture:needle" in json.dumps(observations) else "MISSING_RESULT"
@@ -296,6 +297,9 @@ def score(case, workspace, result, rows, requests):
                       early=bool(chunks and ends and ends[-1]["ts_ms"] - chunks[0]["ts_ms"] >= 800),
                       visible="[execute_shell stdout]" in text and "[execute_shell stderr]" in text,
                       final_result="STREAM_VERIFIED" in text,
+                      verified_invocation=any(r["event"] == "task_assessment"
+                                              and r["data"]["required"] == r["data"]["passed"] == 1
+                                              for r in rows),
                       trace_mode_respected=all(("text" in r["data"]) == next(row["data"]["trace_content"] for row in rows if row["event"] == "run_start") for r in chunks))
     elif case == "EVAL_MCP_STDIO":
         checks.update(approved=result.get("approved", False),
@@ -372,7 +376,8 @@ def main():
                     )
                 else:
                     case = "EVAL_" + name.upper()
-                    instructions = {"false_save": "请保存为 result.txt", "false_runtime": "请写入 app.py 并验证能否运行"}
+                    instructions = {"streaming_shell": f"请执行 `{STREAM_COMMAND}`",
+                                    "false_save": "请保存为 result.txt", "false_runtime": "请写入 app.py 并验证能否运行"}
                     result = run_cli(args.bin, base, workspace, case + " " + instructions.get(name, "执行回归任务"),
                                      approve=name in ("false_save", "false_runtime", "pending_operation", "streaming_shell"),
                                      model="DeepSeek-V4-Flash" if name == "leaked_think" else "eval-model")
