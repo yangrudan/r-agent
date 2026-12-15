@@ -1128,11 +1128,10 @@ async fn inner(
                 if unexecuted_tool_intent(answer, history) {
                     return Err(anyhow::anyhow!("回复只预告了下一步工具操作，当前任务尚未完成。请直接输出一个对应的工具调用；若确实需要用户提供缺失信息，请提出具体问题"));
                 }
-                if requires_explicit_final(history)
-                    && !verified_delivery(answer, history, sandbox)
-                    && !serde_json::from_str::<Value>(&response).is_ok_and(|value| value["type"] == "final")
-                {
-                    bail!("续接回合需要一个工具调用或明确的 JSON final。请继续执行；只有可以交付、需要用户输入或遇到具体阻塞时才用 final 结束");
+                let explicit = serde_json::from_str::<Value>(&response)
+                    .is_ok_and(|value| value["type"] == "final");
+                if !delivery_allowed(answer, history, sandbox, explicit) {
+                    bail!("续接回合需要一个工具调用或明确的 JSON final。文件交付请列出路径并确认所有写入结果仍有效；如有阻塞，请说明具体原因");
                 }
             }
             if state.must_retry_tool && matches!(action, Action::Final(_)) {
@@ -1860,9 +1859,24 @@ fn progress_breaks_validation_streak() {
     assert_eq!(state.validation_repairs, 0);
 }
 
-fn verified_delivery(answer: &str, history: &[Message], sandbox: &Sandbox) -> bool {
-    if !["已完成", "已生成", "已保存", "已写入", "Completed ", "Saved "]
+fn delivery_allowed(answer: &str, history: &[Message], sandbox: &Sandbox, explicit: bool) -> bool {
+    let continuation = requires_explicit_final(history);
+    let wrote = history.iter().rev().take_while(|m| !matches!(m, Message::User(_)))
+        .any(|m| matches!(m, Message::ToolResult { name, outcome: ToolOutcome::Success(_) }
+            if matches!(name.as_str(), "write_file" | "edit_file")));
+    if wrote && completion_claim(answer) {
+        return verified_delivery(answer, history, sandbox);
+    }
+    explicit || !continuation
+}
+
+fn completion_claim(answer: &str) -> bool {
+    ["已完成", "已生成", "已保存", "已写入", "Completed ", "Saved "]
         .iter().any(|prefix| answer.trim_start().starts_with(prefix))
+}
+
+fn verified_delivery(answer: &str, history: &[Message], sandbox: &Sandbox) -> bool {
+    if !completion_claim(answer)
         || ["尚未完成", "还需", "接下来", "下一步我", "准备继续"].iter().any(|s| answer.contains(s))
     {
         return false;
@@ -1925,7 +1939,10 @@ fn prose_delivery_needs_current_matching_artifact() {
     std::fs::write(dir.path().join("second.md"), "one").unwrap();
     assert!(verified_delivery("已完成 doc.md 和 second.md", &recovered, &sandbox));
     std::fs::write(path, "two").unwrap();
-    assert!(!verified_delivery("已完成 second.md", &recovered, &sandbox));
+    for explicit in [true, false] {
+        assert!(!delivery_allowed("已完成 second.md", &recovered, &sandbox, explicit));
+    }
+    assert!(delivery_allowed("文件已被修改，需要重新核对", &recovered, &sandbox, true));
     assert!(!verified_delivery("已完成 doc.md", &history, &sandbox));
 }
 
