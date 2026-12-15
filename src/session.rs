@@ -43,6 +43,8 @@ pub struct Session {
     pub updated_ms: u128,
     pub history: Vec<Message>,
     #[serde(default)]
+    pub task: TaskCheckpoint,
+    #[serde(default)]
     pub turns: Vec<DisplayTurn>,
 }
 
@@ -74,6 +76,7 @@ impl Session {
             created_ms,
             updated_ms: created_ms,
             history: Vec::new(),
+            task: TaskCheckpoint::default(),
             turns: Vec::new(),
         };
         // Allocate distinct IDs even if several drafts exist before any is saved.
@@ -99,6 +102,7 @@ impl Session {
         if self.is_empty() {
             return Ok(());
         }
+        self.task = TaskCheckpoint::capture(&self.history);
         self.updated_ms = now_ms()?;
         let path = self.path()?;
         let dir = path.parent().unwrap();
@@ -147,12 +151,13 @@ impl Session {
         if fs::metadata(&path)?.len() > 64 * 1024 * 1024 {
             bail!("会话文件过大")
         }
-        let session: Self = serde_json::from_slice(
+        let mut session: Self = serde_json::from_slice(
             &fs::read(&path).with_context(|| format!("读取会话失败：{}", path.display()))?,
         )?;
         if session.version != 1 || session.id != id || session.workspace != canonical {
             bail!("会话文件与当前工作区不匹配")
         }
+        session.task = TaskCheckpoint::capture(&session.history);
         Ok(session)
     }
 
@@ -287,4 +292,65 @@ mod tests {
         );
         assert!(Session::load(dir.path(), "../outside").is_err());
     }
+}
+
+// Indices into the same atomic history snapshot avoid duplicating tool payloads.
+// Rebuild on load so older sessions and stale indices are equally safe.
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct TaskCheckpoint {
+    goal: Option<usize>,
+    evidence: Vec<usize>,
+    failures: usize,
+    answered: bool,
+}
+
+impl TaskCheckpoint {
+    fn capture(history: &[Message]) -> Self {
+        let mut task = Self::default();
+        for (i, message) in history.iter().enumerate() {
+            match message {
+                Message::User(_) => {
+                    if !crate::agent::requires_explicit_final(&history[..=i]) {
+                        task = Self { goal: Some(i), ..Default::default() };
+                    }
+                    task.answered = false;
+                }
+                Message::ToolResult { outcome, .. } => {
+                    task.answered = false;
+                    match outcome {
+                        crate::message::ToolOutcome::Success(_) => task.evidence.push(i),
+                        crate::message::ToolOutcome::Failure(_) => task.failures += 1,
+                    }
+                }
+                Message::Assistant(_) => task.answered = true,
+                Message::System(_) => {}
+            }
+        }
+        task
+    }
+
+    pub fn summary(&self) -> String {
+        if self.goal.is_none() { return String::new(); }
+        let state = if self.answered { "已回复" } else { "待回复" };
+        format!(" · {state} · 工具成功 {} 次，失败 {} 次", self.evidence.len(), self.failures)
+    }
+}
+
+#[test]
+fn checkpoint_keeps_evidence_across_resume_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut session = Session::new(dir.path()).unwrap();
+    session.history = vec![
+        Message::User("写文档".into()),
+        Message::tool_result("edit_file", crate::message::ToolOutcome::Success(serde_json::json!({}))),
+        Message::User("继续".into()),
+    ];
+    session.save().unwrap();
+    let loaded = Session::load(dir.path(), &session.id).unwrap();
+    assert_eq!(loaded.task.goal, Some(0));
+    assert_eq!(loaded.task.evidence, [1]);
+    assert!(!loaded.task.answered);
+    session.history.push(Message::User("新任务".into()));
+    session.save().unwrap();
+    assert!(session.task.evidence.is_empty());
 }

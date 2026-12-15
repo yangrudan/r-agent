@@ -438,7 +438,7 @@ fn unexecuted_tool_intent(answer: &str, history: &[Message]) -> bool {
 }
 
 // Continuations require a protocol decision instead of accepting bare prose.
-fn requires_explicit_final(history: &[Message]) -> bool {
+pub(crate) fn requires_explicit_final(history: &[Message]) -> bool {
     let mut users = history.iter().rev().filter_map(|message| match message {
         Message::User(text) => Some(text.as_str()),
         _ => None,

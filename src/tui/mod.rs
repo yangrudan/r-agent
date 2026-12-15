@@ -320,6 +320,7 @@ impl App {
         self.history = session.history.clone();
         self.turns = session.turns.iter().cloned().map(Turn::from).collect();
         self.status = format!("会话 {} · 已恢复 {} 轮", session.id, self.turns.len());
+        self.status.push_str(&session.task.summary());
         self.session = Some(session);
     }
 
