@@ -110,6 +110,22 @@ class Model(http.server.BaseHTTPRequestHandler):
                 answer = "SESSION_ANCHOR"
             elif case == "EVAL_SESSION_RESUME":
                 answer = "SESSION_RESUMED" if any(m["role"] == "assistant" and "SESSION_ANCHOR" in m["content"] for m in messages) else "HISTORY_MISSING"
+            elif case == "EVAL_TRACE_DELIVERY":
+                # Reduced trace, steps 31–39. Replace shell commands with local
+                # file operations and repeat step 31 to exercise the reset.
+                index = sum(r["case"] == case for r in self.requests) - 1
+                answers = [
+                    "稍后继续处理。",
+                    *(["Let me look at what happened."] * 3),
+                    '{"type":"tool_call","name":"write_file","arguments":{"path":"transformer.md"},"raw_block":true}\n'
+                    r"Attention $\sqrt{d_k}$" + "\n<<<END_FILE>>>",
+                    call("read_file", path="transformer.md"),
+                    "The regex for 公式块 shows only 1...",
+                    "公式块数只统计到 1？这不对。",
+                    "The stats show something odd: 公式块数 only 1",
+                    "已完成 Transformer 架构结构化中文技术说明文档：\n\n**文件位置：** [`transformer.md`](transformer.md)",
+                ]
+                answer = answers[min(index, len(answers) - 1)]
             elif case == "EVAL_CONTINUE_WORK":
                 if users[-1] == "EVAL_CONTINUE_WORK":
                     answer = "稍后继续处理。"
@@ -250,6 +266,12 @@ def score(case, workspace, result, rows, requests):
     elif case == "EVAL_SESSION_RESUME":
         checks.update(history_preserved="SESSION_RESUMED" in text and "HISTORY_MISSING" not in text,
                       launch_trace_reset=events.count("run_start") == 1)
+    elif case == "EVAL_TRACE_DELIVERY":
+        artifact = workspace / "transformer.md"
+        checks.update(artifact=artifact.exists() and artifact.read_text() == r"Attention $\sqrt{d_k}$",
+                      statuses_rejected=sum("续接回合需要" in e for e in errors) == 6,
+                      delivered="已完成 Transformer" in text,
+                      bounded=len(requests) == 10)
     elif case == "EVAL_CONTINUE_WORK":
         checks.update(status_rejected=any("续接回合需要" in e for e in errors),
                       tool_completed=any(row["event"] == "tool_result" and row["data"].get("ok") for row in rows),
@@ -278,7 +300,7 @@ def main():
     parser.add_argument("--bin", type=Path, default=DEFAULT_BIN)
     parser.add_argument("--json", type=Path, help="write machine-readable results")
     parser.add_argument("--case", choices=["false_save", "false_runtime", "dsml_repair", "wrong_path", "pending_read", "leaked_think", "first_turn_promise",
-                                            "pending_operation", "batch_reject", "session_resume", "continue_work", "mcp_stdio", "streaming_shell"])
+                                            "pending_operation", "batch_reject", "session_resume", "continue_work", "trace_delivery", "mcp_stdio", "streaming_shell"])
     args = parser.parse_args()
     if not args.bin.is_file():
         parser.error(f"build R first: cargo build --locked ({args.bin})")
@@ -286,7 +308,7 @@ def main():
     server.daemon_threads = True
     threading.Thread(target=server.serve_forever, daemon=True).start()
     names = [args.case] if args.case else ["false_save", "false_runtime", "dsml_repair", "wrong_path", "pending_read", "leaked_think", "first_turn_promise",
-                                           "pending_operation", "batch_reject", "session_resume", "continue_work", "mcp_stdio", "streaming_shell"]
+                                           "pending_operation", "batch_reject", "session_resume", "continue_work", "trace_delivery", "mcp_stdio", "streaming_shell"]
     results = []
     try:
         with tempfile.TemporaryDirectory(prefix="r-agent-regression-") as temp:
@@ -311,11 +333,11 @@ def main():
                     if first["code"] != 0:
                         raise AssertionError(f"session setup failed: {first}")
                     result = run_cli(args.bin, base, workspace, "EVAL_SESSION_RESUME", resume=True)
-                elif name == "continue_work":
-                    first = run_cli(args.bin, base, workspace, "EVAL_CONTINUE_WORK")
+                elif name in ("continue_work", "trace_delivery"):
+                    first = run_cli(args.bin, base, workspace, "EVAL_" + name.upper())
                     if first["code"] != 0:
                         raise AssertionError(f"session setup failed: {first}")
-                    result = run_cli(args.bin, base, workspace, "继续", resume=True)
+                    result = run_cli(args.bin, base, workspace, "继续", resume=True, approve=name == "trace_delivery")
                 elif name == "mcp_stdio":
                     config = workspace / "mcp.json"
                     config.write_text(json.dumps({"mcpServers": {"fixture": {
