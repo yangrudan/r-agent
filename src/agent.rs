@@ -1978,3 +1978,41 @@ fn alternating_observations_need_new_evidence() {
     observations.observe("edit_file", "C", &json!(1));
     assert!(observations.observe("read_file", "A", &json!(1)));
 }
+
+#[test]
+fn replay_transformer_delivery_observations() {
+    use clap::Parser;
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = Config::parse_from(["R"]);
+    config.workspace = dir.path().into();
+    let sandbox = Sandbox::new(&config).unwrap();
+    let path = "docs/transformer-architecture.md";
+    std::fs::create_dir(dir.path().join("docs")).unwrap();
+    let mut history = vec![Message::User("写文档".into()), Message::User("继续".into())];
+    let mut failures = vec![];
+    for line in include_str!("../tests/fixtures/transformer-delivery.jsonl").lines() {
+        let (step, name, value): (usize, String, Value) = serde_json::from_str(line).unwrap();
+        if name == "final" {
+            assert_eq!(history.len(), 24);
+            assert_eq!(failures, [26, 29]);
+            let answer = value.as_str().unwrap();
+            assert!(delivery_allowed(answer, &history, &sandbox, false));
+            std::fs::write(dir.path().join(path), "changed").unwrap();
+            assert!(!delivery_allowed(answer, &history, &sandbox, true));
+            return;
+        }
+        let outcome = if value == false {
+            failures.push(step);
+            ToolOutcome::Failure("exit 1".into())
+        } else if matches!(name.as_str(), "edit_file" | "write_file") {
+            let bytes = step.to_string();
+            std::fs::write(dir.path().join(path), &bytes).unwrap();
+            ToolOutcome::Success(json!({"path":path,"content_verified":true,
+                "content_sha256": format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(bytes))}))
+        } else {
+            ToolOutcome::Success(json!({}))
+        };
+        history.push(Message::tool_result(name, outcome));
+    }
+    panic!("missing recorded final");
+}
