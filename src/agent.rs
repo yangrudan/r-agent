@@ -1471,11 +1471,12 @@ async fn inner(
                 if state.observations.stale >= 4 {
                     bail!("连续 4 次工具调用重复已有结果，没有新进展，已停止循环");
                 }
-                if state.observations.stale == 2 {
+                if tool_progress && state.observations.stale == 2 {
                     history.push(Message::System("工具结果重复，请使用已有证据交付，或改变方法获取新信息。".into()));
                     checkpoint(history, emit);
                 }
                 if fresh {
+                    state.repetitions = 0;
                     recovery_budget.reset_epoch();
                     state.on_progress();
                     if let Some(t) = &config.trace {
@@ -1998,6 +1999,7 @@ fn prose_delivery_needs_current_matching_artifact() {
 
 #[derive(Default)]
 struct Observations {
+    writes: std::collections::HashSet<(String, String)>,
     seen: std::collections::HashSet<[u8; 32]>,
     stale: usize,
 }
@@ -2006,6 +2008,14 @@ impl Observations {
     fn observe(&mut self, name: &str, request: &str, result: &Value) -> bool {
         use sha2::{Digest, Sha256};
         if matches!(name, "write_file" | "edit_file" | "submit_review") {
+            if let (Some(path), Some(digest)) =
+                (result["path"].as_str(), result["content_sha256"].as_str())
+            {
+                if !self.writes.insert((path.into(), digest.into())) {
+                    self.stale += 1;
+                    return false;
+                }
+            }
             self.seen.clear();
         }
         let key = Sha256::new().chain_update(request).chain_update([0])
@@ -2082,4 +2092,17 @@ fn archive_only_old_successful_write_payloads() {
     assert!(wire[2]["content"].as_str().unwrap().contains("已归档"));
     assert_eq!(wire[6]["content"], h[5].content());
     assert_eq!(h[1].content().len(), 14000);
+}
+
+#[test]
+fn repeated_artifacts_do_not_reset_stale_reads() {
+    let mut o = Observations::default();
+    let a = json!({"path":"doc","content_sha256":"A"});
+    let b = json!({"path":"doc","content_sha256":"B"});
+    assert!(o.observe("write_file", "first", &a));
+    assert!(o.observe("edit_file", "second", &b));
+    assert!(!o.observe("edit_file", "revert", &a));
+    assert!(!o.observe("write_file", "rewrite", &b));
+    assert_eq!(o.stale, 2);
+    assert!(o.observe("read_file", "read", &json!("changed")));
 }
