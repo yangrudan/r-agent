@@ -64,8 +64,9 @@ pub struct Decoder {
 }
 impl Decoder {
     pub fn new(model: &str) -> Self {
-        let kimi = model.to_ascii_lowercase().contains("kimi-k3");
-        let deepseek = model.to_ascii_lowercase().contains("deepseek");
+        let profile = Protocol::for_model(model);
+        let kimi = profile == Protocol::Kimi;
+        let deepseek = profile == Protocol::DeepSeek;
         Self {
             pending: String::new(),
             channel: if kimi || deepseek {
@@ -610,4 +611,56 @@ mod tests {
 
         assert!(NativeCall::default().finish().unwrap().is_none());
     }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Protocol {
+    Kimi,
+    DeepSeek,
+    Chat,
+}
+
+impl Protocol {
+    fn for_model(model: &str) -> Self {
+        let id = model.to_ascii_lowercase();
+        if id.contains("kimi-k3") {
+            Self::Kimi
+        } else if id.contains("deepseek") {
+            Self::DeepSeek
+        } else {
+            Self::Chat
+        }
+    }
+}
+
+// Adapt each attempt separately, including HTTP failover. Leave planning and
+// structured responses alone and never mutate user messages or stored history.
+pub fn adapt_request(model: &str, payload: &mut Value) {
+    if payload.get("response_format").is_some() { return; }
+    let hint = match Protocol::for_model(model) {
+        Protocol::Kimi => "工具调用只输出单个 JSON，不混入思考标签或解释。续接结束时使用 JSON final。",
+        Protocol::DeepSeek => "工具调用优先用单个 JSON，避免 DSML 嵌套参数。长文分段使用原文块。",
+        Protocol::Chat => return,
+    };
+    let Some(first) = payload.pointer_mut("/messages/0") else { return };
+    if first["role"] != "system" { return; }
+    if let Some(text) = first["content"].as_str() {
+        first["content"] = Value::String(text.replacen(
+            "优先使用 JSON 协议，不要把 DSML 控制标签当作最终回答", hint, 1,
+        ));
+    }
+}
+
+#[test]
+fn failover_uses_destination_protocol() {
+    let original = serde_json::json!({"messages":[{"role":"system","content":
+        "优先使用 JSON 协议，不要把 DSML 控制标签当作最终回答"}]});
+    for (id, expected) in [("Kimi-K3.1", "JSON final"), ("DeepSeek-V4", "原文块")] {
+        let mut attempt = original.clone();
+        adapt_request(id, &mut attempt);
+        assert!(attempt["messages"][0]["content"].as_str().unwrap().contains(expected));
+    }
+    let mut generic = original.clone();
+    adapt_request("unknown", &mut generic);
+    assert_eq!(generic, original);
 }

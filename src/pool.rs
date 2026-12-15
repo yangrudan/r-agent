@@ -253,6 +253,7 @@ impl ModelPool {
             notify(format!("{} 模型 {model} · {url}", config.provider.label()))?;
             let mut body = payload.cloned().map(|mut body| {
                 body["model"] = json!(model);
+                crate::model::adapt_request(&model, &mut body);
                 if config.provider == crate::config::Provider::Mimo {
                     if let Some(limit) = body.as_object_mut().unwrap().remove("max_tokens") {
                         body["max_completion_tokens"] = limit;
