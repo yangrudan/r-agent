@@ -12,6 +12,8 @@ use std::{
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct DisplayTurn {
+    #[serde(default)]
+    pub status: Option<crate::task::Status>,
     pub prompt: String,
     pub model: String,
     pub content: String,
@@ -98,11 +100,16 @@ impl Session {
         self.history.is_empty() && self.turns.is_empty()
     }
 
+    fn refresh_task(&mut self) {
+        self.task = TaskCheckpoint::capture(&self.history);
+        self.task.status = self.turns.last().and_then(|turn| turn.status);
+    }
+
     pub fn save(&mut self) -> Result<()> {
         if self.is_empty() {
             return Ok(());
         }
-        self.task = TaskCheckpoint::capture(&self.history);
+        self.refresh_task();
         self.updated_ms = now_ms()?;
         let path = self.path()?;
         let dir = path.parent().unwrap();
@@ -157,7 +164,7 @@ impl Session {
         if session.version != 1 || session.id != id || session.workspace != canonical {
             bail!("会话文件与当前工作区不匹配")
         }
-        session.task = TaskCheckpoint::capture(&session.history);
+        session.refresh_task();
         Ok(session)
     }
 
@@ -298,6 +305,8 @@ mod tests {
 // Rebuild on load so older sessions and stale indices are equally safe.
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct TaskCheckpoint {
+    #[serde(default)]
+    status: Option<crate::task::Status>,
     goal: Option<usize>,
     evidence: Vec<usize>,
     failures: usize,
@@ -310,7 +319,8 @@ impl TaskCheckpoint {
         for (i, message) in history.iter().enumerate() {
             match message {
                 Message::User(_) => {
-                    if !crate::agent::requires_explicit_final(&history[..=i]) {
+                    if !crate::agent::requires_explicit_final(&history[..=i])
+                        && !crate::agent::clarification_reply(&history[..=i]) {
                         task = Self { goal: Some(i), ..Default::default() };
                     }
                     task.answered = false;
@@ -331,7 +341,12 @@ impl TaskCheckpoint {
 
     pub fn summary(&self) -> String {
         if self.goal.is_none() { return String::new(); }
-        let state = if self.answered { "已回复" } else { "待回复" };
+        let state = match self.status {
+            Some(crate::task::Status::Running) => "上次执行未结束",
+            Some(status) => status.label(),
+            None if self.answered => "已回复",
+            None => "待回复",
+        };
         format!(" · {state} · 工具成功 {} 次，失败 {} 次", self.evidence.len(), self.failures)
     }
 }

@@ -164,6 +164,9 @@ pub async fn inspect(config: &Config) -> Result<Value> {
                 Ok(parser::Action::Tool(call)) => {
                     output["action"] = json!({"kind":"tool_preview_only","call":call})
                 }
+                Ok(parser::Action::Stop(status, detail)) => {
+                    output["action"] = json!({"kind":"stop","status":status,"content":detail})
+                }
                 Ok(parser::Action::Final(answer)) => {
                     output["action"] = json!({"kind":"final","content":answer})
                 }

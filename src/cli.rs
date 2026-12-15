@@ -152,7 +152,7 @@ pub async fn run() -> Result<()> {
     };
     let task_started_at = std::time::Instant::now();
     eprintln!("会话：{}", session.id);
-    session.turns.push(DisplayTurn { prompt: prompt.clone(), model: config.model.clone(), ..DisplayTurn::default() });
+    session.turns.push(DisplayTurn { status: Some(crate::task::Status::Running), prompt: prompt.clone(), model: config.model.clone(), ..DisplayTurn::default() });
     session.save()?;
     let show_reasoning = config.show_reasoning;
     let (control_tx, control_rx) = mpsc::unbounded_channel();
@@ -178,16 +178,24 @@ pub async fn run() -> Result<()> {
                     Update::Done(outcome) => {
                         let duration_ms = task_started_at.elapsed().as_millis().min(u64::MAX as u128) as u64;
                         session.history = outcome.history;
-                        if let Some(turn) = session.turns.last_mut() { turn.duration_ms = Some(duration_ms); }
+                        if let Some(turn) = session.turns.last_mut() {
+                            turn.duration_ms = Some(duration_ms);
+                            turn.status = Some(outcome.status);
+                        }
                         if let Some(error) = &outcome.error {
-                            if let Some(turn) = session.turns.last_mut() { turn.note = format!("错误：{error}"); }
+                            if let Some(turn) = session.turns.last_mut() { turn.note = format!("{}：{error}", outcome.status.label()); }
                         }
                         session.save()?;
                         if raw.0 { disable_raw_mode()?; raw.0 = false; }
-                        writeln!(stdout)?;
+                        if session.turns.last().is_some_and(|t| !t.content.is_empty()) { writeln!(stdout)?; }
                         stdout.flush()?;
                         writeln!(stderr, "本轮耗时：{}", crate::session::format_duration_ms(duration_ms))?;
-                        if let Some(error) = outcome.error { anyhow::bail!("{error}"); }
+                        if let Some(error) = outcome.error {
+                            anyhow::bail!("{}：{error}", outcome.status.label());
+                        }
+                        if outcome.status != crate::task::Status::Succeeded {
+                            anyhow::bail!("{}", outcome.status.label());
+                        }
                         return Ok(());
                     }
                     Update::Event(event) => match event {

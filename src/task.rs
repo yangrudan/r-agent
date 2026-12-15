@@ -88,9 +88,15 @@ fn relative(root: &Path, name: &str) -> Option<String> {
 impl Contract {
     pub fn infer(task: &[Message], root: &Path) -> Self {
         let mut contract = Self::default();
-        let Some(Message::User(goal)) = task.first() else {
-            return contract;
-        };
+        for m in task {
+            if let Message::User(goal) = m {
+                contract.add_instruction(goal, root);
+            }
+        }
+        contract
+    }
+
+    fn add_instruction(&mut self, goal: &str, root: &Path) {
         let goal = goal
             .split("\n\n以下是客户端实际读取的本地文件")
             .next()
@@ -101,7 +107,7 @@ impl Contract {
             let clause = &goal[offset..offset + part.len()];
             offset += part.len();
             let clause = clause.trim_end_matches(['。', '；', ';', '\n']);
-            contract.extract_files(clause, part, root);
+            self.extract_files(clause, part, root);
             for action in RUN.find_iter(part) {
                 if NON_ACTION.is_match(&clause[..action.start()]) {
                     continue;
@@ -122,12 +128,11 @@ impl Contract {
                             .trim_end_matches('.')
                     };
                     if !command.is_empty() {
-                        contract.commands.insert(command.to_string());
+                        self.commands.insert(command.to_string());
                     }
                 }
             }
         }
-        contract
     }
 
     fn extract_files(&mut self, clause: &str, masked: &str, root: &Path) {
@@ -275,6 +280,101 @@ impl Contract {
     }
 }
 
+/// Only the executor may grant Succeeded. A model can request an explicit
+/// non-success stop, never turn missing evidence into a completion.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Status {
+    #[default]
+    Running,
+    Succeeded,
+    Failed,
+    Blocked,
+    NeedsInput,
+    Partial,
+    Cancelled,
+}
+
+impl Status {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Running => "执行中",
+            Self::Succeeded => "已完成",
+            Self::Failed => "执行失败",
+            Self::Blocked => "任务受阻",
+            Self::NeedsInput => "等待用户输入",
+            Self::Partial => "部分完成",
+            Self::Cancelled => "已取消",
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct Run {
+    pub status: Status,
+    pub contract: Contract,
+    start: Option<usize>,
+    pub passed: usize,
+    pub required: usize,
+}
+
+impl Run {
+    pub fn bind(&mut self, start: usize, task: &[Message], root: &Path, checks: usize) -> bool {
+        if self.start == Some(start) {
+            return false;
+        }
+        self.start = Some(start);
+        self.contract = Contract::infer(task, root);
+        self.required = self.contract.len() + checks;
+        self.passed = 0;
+        true
+    }
+
+    pub fn assess(
+        &mut self,
+        history: &[Message],
+        sandbox: &crate::tools::Sandbox,
+        config: &crate::config::Config,
+    ) -> Assessment {
+        let mut report = self.contract.assess(history, sandbox);
+        // Independently count each user-defined condition so a partially
+        // completed policy can be distinguished from a wholly missing one.
+        for check in &config.node_checks {
+            match verification::evaluate_traced(
+                std::slice::from_ref(check),
+                sandbox,
+                history,
+                config.trace.as_ref(),
+                "standalone_final",
+            ) {
+                Ok(_) => report.passed += 1,
+                Err(error) => report
+                    .missing
+                    .push(format!("用户验收条件未满足：{error:#}")),
+            }
+        }
+        self.passed = report.passed;
+        if let Some(trace) = &config.trace {
+            trace.log(
+                "task_assessment",
+                serde_json::json!({"passed":self.passed,"required":self.required,
+                "missing":report.missing.len()}),
+            );
+        }
+        report
+    }
+
+    pub fn finish(&mut self, cancelled: bool, error: bool) {
+        self.status = match self.status {
+            _ if cancelled => Status::Cancelled,
+            Status::Running if self.passed > 0 && self.passed < self.required => Status::Partial,
+            Status::Running => Status::Failed,
+            Status::Succeeded if error || self.passed != self.required => Status::Failed,
+            other => other,
+        };
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -383,5 +483,27 @@ mod tests {
         assert_eq!(contract.assess(&h, &sandbox).passed, 2);
         std::fs::write(dir.path().join("a.txt"), "changed").unwrap();
         assert_eq!(contract.assess(&h, &sandbox).passed, 1);
+    }
+    #[test]
+    fn task_status_never_promotes_unverified_work() {
+        let mut task = Run::default();
+        task.bind(
+            0,
+            &[Message::User("创建 a.txt 和 b.txt".into())],
+            Path::new("."),
+            0,
+        );
+        task.passed = 1;
+        task.finish(false, true);
+        assert_eq!(task.status, Status::Partial);
+        task.status = Status::Succeeded;
+        task.finish(false, false);
+        assert_eq!(task.status, Status::Failed);
+        task.passed = 2;
+        task.status = Status::Succeeded;
+        task.finish(false, false);
+        assert_eq!(task.status, Status::Succeeded);
+        task.finish(true, false);
+        assert_eq!(task.status, Status::Cancelled);
     }
 }

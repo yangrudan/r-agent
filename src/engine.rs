@@ -38,6 +38,26 @@ fn select_model_config(configs: &[Config], start: usize) -> (usize, Option<std::
     }
     (start % configs.len(), earliest)
 }
+// A retry can become due between the scheduling pass and sleep_until. Dropping
+// past instants here can leave an idle queue asleep until the global deadline.
+fn retry_wake(
+    retries: impl Iterator<Item = tokio::time::Instant>,
+    has_capacity: bool,
+    deadline: tokio::time::Instant,
+) -> tokio::time::Instant {
+    if has_capacity { retries.min().unwrap_or(deadline).min(deadline) } else { deadline }
+}
+
+#[test]
+fn due_retry_wakes_idle_queue_without_spinning_at_capacity() {
+    let now = tokio::time::Instant::now();
+    let due = now - Duration::from_millis(1);
+    let deadline = now + Duration::from_secs(20);
+    assert_eq!(retry_wake([due, deadline].into_iter(), true, deadline), due);
+    assert_eq!(retry_wake([due].into_iter(), false, deadline), deadline);
+    assert_eq!(retry_wake([deadline + Duration::from_secs(1)].into_iter(), true, deadline), deadline);
+}
+
 pub(crate) fn incomplete_autopilot_result(task: &str, answer: &str, history: &[Message]) -> Option<String> {
     let text = answer.trim();
     if let Some(reason) = text.strip_prefix("AUTOPILOT_BLOCKED:") {
@@ -261,6 +281,7 @@ pub async fn run(
                                 return (
                                     node_id,
                                     agent::Outcome {
+                                        status: crate::task::Status::Failed,
                                         side_effect_started: false,
                                         retryable: false,
                                         retry_at: None,
@@ -284,7 +305,7 @@ pub async fn run(
             }
         }
         if running.is_empty() && (retry_times.is_empty() || *cancelled.borrow()) { break; }
-        let wake = retry_times.values().copied().filter(|at| *at > tokio::time::Instant::now()).min().unwrap_or(deadline).min(deadline);
+        let wake = retry_wake(retry_times.values().copied(), running.len() < configs.len(), deadline);
         let completed = tokio::select! {
             completed = running.join_next(), if !running.is_empty() => completed,
             _ = tokio::time::sleep_until(wake), if !retry_times.is_empty() && !*cancelled.borrow() => {

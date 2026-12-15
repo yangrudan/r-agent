@@ -96,6 +96,7 @@ struct PendingApproval {
 
 #[derive(Default, Clone)]
 struct Turn {
+    status: Option<crate::task::Status>,
     prompt: String,
     model: String,
     content: String,
@@ -108,10 +109,10 @@ struct Turn {
 }
 
 impl From<&Turn> for DisplayTurn {
-    fn from(t: &Turn) -> Self { Self { prompt: t.prompt.clone(), model: t.model.clone(), content: t.content.clone(), reasoning: t.reasoning.clone(), note: t.note.clone(), tool_output: t.tool_output.clone(), duration_ms: t.duration_ms } }
+    fn from(t: &Turn) -> Self { Self { status: t.status, prompt: t.prompt.clone(), model: t.model.clone(), content: t.content.clone(), reasoning: t.reasoning.clone(), note: t.note.clone(), tool_output: t.tool_output.clone(), duration_ms: t.duration_ms } }
 }
 impl From<DisplayTurn> for Turn {
-    fn from(t: DisplayTurn) -> Self { Self { prompt: t.prompt, model: t.model, content: t.content, reasoning: t.reasoning, note: t.note, tool_output: t.tool_output, started_at: None, duration_ms: t.duration_ms, markdown_cache: None } }
+    fn from(t: DisplayTurn) -> Self { Self { status: t.status, prompt: t.prompt, model: t.model, content: t.content, reasoning: t.reasoning, note: t.note, tool_output: t.tool_output, started_at: None, duration_ms: t.duration_ms, markdown_cache: None } }
 }
 
 impl Turn {
@@ -849,7 +850,10 @@ impl App {
                 self.save_session();
             }
             Update::Finished(id, outcome) if self.generation.is_some() && id == self.request_id => {
-                if let Some(turn) = self.turns.last_mut() { turn.finish(); }
+                if let Some(turn) = self.turns.last_mut() {
+                    turn.finish();
+                    turn.status = Some(outcome.status);
+                }
                 self.generation = None;
                 self.phase = None;
                 self.controls = None;
@@ -861,13 +865,13 @@ impl App {
                 }
                 self.status = if let Some(error) = outcome.error {
                     if let Some(turn) = self.turns.last_mut() {
-                        turn.note.push_str(&format!("错误：{error}\n"));
+                        turn.note.push_str(&format!("{}：{error}\n", outcome.status.label()));
                     }
-                    format!("Agent 失败：{error}")
+                    format!("{}：{error}", outcome.status.label())
                 } else if outcome.cancelled {
                     "已停止；实际工具执行记录已保留".into()
                 } else {
-                    "本轮已结束".into()
+                    outcome.status.label().into()
                 };
                 self.save_session();
                 if let Some(next) = self.queued.pop_front() {
@@ -1576,6 +1580,7 @@ R diagnose show "$case_id"
         self.scroll_back = 0;
         self.stopping = false;
         self.turns.push(Turn {
+            status: Some(crate::task::Status::Running),
             prompt: input.clone(),
             model: self.config.model.clone(),
             started_at: Some(self.run_at),

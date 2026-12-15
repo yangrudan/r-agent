@@ -16,6 +16,7 @@ pub struct ToolCall {
 pub enum Action {
     Tool(ToolCall),
     Final(String),
+    Stop(crate::task::Status, String),
 }
 
 #[derive(Debug)]
@@ -150,16 +151,19 @@ pub fn parse(response: &str) -> Result<Action> {
             Ok(Action::Tool(call))
         }
         Some("final") => {
-            if value.as_object().is_none_or(|o| o.len() != 2) {
-                bail!("final 只允许 type、content 字段");
-            }
-            Ok(Action::Final(
-                value
-                    .get("content")
-                    .and_then(Value::as_str)
-                    .context("final.content 必须是字符串")?
-                    .to_owned(),
-            ))
+            let content = value.get("content").and_then(Value::as_str)
+                .filter(|text| !text.trim().is_empty()).context("final.content 必须是非空字符串")?;
+            let fields = value.as_object().unwrap().len();
+            if fields == 2 { return Ok(Action::Final(content.into())); }
+            if fields != 3 { bail!("final 只允许 type、content 和非成功状态 status"); }
+            use crate::task::Status;
+            let stop = match value["status"].as_str() {
+                Some("blocked") => Status::Blocked,
+                Some("needs_input") => Status::NeedsInput,
+                Some("partial") => Status::Partial,
+                _ => bail!("final.status 只允许 blocked、needs_input、partial，成功交付时省略"),
+            };
+            Ok(Action::Stop(stop, content.into()))
         }
         _ => normalize_legacy_object(value).map(Action::Tool),
     }
@@ -640,7 +644,7 @@ mod tests {
                     call.arguments.is_object(),
                     "round {round}: arguments 必须是对象，输入 {text:?}"
                 ),
-                Ok(Action::Final(_)) | Err(_) => {}
+                Ok(Action::Final(_) | Action::Stop(..)) | Err(_) => {}
             }
         }
     }
@@ -686,4 +690,12 @@ fn raw_edit_preserves_latex_and_rejects_truncated_or_multiple_frames() {
     assert_eq!(call.arguments["new_text"], body);
     assert!(parse(&format!("{header}\n{body}")).is_err());
     assert!(parse(&format!("{frame}\n{frame}")).is_err());
+}
+
+#[test]
+fn only_executor_can_mark_success() {
+    assert!(parse(r#"{"type":"final","status":"succeeded","content":"ok"}"#).is_err());
+    assert!(parse(r#"{"type":"final","content":" "}"#).is_err());
+    assert!(matches!(parse(r#"{"type":"final","status":"needs_input","content":"Which path?"}"#),
+        Ok(Action::Stop(crate::task::Status::NeedsInput, _))));
 }

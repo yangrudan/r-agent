@@ -38,6 +38,8 @@ struct Request {
 }
 #[derive(Default, Serialize)]
 pub struct Execution {
+    task_passed: Option<u64>,
+    task_required: Option<u64>,
     tool_successes: usize,
     tool_failures: usize,
     parser_errors: usize,
@@ -211,8 +213,12 @@ pub fn inspect(path: &Path) -> Result<Summary> {
             }
             "run_end" if !row["workflow_id"].is_string() => {
                 group.finished = true;
+                group.task_passed = data["passed"].as_u64();
+                group.task_required = data["required"].as_u64();
                 group.status = if data["cancelled"] == true {
                     "cancelled"
+                } else if let Some(state @ ("partial" | "needs_input" | "blocked" | "failed")) = data["status"].as_str() {
+                    state
                 } else if !data["error"].is_null() {
                     "failed"
                 } else {
@@ -417,6 +423,9 @@ pub fn markdown(summary: &Summary) -> String {
             "\n工具成功 {} 次，失败 {} 次。解析或验收错误 {} 次，HTTP 错误 {} 次，模型切换 {} 次。\n",
             group.tool_successes, group.tool_failures, group.parser_errors, group.http_errors, group.failovers
         ));
+        if let (Some(passed), Some(total @ 1..)) = (group.task_passed, group.task_required) {
+            text.push_str(&format!("\n任务验收通过 {passed}/{total} 项。\n"));
+        }
         let amount = |key: &str| {
             group.usage["known_totals"][key]
                 .as_u64()
