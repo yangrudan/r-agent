@@ -594,9 +594,11 @@ impl App {
                             self.phase.unwrap_or("启动中"), self.phase_at.elapsed().as_secs_f64(),
                             self.run_at.elapsed().as_secs_f64(), self.status)
                     } else { self.status.clone() }),
-                Line::from(
-                    "左侧拖选 → 右键复制 · Ctrl+R 思考 · Shift+↑↓ 滚动 · Ctrl+C 连按两次退出",
-                )
+                Line::from(if self.generation.is_some() && !self.config.autopilot {
+                    task_progress(&self.history)
+                } else {
+                    "左侧拖选 → 右键复制 · Ctrl+R 思考 · Shift+↑↓ 滚动 · Ctrl+C 连按两次退出".into()
+                })
                 .fg(DIM_CYAN),
             ]).style(Style::new().fg(CYAN).bg(NAVY)),
             footer,
@@ -714,4 +716,36 @@ mod corgi_tests {
         terminal.draw(|frame| draw_corgi_sprite(frame, area, CorgiMotion::Replying, Duration::from_millis(320))).unwrap();
         assert_eq!(terminal.backend().buffer()[(23, 4)].symbol(), "✦");
     }
+}
+
+fn task_progress(history: &[Message]) -> String {
+    use crate::message::ToolOutcome;
+    let mut files = std::collections::HashSet::new();
+    let (mut ok, mut failed) = (0, 0);
+    let mut latest = None;
+    for m in crate::agent::task_history(history) {
+        if let Message::ToolResult { name, outcome } = m {
+            latest = Some(name.as_str());
+            match outcome {
+                ToolOutcome::Success(data) => {
+                    ok += 1;
+                    if matches!(name.as_str(), "write_file" | "edit_file") {
+                        if let Some(path) = data["path"].as_str() { files.insert(path); }
+                    }
+                }
+                ToolOutcome::Failure(_) => failed += 1,
+            }
+        }
+    }
+    format!("写入 {} 个文件 · 工具成功 {ok} 次 · 失败 {failed} 次 · 最近 {}",
+        files.len(), latest.unwrap_or("暂无工具结果"))
+}
+
+#[test]
+fn progress_counts_distinct_task_files() {
+    use crate::message::ToolOutcome;
+    let write = Message::tool_result("write_file", ToolOutcome::Success(serde_json::json!({"path":"a"})));
+    let history = [write.clone(), Message::User("新任务".into()), write.clone(), write,
+        Message::tool_result("read_file", ToolOutcome::Failure("missing".into()))];
+    assert_eq!(task_progress(&history), "写入 1 个文件 · 工具成功 2 次 · 失败 1 次 · 最近 read_file");
 }

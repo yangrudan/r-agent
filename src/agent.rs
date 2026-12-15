@@ -1878,7 +1878,7 @@ fn progress_breaks_validation_streak() {
     assert_eq!(state.validation_repairs, 0);
 }
 
-fn task_history(history: &[Message]) -> &[Message] {
+pub(crate) fn task_history(history: &[Message]) -> &[Message] {
     for (i, m) in history.iter().enumerate().rev() {
         if matches!(m, Message::User(_)) && !requires_explicit_final(&history[..=i]) {
             return &history[i..];
