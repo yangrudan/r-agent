@@ -98,9 +98,37 @@ impl Journal {
     }
 }
 
+fn unchanged(sandbox: &crate::tools::Sandbox, entry: &Entry) -> bool {
+    let path = Path::new(&entry.target);
+    let Some(relative) = path.strip_prefix(&sandbox.root).ok().and_then(Path::to_str) else {
+        return false;
+    };
+    sandbox.resolve(relative, true).is_ok_and(|resolved| resolved == path)
+        && crate::verification::file_bytes(sandbox, relative).is_ok_and(|bytes|
+            entry.after.as_ref().is_some_and(|after| after.as_bytes() == bytes))
+}
+
 pub async fn command(config: &crate::config::Config) -> Result<()> {
     let root = config.workspace.canonicalize()?;
     let journal = Journal::open(&root)?;
+    if config.changes {
+        let entries = journal.entries()?;
+        let sandbox = crate::tools::Sandbox::new(config)?;
+        for entry in entries.values().filter(|e| e.parent.is_none() && e.state == "succeeded"
+            && matches!(e.tool.as_str(), "write_file" | "edit_file")) {
+            let state = if entries.get(&format!("compensate:{}", entry.id))
+                .is_some_and(|undo| undo.state == "succeeded") {
+                "已撤销"
+            } else if unchanged(&sandbox, entry) {
+                "内容匹配"
+            } else {
+                "已变化或不可读"
+            };
+            println!("{}\t{}\t{}\t{:?}", entry.id, state,
+                if entry.existed { "修改" } else { "创建" }, entry.target);
+        }
+        return Ok(());
+    }
     if let Some(id) = &config.reconcile_operation {
         let entry = journal.reconcile_write(id, &root)?;
         println!("{} {} {}", entry.id, entry.tool, entry.state);
@@ -123,18 +151,21 @@ pub async fn command(config: &crate::config::Config) -> Result<()> {
         let after = entry.after.as_ref().context("缺少原操作内容")?;
         let path = Path::new(&entry.target);
         if !path.starts_with(&root) { bail!("路径超出工作区"); }
-        if fs::read(path)? != after.as_bytes() { bail!("文件已变化，拒绝补偿覆盖"); }
+        let sandbox = crate::tools::Sandbox::new(config)?;
+        if !unchanged(&sandbox, &entry) { bail!("文件已变化，拒绝补偿覆盖"); }
         let compensation_id = format!("compensate:{id}");
         let existing = journal.entries()?.remove(&compensation_id);
         if existing.as_ref().is_some_and(|e| e.state == "succeeded") { println!("{compensation_id} succeeded"); return Ok(()); }
         if existing.as_ref().is_some_and(|e| e.state == "unknown" || e.state == "in_flight") { bail!("补偿结果未知，先用 --reconcile-operation {compensation_id} 对账"); }
         let compensation = Entry { id: compensation_id.clone(), tool: "write_file".into(), target: entry.target.clone(), state: "in_flight".into(), detail: None, before: Some(after.clone()), after: before.cloned(), existed: true, parent: Some(id.clone()) };
         journal.append(&compensation)?;
-        let sandbox = crate::tools::Sandbox::new(config)?;
         let result = if let Some(before) = before {
             let plan = crate::tools::Plan::Write { path: path.to_path_buf(), before: Some(after.as_bytes().to_vec()), content: before.clone(), preview: String::new() };
             crate::tools::execute(plan, &sandbox).await.map(|_| ())
-        } else { crate::tools::compensate_created_file(&sandbox, path, after.as_bytes()) };
+        } else {
+            let _lock = crate::tools::mutation_lock(&root).await?;
+            crate::tools::compensate_created_file(&sandbox, path, after.as_bytes())
+        };
         journal.append(&Entry { state: if result.is_ok() { "succeeded" } else { "unknown" }.into(), detail: result.as_ref().err().map(ToString::to_string), ..compensation })?;
         result?;
         println!("{compensation_id} succeeded");
@@ -185,4 +216,23 @@ mod tests {
         assert_eq!(journal.reconcile_write(&entry.id, dir.path()).unwrap().state, "succeeded");
         assert!(journal.unresolved().unwrap().is_empty());
     }
+}
+
+#[tokio::test]
+async fn undo_protects_user_changes_and_restores_matching_content() {
+    use clap::Parser;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("doc");
+    let config = crate::config::Config::parse_from(["R", "--workspace", dir.path().to_str().unwrap(), "--undo", "1"]);
+    let journal = Journal::open(dir.path()).unwrap();
+    journal.append(&Entry { id: "1".into(), tool: "edit_file".into(),
+        target: path.display().to_string(), state: "succeeded".into(), detail: None,
+        before: Some("before".into()), after: Some("after".into()), existed: true, parent: None }).unwrap();
+    fs::write(&path, "user").unwrap();
+    assert!(command(&config).await.is_err());
+    assert_eq!(fs::read_to_string(&path).unwrap(), "user");
+    fs::write(&path, "after").unwrap();
+    command(&config).await.unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), "before");
+    assert_eq!(journal.entries().unwrap()["compensate:1"].state, "succeeded");
 }

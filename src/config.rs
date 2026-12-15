@@ -123,6 +123,9 @@ pub struct Config {
     /// 查看持久化工具操作状态并退出
     #[arg(long)]
     pub operations: bool,
+    /// 列出已记录的文件写入、撤销状态和操作 ID
+    #[arg(long)]
+    pub changes: bool,
     /// 对账一个结果未知的 write_file 操作
     #[arg(long)]
     pub reconcile_operation: Option<String>,
@@ -131,6 +134,7 @@ pub struct Config {
     pub resolve_operation: Vec<String>,
     /// 补偿已成功的 write_file 操作（恢复原文件内容）
     #[arg(long)]
+    #[arg(visible_alias = "undo")]
     pub compensate_operation: Option<String>,
     /// Agent 工作目录；写操作仅限该目录
     #[arg(long, default_value = ".")]

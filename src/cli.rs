@@ -79,6 +79,7 @@ pub async fn run() -> Result<()> {
         return Ok(());
     }
     if config.operations
+        || config.changes
         || config.reconcile_operation.is_some()
         || !config.resolve_operation.is_empty()
         || config.compensate_operation.is_some()
