@@ -29,6 +29,11 @@ impl std::error::Error for PendingToolRepair {}
 
 pub fn parse(response: &str) -> Result<Action> {
     let trimmed = response.trim();
+    if trimmed.starts_with('{') && trimmed.lines().next().is_some_and(|line|
+        line.contains("\"raw_block\"") && serde_json::from_str::<Value>(line)
+            .is_ok_and(|v| v.get("raw_block").is_some())) {
+        return file_block(trimmed);
+    }
     if trimmed.is_empty() {
         bail!("回复为空，请返回最终回答或一个工具调用");
     }
@@ -639,4 +644,46 @@ mod tests {
             }
         }
     }
+}
+// Only a complete, standalone frame becomes a normal, approval-gated tool call.
+fn file_block(source: &str) -> Result<Action> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Header {
+        #[serde(rename = "type")]
+        kind: String,
+        name: String,
+        arguments: serde_json::Map<String, Value>,
+        raw_block: bool,
+    }
+    let (line, body) = source.split_once('\n').context("缺少文件正文")?;
+    let mut header: Header = serde_json::from_str(line)?;
+    let field = match header.name.as_str() {
+        "write_file" => "content",
+        "edit_file" => "new_text",
+        _ => bail!("原文块仅用于 write_file 或 edit_file"),
+    };
+    let body = body.strip_suffix("\n<<<END_FILE>>>").context("原文块缺少结束行，请缩短分段后重试")?;
+    if !header.raw_block || header.kind != "tool_call" || header.arguments.contains_key(field)
+        || body.contains("<<<END_FILE>>>") || body.is_empty()
+    {
+        bail!("原文块格式错误或包含多个结束标记");
+    }
+    header.arguments.insert(field.into(), Value::String(body.into()));
+    Ok(Action::Tool(ToolCall {
+        kind: header.kind,
+        name: header.name,
+        arguments: Value::Object(header.arguments),
+    }))
+}
+
+#[test]
+fn raw_edit_preserves_latex_and_rejects_truncated_or_multiple_frames() {
+    let header = r#"{"type":"tool_call","name":"edit_file","arguments":{"path":"a","old_text":"TODO"},"raw_block":true}"#;
+    let body = "\\sqrt{x}\n\"quoted\"\n";
+    let frame = format!("{header}\n{body}\n<<<END_FILE>>>");
+    let Action::Tool(call) = parse(&frame).unwrap() else { panic!() };
+    assert_eq!(call.arguments["new_text"], body);
+    assert!(parse(&format!("{header}\n{body}")).is_err());
+    assert!(parse(&format!("{frame}\n{frame}")).is_err());
 }

@@ -89,6 +89,7 @@ list_dir: {"path":"."}，列出目录。
 grep_search: {"pattern":"Rust正则表达式","path":"."}，在文件或目录搜索；结果受限，缩小范围后可重试。
 write_file: {"path":"路径","content":"完整的新UTF-8内容"}，创建或替换整份文件。父目录必须已存在；若工具报告父目录不存在，先单独调用 execute_shell 创建目录，再重新调用 write_file。
 生成长文件时，先用 write_file 写入可运行骨架和唯一占位标记，再用 edit_file 分段替换标记；每次调用保持简短，避免整份大文件的工具 JSON 被模型输出上限截断。
+含大量反斜线或引号时可改用原文块。首行单独写 {"type":"tool_call","name":"edit_file","arguments":{"path":"路径","old_text":"唯一标记"},"raw_block":true}，第二行起直接输出未转义的 new_text，最后另起一行写 <<<END_FILE>>> 后立即停止。末尾分隔换行不计入正文。write_file 同理，arguments 只填 path。正文含结束标记时用普通 JSON。
 edit_file: {"path":"路径","old_text":"文件里唯一的原文片段","new_text":"替换内容"}，对已有文件做一次精确替换；长文件分步编辑时使用。若原文不存在或出现多次，先读取最新文件并提供更长的唯一片段。文件操作都要展示 Diff，由客户端处理审批；AUTO 模式自动批准普通操作。工具返回的 content_verified 只表示落盘字节一致，runtime_verified=false 表示尚未运行验证。不要把占位稿或未验证的程序称为可用成品。不要先用文字承诺写入或要求用户输入 y。不要擅自更改无关文件。
 execute_shell: {"command":"Shell命令","timeout_secs":300}，需人工审批，在 Bubblewrap 沙箱中运行，stdout/stderr 会实时展示；程序自身需及时刷新输出缓冲（Python 可用 -u）。默认最多300秒，可指定1-1800秒；长任务应在前台执行并设置足够的 timeout_secs，以便工具返回真实结果。可读取宿主文件并使用网络，仅工作区可写。禁止 sudo、doas、rm、rmdir、unlink。沙箱不可用时不得绕过限制或换其他工具执行代码。
 网络策略按工具分别生效：http_get 的域名白名单只限制 http_get，不是所有工具的全局网络白名单。execute_shell 可在 Bubblewrap 沙箱中使用宿主网络，git clone / git ls-remote 不受 http_get 域名列表约束，但必须经过客户端按当前 MANUAL/AUTO/Autopilot 模式处理审批，并遵守工作区写入边界。用户已要求获取或分析远程仓库时，可以直接请求 execute_shell 执行相应 Git 命令；不要仅凭 http_get 的白名单错误就声称 git clone 无法联网，也不要声称未执行的命令已经失败。不要要求用户先自行克隆才能继续可执行的工作。
