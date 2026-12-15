@@ -171,6 +171,20 @@ fn request_messages(
                 continue;
             }
         }
+        if index + 4 < history.len() {
+            if let (Message::Assistant(text), Some(Message::ToolResult {
+                name, outcome: ToolOutcome::Success(data)
+            })) = (original, history.get(index + 1)) {
+                if text.len() > 4096 && matches!(name.as_str(), "write_file" | "edit_file")
+                    && data["content_verified"] == true
+                {
+                    messages.push(Message::Assistant(format!(
+                        "[已执行 {name}，正文已归档。路径和摘要见下一条工具结果，按需读取当前文件。]"
+                    )));
+                    continue;
+                }
+            }
+        }
         let mut message = original.clone();
         if (recovery > 0 || excerpt_older) && Some(index) != last_observation {
             if let Message::ToolResult {
@@ -2051,4 +2065,21 @@ fn replay_transformer_delivery_observations() {
         history.push(Message::tool_result(name, outcome));
     }
     panic!("missing recorded final");
+}
+
+#[test]
+fn archive_only_old_successful_write_payloads() {
+    use clap::Parser;
+    let config = Config::parse_from(["R"]);
+    let sandbox = Sandbox::new(&config).unwrap();
+    let mut h = vec![Message::User("goal".into())];
+    for _ in 0..3 {
+        h.push(Message::Assistant("payload".repeat(2000)));
+        h.push(Message::tool_result("edit_file", ToolOutcome::Success(
+            json!({"content_verified":true,"path":"a.md"}))));
+    }
+    let wire = request_messages(&config, &sandbox, &h, 0, false);
+    assert!(wire[2]["content"].as_str().unwrap().contains("已归档"));
+    assert_eq!(wire[6]["content"], h[5].content());
+    assert_eq!(h[1].content().len(), 14000);
 }
