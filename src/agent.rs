@@ -948,7 +948,10 @@ async fn inner(
                 Control::Approve { .. } => {}
             }
         }
-        let resolved = api::resolve_models(config).await?;
+        let mut resolved = api::resolve_models(config).await?;
+        if config.model == "auto" && config.discover_fallbacks {
+            route_task(&mut resolved, task_history(history))?;
+        }
         let config = &resolved;
         config.budget.check(config.max_total_tokens)?;
         emit(Event::Phase("构建模型请求"));
@@ -2105,4 +2108,36 @@ fn repeated_artifacts_do_not_reset_stale_reads() {
     assert!(!o.observe("write_file", "rewrite", &b));
     assert_eq!(o.stale, 2);
     assert!(o.observe("read_file", "read", &json!("changed")));
+}
+
+// Only reorder the discovered catalog. Explicit models and fallback lists win.
+fn route_task(config: &mut Config, history: &[Message]) -> Result<()> {
+    let Some(Message::User(goal)) = history.first() else { return Ok(()) };
+    let goal = goal.to_lowercase();
+    if !["推导", "根因", "架构设计", "代码审查", "证明", "root cause", "prove ", "derive "]
+        .iter().any(|term| goal.contains(term)) {
+        return Ok(());
+    }
+    let pool = config.model_pool()?;
+    let mut models = config.models_in_priority()?;
+    if let Some(index) = models.iter().position(|id| {
+        let name = id.to_lowercase();
+        (name.contains("reasoner") || name.contains("thinking")) && pool.model_available(id)
+    }) {
+        config.model = models.remove(index);
+        config.fallback_models = models;
+    }
+    Ok(())
+}
+
+#[test]
+fn route_reasoning_tasks_without_losing_fallbacks() {
+    use clap::Parser;
+    let mut config = Config::parse_from(["R", "--model", "fast-flash"]);
+    config.fallback_models = vec!["test-thinking".into()];
+    route_task(&mut config, &[Message::User("列出文件".into())]).unwrap();
+    assert_eq!(config.model, "fast-flash");
+    route_task(&mut config, &[Message::User("推导注意力公式".into())]).unwrap();
+    assert_eq!(config.model, "test-thinking");
+    assert_eq!(config.fallback_models, ["fast-flash"]);
 }
