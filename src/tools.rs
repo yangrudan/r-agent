@@ -757,7 +757,7 @@ pub async fn execute_streaming(
             if observed != content.as_bytes() {
                 bail!("写入后读取的文件内容与提交内容不一致；结果需要对账");
             }
-            Ok(json!({"path":path,"written_bytes":content.len(),"content_verified":true,"runtime_verified":false}))
+            Ok(json!({"path":path,"written_bytes":content.len(),"content_sha256":format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(&observed)),"content_verified":true,"runtime_verified":false}))
         }
         Plan::Shell { root, command, timeout_secs, .. } => {
             let inputs = crate::verification::command_inputs(&sandbox.verification_checks, &command);

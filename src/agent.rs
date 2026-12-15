@@ -1124,6 +1124,7 @@ async fn inner(
                     return Err(anyhow::anyhow!("回复只预告了下一步工具操作，当前任务尚未完成。请直接输出一个对应的工具调用；若确实需要用户提供缺失信息，请提出具体问题"));
                 }
                 if requires_explicit_final(history)
+                    && !verified_delivery(answer, history, sandbox)
                     && !serde_json::from_str::<Value>(&response).is_ok_and(|value| value["type"] == "final")
                 {
                     bail!("续接回合需要一个工具调用或明确的 JSON final。请继续执行；只有可以交付、需要用户输入或遇到具体阻塞时才用 final 结束");
@@ -1842,4 +1843,50 @@ fn progress_breaks_validation_streak() {
     state.validation_repairs = 2;
     state.on_tool_steer();
     assert_eq!(state.validation_repairs, 0);
+}
+
+fn verified_delivery(answer: &str, history: &[Message], sandbox: &Sandbox) -> bool {
+    if !["已完成", "已生成", "已保存", "已写入", "Completed ", "Saved "]
+        .iter().any(|prefix| answer.trim_start().starts_with(prefix))
+        || ["尚未完成", "还需", "接下来", "下一步我", "准备继续"].iter().any(|s| answer.contains(s))
+    {
+        return false;
+    }
+    for message in history.iter().rev().take_while(|m| !matches!(m, Message::User(_))) {
+        let Message::ToolResult { name, outcome } = message else { continue };
+        let ToolOutcome::Success(data) = outcome else { return false };
+        if !matches!(name.as_str(), "write_file" | "edit_file") { continue; }
+        let Some(path) = data["path"].as_str() else { return false };
+        let relative = std::path::Path::new(path).strip_prefix(&sandbox.root)
+            .ok().and_then(|p| p.to_str()).unwrap_or(path);
+        if data["content_verified"] != true || !answer.split(|c: char|
+            !c.is_alphanumeric() && !"/._-".contains(c)).any(|s| s == relative || s == path)
+        {
+            return false;
+        }
+        return crate::verification::file_bytes(sandbox, relative).is_ok_and(|bytes| {
+            !bytes.is_empty() && data["content_sha256"] ==
+                format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(bytes))
+        });
+    }
+    false
+}
+
+#[test]
+fn prose_delivery_needs_current_matching_artifact() {
+    use clap::Parser;
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = Config::parse_from(["R"]);
+    config.workspace = dir.path().into();
+    let sandbox = Sandbox::new(&config).unwrap();
+    let path = dir.path().join("doc.md");
+    std::fs::write(&path, "one").unwrap();
+    let history = [Message::ToolResult { name: "edit_file".into(), outcome: ToolOutcome::Success(
+        json!({"path":path,"content_verified":true,"content_sha256":
+            format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(b"one"))})) }];
+    assert!(verified_delivery("已完成 [doc.md](doc.md)", &history, &sandbox));
+    assert!(!verified_delivery("正在处理 doc.md", &history, &sandbox));
+    assert!(!verified_delivery("已完成 otherdoc.md", &history, &sandbox));
+    std::fs::write(path, "two").unwrap();
+    assert!(!verified_delivery("已完成 doc.md", &history, &sandbox));
 }

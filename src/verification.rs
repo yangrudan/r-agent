@@ -69,7 +69,7 @@ pub type Fingerprints = BTreeMap<String, String>;
 #[serde(deny_unknown_fields)]
 pub struct Receipt { pub checks: Vec<Check>, pub fingerprints: Fingerprints, pub strict_fingerprints: Fingerprints }
 
-fn file_bytes(sandbox: &Sandbox, path: &str) -> Result<Vec<u8>> {
+pub(crate) fn file_bytes(sandbox: &Sandbox, path: &str) -> Result<Vec<u8>> {
     relative_path(path)?;
     let logical = path;
     let path = sandbox.resolve(path, false)?;
