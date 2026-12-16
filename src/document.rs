@@ -30,7 +30,11 @@ pub fn infer(text: &str) -> Option<Goal> {
     static COUNT: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"(?i)([0-9]+)\s*(?:页|张幻灯片|slides?\b)").unwrap());
     let lower = text.to_lowercase();
-    let action = ACTION.find(&lower)?;
+    // Avoid treating a quoted operation in documentation as an instruction.
+    static QUOTED: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"`[^`]*`|"[^"]*"|“[^”]*”|「[^」]*」"#).unwrap());
+    let plain = QUOTED.replace_all(&lower, |c: &regex::Captures| " ".repeat(c[0].len()));
+    let action = ACTION.find(&plain)?;
     if lower[..action.start()].contains("不要") || lower[..action.start()].contains("无需") {
         return None;
     }
@@ -62,6 +66,9 @@ pub fn infer(text: &str) -> Option<Goal> {
         "ppt提纲",
         "pdf解析器",
         "pptx generator",
+        "pptx 文件的脚本",
+        "ppt的代码",
+        "ppt 的代码",
         "ppt outline",
     ]
     .iter()
@@ -91,12 +98,25 @@ pub fn infer(text: &str) -> Option<Goal> {
     } else {
         return None;
     };
-    let path = NAME
-        .captures_iter(text)
-        .filter_map(|m| m.get(1))
-        .map(|m| m.as_str())
-        .find(|p| p.to_lowercase().ends_with(ext))
-        .map(str::to_owned);
+    let quoted = QUOTED
+        .find_iter(text)
+        .filter_map(|m| {
+            let mut chars = m.as_str().chars();
+            chars.next()?;
+            chars.next_back()?;
+            let path = chars.as_str();
+            path.to_lowercase()
+                .ends_with(&format!(".{ext}"))
+                .then(|| path.to_owned())
+        })
+        .next();
+    let path = quoted.or_else(|| {
+        NAME.captures_iter(text)
+            .filter_map(|m| m.get(1))
+            .map(|m| m.as_str())
+            .find(|p| p.to_lowercase().ends_with(ext))
+            .map(str::to_owned)
+    });
     let count = if ext == "pptx" {
         COUNT.captures(text).and_then(|c| c[1].parse().ok())
     } else {
@@ -195,6 +215,22 @@ impl Draft {
             self.pages.len(),
             self.outline.as_ref().map_or(0, |o| o.sections.len())
         )
+    }
+    // Only advance immediately after a confirmed batch, or a fresh explicit
+    // continuation. A refusal never schedules another approval on its own.
+    pub fn ready_to_export(history: &[Message]) -> bool {
+        let advance = match history.last() {
+            Some(Message::ToolResult {
+                name,
+                outcome: ToolOutcome::Success(_),
+            }) => name == "document_section",
+            Some(Message::User(text)) => matches!(
+                text.trim(),
+                "继续" | "请继续" | "继续做" | "接着做" | "continue"
+            ),
+            _ => false,
+        };
+        advance && !history.iter().any(|m|matches!(m,Message::ToolResult{name,outcome:ToolOutcome::Success(_)} if name=="document_export")) && Self::restore(history).complete()
     }
     pub fn complete(&self) -> bool {
         self.outline
@@ -383,12 +419,17 @@ mod tests {
             "如何生成 PDF？",
             "制作一个PPT大纲",
             "生成一个文本文件",
+            "“制作 PPT”这句话是什么意思",
         ] {
             assert!(infer(request).is_none(), "{request}");
         }
         let g = infer("请生成 8 页演示文稿，保存为 report.pptx").unwrap();
         assert_eq!(g.path.as_deref(), Some("report.pptx"));
         assert_eq!(g.count, Some(8));
+        assert_eq!(
+            infer("请生成 `季度 总结.pptx`").unwrap().path.as_deref(),
+            Some("季度 总结.pptx")
+        );
     }
     #[test]
     fn rejects_invalid_batches_and_protected_destinations() {

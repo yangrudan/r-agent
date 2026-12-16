@@ -71,6 +71,7 @@ def test(binary, root, server, export):
     )
     w = run("resume", "继续", [second, save], "blocked", resume=True)
     assert not (w / "result.pptx").exists()
+    assert len(server.requests) == 1, "export must not need a completion request"
     if export:
         for ext, prompt in [
             ("pptx", "继续"),
@@ -88,6 +89,9 @@ def test(binary, root, server, export):
                 "succeeded",
                 resume=resume,
                 approve=True,
+            )
+            assert len(server.requests) == (0 if resume else 3), (
+                "unexpected generation at export"
             )
             file = w / ("result." + ext)
             assert file.read_bytes().startswith(b"%PDF" if ext == "pdf" else b"PK")

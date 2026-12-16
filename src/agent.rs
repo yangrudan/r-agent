@@ -988,13 +988,14 @@ async fn inner(
                     "commands":run.contract.commands.len(),"policy":config.node_checks.len()}));
             }
         }
-        let mut resolved = api::resolve_models(config).await?;
-        if config.model == "auto" && config.discover_fallbacks {
+        let export_ready = run.contract.document.is_some() && crate::document::Draft::ready_to_export(task);
+        let mut resolved = if export_ready { config.clone() } else { api::resolve_models(config).await? };
+        if !export_ready && config.model == "auto" && config.discover_fallbacks {
             route_task(&mut resolved, task_history(history))?;
         }
         let config = &resolved;
         config.budget.check(config.max_total_tokens)?;
-        emit(Event::Phase("构建模型请求"));
+        emit(Event::Phase(if export_ready { "检查文档草稿" } else { "构建模型请求" }));
         let mut request_config = config.clone();
         if state.protocol_fallback {
             request_config.model = state.recovery_model.clone().or_else(|| protocol_fallback_model(config)).expect("恢复必须已选择备用模型");
@@ -1033,11 +1034,11 @@ async fn inner(
         }
         let context_bytes = serde_json::to_vec(&messages)?.len();
         emit(Event::Reset);
-        emit(Event::Status(format!(
-            "决策 {step}/{} · 等待模型 {} 响应",
-            config.max_steps,
-            request_config.model
-        )));
+        emit(Event::Status(if export_ready {
+            "文档内容已齐，准备导出并校验".into()
+        } else {
+            format!("决策 {step}/{} · 等待模型 {} 响应", config.max_steps, request_config.model)
+        }));
         emit(Event::Context(crate::usage::ContextInfo {
             step,
             bytes: context_bytes,
@@ -1058,7 +1059,15 @@ async fn inner(
         request_config.trace_execution=json!({"protocol_repairs":state.repairs,"generation_retries":state.inference_retries,"recovery_attempts":recovery_budget.attempts,"source_required":source_required,"review_dimension":config.review.as_ref().map(|r|r.dimension),"must_retry_tool":state.must_retry_tool});
         let request_started = std::time::Instant::now();
         let mut abnormal = false;
-        let result = {
+        let result = if export_ready {
+            // Use the normal validation, approval and journal path, including
+            // cancellation checks, but do not spend another model request.
+            if let Some(t)=&config.trace { t.log("document_ready",json!({"action":"request_export_approval"})); }
+            Wait::Done(Ok(api::StreamReport {
+                tool_call:Some(parser::ToolCall{kind:"tool_call".into(),name:"document_export".into(),arguments:json!({})}),
+                ..Default::default()
+            }))
+        } else {
             let (content_progress, mut content_rx) = watch::channel(tokio::time::Instant::now());
             let request = api::stream(&request_config, &messages, |delta| {
                 if matches!(&delta, Delta::Content(text) | Delta::Reasoning(text) if !text.is_empty()) {
@@ -1563,11 +1572,19 @@ async fn inner(
                     &call.name, &response, result.as_ref().unwrap(),
                 );
                 record_tool(history, &response, &call.name, result, emit);
+                if export_ready && !tool_progress {
+                    run.status = Status::Blocked;
+                    let reason = match history.last() {
+                        Some(Message::ToolResult { outcome: ToolOutcome::Failure(reason), .. }) => reason.as_str(),
+                        _ => "导出没有返回可验证的文件",
+                    };
+                    bail!("文档草稿已保留，导出受阻：{reason}");
+                }
                 if tool_progress && call.name.starts_with("document_") {
                     let task=task_history(history);
                     if call.name=="document_export" {
                         if let Some(Message::ToolResult{outcome:ToolOutcome::Success(data),..})=task.last() {
-                            if run.required == 1 && run.assess(task,sandbox,config).missing.is_empty() {
+                            if run.required == 1 && !source_required && run.assess(task,sandbox,config).missing.is_empty() {
                                 let check=data["rendered_pages"].as_u64().map(|n|format!("已验证 PDF 文本（{n} 页）")).unwrap_or_else(||"已重新打开并核对内容，未验证渲染效果".to_owned());
                                 let answer=format!("已导出 {}，共 {} 节。{check}。",data["path"].as_str().unwrap_or_default(),data["sections"]);
                                 run.status=Status::Succeeded;
