@@ -166,6 +166,10 @@ impl Decoder {
                 self.text(text, &mut out);
                 break;
             };
+            // An inline code example can contain the first marker in a stream.
+            if self.channel == Channel::Undecided && self.literal.literal_after(&self.pending[..index]) {
+                self.channel = Channel::Response;
+            }
             if self.channel == Channel::Response
                 && (self.literal.literal_after(&self.pending[..index])
                     || (!self.active

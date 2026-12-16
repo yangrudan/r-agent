@@ -28,7 +28,25 @@ impl std::fmt::Display for PendingToolRepair {
 }
 impl std::error::Error for PendingToolRepair {}
 
+// An orphan closing tag can arrive after the streaming decoder has already
+// emitted prose. Resolve it once the full candidate is available, before the
+// prose-length shortcut. Never split a framed payload or a quoted example.
+fn visible_candidate(response: &str) -> Result<&str> {
+    let Some((prefix, tail)) = response.split_once("</think>") else { return Ok(response) };
+    if response.trim_start().starts_with(['{', '[', '`', '"'])
+        || prefix.contains("<think>") || prefix.matches('`').count() % 2 != 0
+        || prefix.ends_with(['"', '\'', '“']) || explanatory(prefix)
+        || prefix.contains("标签") || prefix.contains("标记") {
+        return Ok(response);
+    }
+    if tail.contains("</think>") || prefix.contains("\"tool_call\"") || prefix.contains("<tool_call>") || prefix.contains("<｜DSML｜") {
+        bail!("思考通道与工具协议混杂，请重新生成单一答案或调用");
+    }
+    Ok(tail.trim_start())
+}
+
 pub fn parse(response: &str) -> Result<Action> {
+    let response = visible_candidate(response)?;
     let trimmed = response.trim();
     if trimmed.starts_with('{') && trimmed.lines().next().is_some_and(|line|
         line.contains("\"raw_block\"") && serde_json::from_str::<Value>(line)
@@ -698,4 +716,13 @@ fn only_executor_can_mark_success() {
     assert!(parse(r#"{"type":"final","content":" "}"#).is_err());
     assert!(matches!(parse(r#"{"type":"final","status":"needs_input","content":"Which path?"}"#),
         Ok(Action::Stop(crate::task::Status::NeedsInput, _))));
+}
+
+#[test]
+fn orphan_think_boundary_precedes_prose_shortcut() {
+    let text = format!("{}。</think>DONE", "Z".repeat(200));
+    assert!(matches!(parse(&text).unwrap(), Action::Final(s) if s == "DONE"));
+    let doc = "说明 `</think>` 的用途";
+    assert!(matches!(parse(doc).unwrap(), Action::Final(s) if s == doc));
+    assert!(parse("a</think>b</think>c").is_err());
 }
