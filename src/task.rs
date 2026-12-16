@@ -10,6 +10,7 @@ use std::{
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Contract {
+    pub document: Option<crate::document::Goal>,
     pub reads: BTreeSet<String>,
     pub exact_copy: Option<(String, String)>,
     // None means no literal content was specified, not that the file is optional.
@@ -122,6 +123,18 @@ impl Contract {
                 contract.add_instruction(goal, root);
             }
         }
+        if let Some(doc) = &mut contract.document {
+            if doc.path.is_none() {
+                doc.path = contract
+                    .files
+                    .keys()
+                    .find(|p| p.to_lowercase().ends_with(&format!(".{}", doc.extension)))
+                    .cloned();
+            }
+            if let Some(path) = &doc.path {
+                contract.files.remove(path);
+            }
+        }
         contract
     }
 
@@ -130,6 +143,9 @@ impl Contract {
             .split("\n\n以下是客户端实际读取的本地文件")
             .next()
             .unwrap_or_default();
+        if let Some(doc) = crate::document::infer(goal) {
+            self.document = Some(doc);
+        }
         let masked = QUOTED.replace_all(goal, |c: &regex::Captures| " ".repeat(c[0].len()));
         let mut offset = 0;
         for part in masked.split_inclusive(['。', '；', ';', '\n']) {
@@ -317,7 +333,8 @@ impl Contract {
     }
 
     pub fn len(&self) -> usize {
-        self.reads.len()
+        usize::from(self.document.is_some())
+            + self.reads.len()
             + self.files.len()
             + self.commands.len()
             + usize::from(self.run_script.is_some())
@@ -383,6 +400,16 @@ impl Contract {
         use crate::message::ToolOutcome;
         use sha2::{Digest, Sha256};
         let mut result = Assessment::default();
+        if let Some(doc) = &self.document {
+            if doc.verified(sandbox, task) {
+                result.passed += 1;
+            } else {
+                result.missing.push(format!(
+                    "缺少已导出且仍有效的 .{} 文件，需完成 document_export",
+                    doc.extension
+                ));
+            }
+        }
         for path in &self.reads {
             let check = verification::Check::Read { path: path.clone() };
             // For a read followed by an edit, the original lines are no longer

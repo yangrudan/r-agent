@@ -333,6 +333,8 @@ impl Plan {
 
 pub fn validate(call: &ToolCall) -> Result<()> {
     match call.name.as_str() {
+        "document_outline" | "document_section" | "document_export" => crate::document::validate(call)?,
+
         "submit_review" => {
             crate::review::submission(&call.arguments)?;
         }

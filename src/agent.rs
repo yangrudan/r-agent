@@ -388,7 +388,7 @@ fn unsupported_save_claim(answer: &str, history: &[Message]) -> bool {
     }).take(6).any(|text| ["存", "写入", "创建文件", "生成文件"].iter().any(|word| text.contains(word)));
     if !requested_write && !promises_write { return false; }
     !task_history(history).iter().rev()
-        .any(|message| matches!(message, Message::ToolResult { name, outcome: ToolOutcome::Success(_) } if matches!(name.as_str(), "write_file" | "edit_file" | "submit_review")))
+        .any(|message| matches!(message, Message::ToolResult { name, outcome: ToolOutcome::Success(_) } if matches!(name.as_str(), "write_file" | "edit_file" | "submit_review" | "document_export")))
 }
 
 fn unsupported_runtime_claim(answer: &str, history: &[Message]) -> bool {
@@ -409,7 +409,7 @@ fn unsupported_runtime_claim(answer: &str, history: &[Message]) -> bool {
     let turn_start = history.len() - task_history(history).len();
     let Some(write_index) = (turn_start..history.len()).rev().find(|&index| matches!(
         &history[index], Message::ToolResult { name, outcome: ToolOutcome::Success(_) }
-            if matches!(name.as_str(), "write_file" | "edit_file" | "submit_review")
+            if matches!(name.as_str(), "write_file" | "edit_file" | "submit_review" | "document_export")
     )) else { return false; };
     !history[write_index + 1..].iter().rev().find_map(|m| match m {
         Message::ToolResult { name, outcome } if name == "execute_shell" =>
@@ -1011,6 +1011,9 @@ async fn inner(
         if !config.autopilot && run.required > 0 {
             if let Some(Value::String(system)) = messages[0].get_mut("content") {
                 system.push_str(&format!("\n本任务需核实 {} 个目标文件和 {} 条命令。文件用 write_file/edit_file 写入，命令逐条按原文执行。不得编造结果。", run.contract.files.len(), run.contract.commands.len()));
+                if let Some(goal) = &run.contract.document {
+                    system.push_str(&crate::document::Draft::restore(task_history(history)).prompt(goal));
+                }
                 if !run.contract.reads.is_empty() {
                     system.push_str(&format!("需要用 read_file 读取以下文件：{}。", serde_json::to_string(&run.contract.reads)?));
                 }
@@ -1366,11 +1369,15 @@ async fn inner(
                 emit(Event::Status(format!("工具 {label} · 校验与准备")));
                 let owned_sandbox = sandbox.clone();
                 let owned_call = call.clone();
+                let document = run.contract.document.clone().map(|g|(g, crate::document::Draft::restore(task_history(history))));
                 let prepared = {
                     let trace = config.trace.as_ref().map(crate::trace::Trace::snapshot);
                     let preparation = async move {
                         let plan = tokio::task::spawn_blocking(move || {
-                            tools::prepare(&owned_sandbox, &owned_call)
+                            if owned_call.name.starts_with("document_") {
+                                let (goal, draft)=document.context("仅当前用户明确要求制作文档时可用")?;
+                                draft.prepare(&goal,&owned_sandbox,&owned_call)
+                            } else { tools::prepare(&owned_sandbox, &owned_call) }
                         })
                         .await
                         .context("工具准备任务失败")??;
@@ -1545,6 +1552,9 @@ async fn inner(
                         }
                     }
                 };
+                let result = if call.name == "document_export" {
+                    result.and_then(|value| crate::document::Draft::restore(task_history(history)).receipt(sandbox,value))
+                } else { result };
                 let tool_progress = result.as_ref().is_ok_and(|value| {
                     call.name != "execute_shell"
                         || value.get("exit_code").and_then(Value::as_i64) == Some(0)
@@ -1553,6 +1563,24 @@ async fn inner(
                     &call.name, &response, result.as_ref().unwrap(),
                 );
                 record_tool(history, &response, &call.name, result, emit);
+                if tool_progress && call.name.starts_with("document_") {
+                    let task=task_history(history);
+                    if call.name=="document_export" {
+                        if let Some(Message::ToolResult{outcome:ToolOutcome::Success(data),..})=task.last() {
+                            if run.required == 1 && run.assess(task,sandbox,config).missing.is_empty() {
+                                let check=data["rendered_pages"].as_u64().map(|n|format!("已验证 PDF 文本（{n} 页）")).unwrap_or_else(||"已重新打开并核对内容，未验证渲染效果".to_owned());
+                                let answer=format!("已导出 {}，共 {} 节。{check}。",data["path"].as_str().unwrap_or_default(),data["sections"]);
+                                run.status=Status::Succeeded;
+                                emit(Event::Content(answer.clone()));
+                                history.push(Message::Assistant(answer));
+                                checkpoint(history, emit);
+                                return Ok(());
+                            }
+                        }
+                    } else if let Some(goal)=&run.contract.document {
+                        emit(Event::Status(crate::document::Draft::restore(task).progress(goal)));
+                    }
+                }
                 if state.observations.stale >= 4 {
                     bail!("连续 4 次工具调用重复已有结果，没有新进展，已停止循环");
                 }
@@ -2076,7 +2104,7 @@ struct Observations {
 impl Observations {
     fn observe(&mut self, name: &str, request: &str, result: &Value) -> bool {
         use sha2::{Digest, Sha256};
-        if matches!(name, "write_file" | "edit_file" | "submit_review") {
+        if matches!(name, "write_file" | "edit_file" | "submit_review" | "document_export") {
             if let (Some(path), Some(digest)) =
                 (result["path"].as_str(), result["content_sha256"].as_str())
             {
