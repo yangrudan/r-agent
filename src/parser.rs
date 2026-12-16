@@ -315,10 +315,10 @@ fn normalize_legacy_object(value: Value) -> Result<ToolCall> {
 /// No DSML path can bypass tool schemas, serial scheduling, permissions or approval.
 fn parse_dsml(response: &str) -> Result<Action> {
     static TAG: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"<(/?)｜DSML｜\s*(calls|tool_calls|_call|invoke|parameter)([^>]*)>").unwrap()
+        regex::Regex::new(r"<(/?)｜DSML｜\s*(calls|tool_calls|_call|invoke|parameter)\b").unwrap()
     });
     let normalized = TAG
-        .replace_all(response, "<$1｜DSML｜$2$3>")
+        .replace_all(response, "<$1｜DSML｜$2")
         .replace("｜tool_calls>", "｜calls>")
         .replace("｜_call>", "｜calls>");
     // Some gateways omit the outer calls tag but still return one complete
@@ -382,6 +382,22 @@ fn parse_dsml(response: &str) -> Result<Action> {
         let parameter = rest
             .strip_prefix("<｜DSML｜parameter ")
             .context("DSML parameter 格式无效或包含嵌套调用")?;
+        // Some DeepSeek responses encode only the shell timeout as
+        // name="timeout_secs":120 followed immediately by the closing tag.
+        // Consume a complete numeric field, never repair the command body.
+        if name == "execute_shell" {
+            if let Some(raw) = parameter.strip_prefix(r#"name="timeout_secs":"#) {
+                let (number, remaining) = raw.split_once("</｜DSML｜parameter>")
+                    .context("DSML timeout_secs 缺少结束标签")?;
+                let seconds = serde_json::from_str::<u64>(number)
+                    .context("DSML timeout_secs 必须是非负整数")?;
+                if arguments.insert("timeout_secs".into(), Value::from(seconds)).is_some() {
+                    bail!("DSML 参数重复，拒绝执行");
+                }
+                rest = remaining.trim();
+                continue;
+            }
+        }
         let (attributes, content) = parameter.split_once('>').context("DSML parameter 未闭合")?;
         let attrs = ATTR
             .captures(attributes)
@@ -725,4 +741,18 @@ fn orphan_think_boundary_precedes_prose_shortcut() {
     let doc = "说明 `</think>` 的用途";
     assert!(matches!(parse(doc).unwrap(), Action::Final(s) if s == doc));
     assert!(parse("a</think>b</think>c").is_err());
+}
+
+#[test]
+fn dsml_shell_numeric_timeout_still_requires_schema_validation() {
+    let sample = r#"<｜DSML｜ calls><｜DSML｜ invoke name="execute_shell"><｜DSML｜ parameter name="command" string="true">printf ok</｜DSML｜ parameter><｜DSML｜ parameter name="timeout_secs":120</｜DSML｜ parameter></｜DSML｜ invoke></｜DSML｜ calls>"#;
+    let Action::Tool(call) = parse(sample).unwrap() else { panic!() };
+    assert_eq!(call.arguments, serde_json::json!({"command":"printf ok","timeout_secs":120}));
+    crate::tools::validate(&call).unwrap();
+    for bad in ["-2", "1.5", "120 extra", "120</｜DSML｜ parameter><｜DSML｜ parameter name=\"timeout_secs\":3"] {
+        assert!(parse(&sample.replace(":120", &format!(":{bad}"))).is_err());
+    }
+    if let Ok(Action::Tool(call)) = parse(&sample.replace(":120",":999999")) {
+        assert!(crate::tools::validate(&call).is_err());
+    }
 }
