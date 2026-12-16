@@ -70,6 +70,7 @@ pub struct Outcome {
     pub status: Status,
     pub side_effect_started: bool,
     pub retryable: bool,
+    pub cooldown_only: bool,
     pub retry_at: Option<std::time::Instant>,
     pub history: Vec<Message>,
     pub error: Option<String>,
@@ -567,6 +568,7 @@ pub async fn run(
                 status: Status::Failed,
                 side_effect_started: false,
                 retryable: false,
+                cooldown_only: false,
                 retry_at: None,
                 history,
                 error: Some(format!("{error:#}")),
@@ -734,6 +736,7 @@ pub async fn run(
     };
     let mut retryable = true;
     let mut retry_at = None;
+    let mut cooldown_only = false;
     let mut error = match tokio::time::timeout_at(
         deadline,
         until_idle(
@@ -747,6 +750,7 @@ pub async fn run(
         Ok(Some(Ok(()))) => None,
         Ok(Some(Err(error))) => {
             retryable = error.downcast_ref::<crate::recovery::Stop>().is_none();
+            cooldown_only = error.downcast_ref::<crate::pool::Unavailable>().is_some_and(|e| e.not_sent);
             retry_at = error.downcast_ref::<crate::pool::Unavailable>().map(|e| e.retry_at);
             Some(format!("{error:#}"))
         }
@@ -820,6 +824,7 @@ pub async fn run(
         status: run.status,
         side_effect_started,
         retryable,
+        cooldown_only,
         retry_at,
         history,
         error,

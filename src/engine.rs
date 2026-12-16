@@ -153,6 +153,7 @@ pub async fn run(
         .map(|(id, entry)| (id.clone(), if entry.state == "succeeded" { Ok(()) } else { Err(entry.result.clone().unwrap_or_default()) }))
         .collect();
     let mut started = HashSet::new();
+    let mut retried = std::collections::HashSet::new();
     let mut attempts: HashMap<String, u8> = HashMap::new();
     let mut running = tokio::task::JoinSet::new();
     let mut next_model = 0usize;
@@ -216,7 +217,7 @@ pub async fn run(
                 config.derived_input = true;
                 next_model = index + 1;
                 let node_id = node.id.clone();
-                let count = attempts.entry(node_id.clone()).or_insert(0); *count += 1;
+                let count = attempts.entry(node_id.clone()).or_insert(0); *count = count.saturating_add(1);
                 config.trace = workflow_trace.as_ref().map(|t| t.node_attempt(&node_id, *count, config.api_key.clone()));
                 attempt_times.insert(node.id.clone(),std::time::Instant::now());
                 if let Some(t)=&config.trace {t.log("node_started",serde_json::json!({"model":config.model,"attempt":*count}));}
@@ -262,7 +263,11 @@ pub async fn run(
                 let task_tx = tx.clone();
                 let (control_tx, control_rx) = mpsc::unbounded_channel();
                 let _ = tx.send(Event::Control(run_id, node_id.clone(), control_tx));
-                progress.nodes.insert(node_id.clone(), crate::workflow::NodeProgress { state: "running".into(), result: Some(format!("第 {count} 次尝试")), model: Some(config.model.clone()), verification: None, data: None });
+                let attempt_detail = progress.nodes.get(&node_id)
+                    .filter(|entry| entry.state == "retrying")
+                    .and_then(|entry| entry.result.clone())
+                    .unwrap_or_else(|| format!("第 {count} 次尝试"));
+                progress.nodes.insert(node_id.clone(), crate::workflow::NodeProgress { state: "running".into(), result: Some(attempt_detail), model: Some(config.model.clone()), verification: None, data: None });
                 if let Err(error) = progress.save(&root) {
                     let _ = tx.send(Event::NodeDone(run_id, node_id, String::new(), Some(format!("保存进度失败：{error}"))));
                     let _ = tx.send(Event::Done(run_id));
@@ -284,6 +289,7 @@ pub async fn run(
                                         status: crate::task::Status::Failed,
                                         side_effect_started: false,
                                         retryable: false,
+                                        cooldown_only: false,
                                         retry_at: None,
                                         history: initial,
                                         error: Some(format!("审查源码预读失败：{error:?}")),
@@ -380,8 +386,27 @@ pub async fn run(
                 if let Some(t) = &attempt_trace {
                     t.log("node_attempt_finished", serde_json::json!({"error":error,"duration_ms":attempt_times.get(&node).map(|at|at.elapsed().as_millis())}));
                 }
+                // A sibling can open the breaker after selection but before dispatch.
+                // Keep the prior HTTP error and do not spend the one real retry.
+                if error.is_some() && outcome.cooldown_only && !had_side_effect && !*cancelled.borrow() {
+                    if let Some(at) = outcome.retry_at {
+                        if let Some(entry) = progress.nodes.get_mut(&node) {
+                            entry.state = "retrying".into();
+                        }
+                        if let Err(error) = progress.save(&root) {
+                            let _ = tx.send(Event::NodeDone(run_id, node, String::new(), Some(format!("保存等待状态失败：{error}"))));
+                            break;
+                        }
+                        started.remove(&node);
+                        retry_times.insert(node.clone(), tokio::time::Instant::from_std(at));
+                        if let Some(t) = &workflow_trace {
+                            t.node_event(&node, attempts[&node], "node_waiting", serde_json::json!({"reason":"model_cooldown"}));
+                        }
+                        continue;
+                    }
+                }
                 let explicit_block = error.as_deref().is_some_and(|message| message.starts_with("节点受阻："));
-                if error.is_some() && outcome.retryable && !explicit_block && !*cancelled.borrow() && !had_side_effect && attempts.get(&node).copied().unwrap_or(0) < 2 {
+                if error.is_some() && outcome.retryable && !explicit_block && !*cancelled.borrow() && !had_side_effect && retried.insert(node.clone()) {
                     let retry_at = outcome.retry_at.map(tokio::time::Instant::from_std)
                         .unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(1));
                     started.remove(&node);

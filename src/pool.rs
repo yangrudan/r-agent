@@ -15,6 +15,7 @@ const COOLDOWN: Duration = Duration::from_secs(60);
 #[derive(Debug)]
 pub struct Unavailable {
     pub retry_at: Instant,
+    pub not_sent: bool,
     message: String,
 }
 impl std::fmt::Display for Unavailable {
@@ -404,7 +405,7 @@ impl ModelPool {
         } else {
             format!("所有可用模型均失败（尝试 {tried} 个模型）：{last_error}；最早约 {wait}s 后重试")
         };
-        Err(Unavailable { retry_at, message }.into())
+        Err(Unavailable { retry_at, message, not_sent: tried == 0 }.into())
     }
 
     fn record(
@@ -465,7 +466,7 @@ mod tests {
         assert!(pool.ready_at(&config).is_none(), "healthy backup can still serve");
         config.fallback_models.clear();
         assert_eq!(pool.ready_at(&config), Some(until));
-        let failure: anyhow::Error = Unavailable { retry_at: until, message: "HTTP 429".into() }.into();
+        let failure: anyhow::Error = Unavailable { not_sent: false, retry_at: until, message: "HTTP 429".into() }.into();
         assert_eq!(failure.context("generation failed").downcast_ref::<Unavailable>().unwrap().retry_at, until);
     }
 
