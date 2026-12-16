@@ -984,7 +984,7 @@ async fn inner(
         let start = history.len() - task.len();
         if !config.autopilot && run.bind(start, task, &sandbox.root, config.node_checks.len()) {
             if let Some(trace) = &config.trace {
-                trace.log("task_contract", json!({"files":run.contract.files.len(),
+                trace.log("task_contract", json!({"reads":run.contract.reads.len(),"files":run.contract.files.len(),
                     "commands":run.contract.commands.len(),"policy":config.node_checks.len()}));
             }
         }
@@ -1011,6 +1011,9 @@ async fn inner(
         if !config.autopilot && run.required > 0 {
             if let Some(Value::String(system)) = messages[0].get_mut("content") {
                 system.push_str(&format!("\n本任务需核实 {} 个目标文件和 {} 条命令。文件用 write_file/edit_file 写入，命令逐条按原文执行。不得编造结果。", run.contract.files.len(), run.contract.commands.len()));
+                if !run.contract.reads.is_empty() {
+                    system.push_str(&format!("需要用 read_file 读取以下文件：{}。", serde_json::to_string(&run.contract.reads)?));
+                }
                 if run.contract.run_script.is_some() {
                     system.push_str("脚本写入后需要单独运行核验，无法验证时请如实汇报部分完成。");
                 }

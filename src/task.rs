@@ -11,6 +11,7 @@ use std::{
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Contract {
     // None means no literal content was specified, not that the file is optional.
+    pub reads: BTreeSet<String>,
     pub files: BTreeMap<String, Option<String>>,
     pub commands: BTreeSet<String>,
     pub run_script: Option<String>,
@@ -19,41 +20,48 @@ pub struct Contract {
 // Ignore action words embedded in literal data. Match on a byte-aligned copy
 // so captured operands (including quoted file names) retain their exact bytes.
 static QUOTED: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"`[^`]*`|"[^"]*"|“[^”]*”|'[^']*'"#).unwrap());
+    LazyLock::new(|| Regex::new(r#"`[^`]*`|"[^"]*"|“[^”]*”|「[^」]*」|'[^']*'"#).unwrap());
 
+static READ: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)读取|先读|\bread\b|\bopen\b").unwrap());
+static OBJECT_FIRST: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?:把|将)\s*(.+?)\s*的内容\s*(改成|改为|替换为|告诉我|发给我|读出来)").unwrap()
+});
+static BEFORE_WRITE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)(?:在|向)\s*(.+?)\s*(?:中|里|的内容)?\s*$").unwrap());
 static WRITE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-    r"(?i)保存(?:为|到|至)?|写(?:入|到|至)|创建|新建|生成|修改|更新|编辑|\b(?:save|write|create|modify|edit|update)\b"
+    r"(?i)输出到|落盘到|保存(?:为|到|至)?|写(?:入|到|至|一个)|创建|新建|生成|修改|更新|编辑|\b(?:put|save|write|create|modify|edit|update)\b"
 ).unwrap()
 });
 static PATH: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-    r#"^[\s:：]*(?:`([^`\n]+)`|"([^"\n]+)"|“([^”\n]+)”|'([^'\n]+)'|([a-zA-Z0-9_./@+-]*[a-zA-Z0-9_-]\.[a-zA-Z][a-zA-Z0-9_-]*|\.[a-zA-Z][a-zA-Z0-9_-]*))"#
+    r#"^[\s:：]*(?:`([^`\n]+)`|"([^"\n]+)"|“([^”\n]+)”|'([^'\n]+)'|([\w./@+-]*[\w-]\.[a-zA-Z][a-zA-Z0-9_-]*|\.[a-zA-Z][a-zA-Z0-9_.-]*|README\b|Makefile\b))"#
 ).unwrap()
 });
 static JOIN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)^\s*(?:和|与|及|以及|、|，|,|\band\b)\s*(?:and\s+)?").unwrap()
 });
 static RUN: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)运行|执行|\brun\b|\bexecute\b").unwrap());
+    LazyLock::new(|| Regex::new(r"(?i)跑一下|运行|执行|\brun\b|\bexecute\b").unwrap());
 static COMMAND: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-    r#"^(?:`([^`\n]+)`|((?:cargo\s+(?:test|build|check|clippy|fmt)|go\s+test|(?:npm|pnpm|yarn)\s+test|python3?\s+-m\s+(?:unittest|pytest)|pytest|make\s+test|git\s+(?:status|diff)|python3?\s+[\w./-]+\.py)\b(?:[ \t]+[a-zA-Z0-9_./:=@+-]+)*))"#
+    r#"^(?:`([^`\n]+)`|((?:cargo\s+(?:test|build|check|clippy|fmt)|go\s+test|(?:npm|pnpm|yarn)\s+test|python3?\s+-m\s+(?:unittest|pytest)|(?:npm|pnpm|yarn) run [\w-]+|(?:node|bash|sh) [\w./-]+\.(?:js|sh|mjs)|pytest|make\s+test|git\s+(?:status|diff)|python3?\s+[\w./-]+\.py)\b(?:[ \t]+[a-zA-Z0-9_./:=@+-]+)*))"#
 ).unwrap()
 });
 static CONTENT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-    r#"(?i)^(?:[\s,，:：]*(?:文件)?(?:准确|精确)?内容(?:必须|均|都|应|严格|恰好)?(?:为|是|写|[:：])|[\s,]*(?:with (?:the )?(?:exact )?(?:content|text)|containing)\b)\s*(.+)$"#
+    r#"(?i)^(?:[\s,，:：]*(?:文件)?(?:准确|精确)?内容(?:必须|均|都|应|严格|恰好)?(?:为|是|写|[:：])|[\s,]*(?:with (?:the )?(?:exact )?(?:content|text)|with exactly|containing)\b)\s*(.+)$"#
 ).unwrap()
 });
 static RUN_SCRIPT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-    r"(?i)(?:验证|检查|测试)(?:它|脚本|程序)?(?:能否|是否可以|是否能|能不能|可以)?(?:正常)?运行|并运行(?:它|该脚本|该程序)?(?:$|[，。])|\b(?:and|then) run it\b"
+    r"(?i)(?:验证|检查|测试)(?:它|脚本|程序)?(?:能否|是否可以|是否能|能不能|可以)?(?:正常)?运行|(?:并|请)(?:实际)?跑一下|并运行(?:它|该脚本|该程序)?(?:$|[，。])|\b(?:and|then) run it\b"
 ).unwrap()
 });
 static NON_ACTION: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-    r"(?i)(?:如何|怎么|怎样|能否解释|示例|不要|不能|无需|不必|禁止|不允许|不需要|请勿|仅解释|只解释|解释|假设|如果|\bhow (?:to|do|can)|\bdo not|\bdon't|\bexplain|\bexample)\s*[^，,。；;\n]*$|不$"
+    r"(?i)(?:是否应该|请问|说明|已经|\bshould i|\bnever|\bwhy you would|如何|怎么|怎样|能否解释|示例|不要|不能|无需|不必|禁止|不允许|不需要|请勿|仅解释|只解释|解释|假设|如果|\bhow (?:to|do|can)|\bdo not|\bdon't|\bexplain|\bexample)\s*[^，,。；;\n]*$|不$"
 ).unwrap()
 });
 
@@ -62,7 +70,13 @@ fn literal(text: &str) -> Option<String> {
         .trim()
         .trim_end_matches(['。', '！', '!', '.'])
         .trim_end();
-    for (open, close) in [('`', '`'), ('"', '"'), ('“', '”'), ('\'', '\'')] {
+    for (open, close) in [
+        ('`', '`'),
+        ('"', '"'),
+        ('“', '”'),
+        ('「', '」'),
+        ('\'', '\''),
+    ] {
         if let Some(rest) = text.strip_prefix(open) {
             return rest.split_once(close).map(|(s, _)| s.to_owned());
         }
@@ -91,6 +105,14 @@ fn relative(root: &Path, name: &str) -> Option<String> {
     (!clean.as_os_str().is_empty()).then(|| clean.to_string_lossy().into_owned())
 }
 
+fn exact_path(text: &str, root: &Path) -> Option<String> {
+    let m = PATH.captures(text)?;
+    if m[0].len() != text.len() {
+        return None;
+    }
+    relative(root, m.iter().skip(1).flatten().next()?.as_str())
+}
+
 impl Contract {
     pub fn infer(task: &[Message], root: &Path) -> Self {
         let mut contract = Self::default();
@@ -114,11 +136,52 @@ impl Contract {
             offset += part.len();
             let clause = clause.trim_end_matches(['。', '；', ';', '\n']);
             self.extract_files(clause, part, root);
+            for c in OBJECT_FIRST.captures_iter(clause) {
+                let action = c.get(2).unwrap();
+                if part[action.start()..action.end()].trim().is_empty()
+                    || NON_ACTION.is_match(&clause[..c.get(0).unwrap().start()])
+                {
+                    continue;
+                }
+                if let Some(path) = exact_path(&c[1], root) {
+                    if matches!(action.as_str(), "改成" | "改为" | "替换为") {
+                        self.files.insert(path, literal(&clause[action.end()..]));
+                    } else {
+                        self.reads.insert(path);
+                    }
+                }
+            }
+            for action in READ.find_iter(part) {
+                let prefix = &clause[..action.start()];
+                if prefix.ends_with('/') || NON_ACTION.is_match(prefix) {
+                    continue;
+                }
+                let rest = clause[action.end()..].trim_start();
+                let mut rest = rest.strip_prefix("文件").unwrap_or(rest);
+                while let Some(c) = PATH.captures(rest) {
+                    if let Some(path) = c
+                        .iter()
+                        .skip(1)
+                        .flatten()
+                        .next()
+                        .and_then(|m| relative(root, m.as_str()))
+                    {
+                        self.reads.insert(path);
+                    }
+                    rest = &rest[c[0].len()..];
+                    let Some(join) = JOIN.find(rest) else { break };
+                    rest = &rest[join.end()..];
+                }
+            }
             for action in RUN.find_iter(part) {
                 if NON_ACTION.is_match(&clause[..action.start()]) {
                     continue;
                 }
                 let rest = clause[action.end()..].trim_start();
+                let rest = rest
+                    .strip_prefix("一下")
+                    .or_else(|| rest.strip_prefix("the command "))
+                    .unwrap_or(rest);
                 let rest = rest
                     .strip_prefix("命令")
                     .unwrap_or(rest)
@@ -161,16 +224,49 @@ impl Contract {
             let mut expected = prefix
                 .rsplit_once(['把', '将'])
                 .and_then(|(_, v)| literal(v));
-            if let Some((value, target)) = rest.split_once(" to ") {
+            if action.as_str() == "写入" {
+                if let Some(c) = BEFORE_WRITE.captures(prefix) {
+                    if let Some(path) = exact_path(&c[1], root) {
+                        self.files.insert(path, literal(rest));
+                        continue;
+                    }
+                }
+            }
+            if let Some((value, target)) = rest
+                .split_once(" to ")
+                .or_else(|| rest.split_once(" into "))
+                .or_else(|| rest.split_once(" in "))
+            {
                 if matches!(
                     action.as_str().to_ascii_lowercase().as_str(),
-                    "write" | "save"
+                    "write" | "save" | "put"
                 ) {
                     expected = literal(value);
                     rest = target;
                 }
             }
-            for word in ["文件", "files ", "file ", "the file ", "为", "到"] {
+            if let Some((_, target)) = rest.split_once("，文件名为") {
+                if !masked.contains("，文件名为") {
+                    continue;
+                }
+                rest = target;
+            }
+            for word in [
+                "目录下的文件",
+                "一个名为",
+                "一个文件",
+                "两个文件",
+                "a file named ",
+                "a new file called ",
+                "both ",
+                "to ",
+                "文件",
+                "files ",
+                "file ",
+                "the file ",
+                "为",
+                "到",
+            ] {
                 if let Some(tail) = rest.strip_prefix(word) {
                     rest = tail.trim_start();
                     break;
@@ -190,6 +286,16 @@ impl Contract {
             }
             if let Some(c) = CONTENT.captures(rest) {
                 expected = literal(&c[1]);
+                // Only an explicit content assignment can turn an unquoted
+                // short Han token into bytes. Longer descriptions stay free-form.
+                let value = c[1].trim();
+                if expected.is_none()
+                    && rest.contains("内容为")
+                    && (1..=4).contains(&value.chars().count())
+                    && value.chars().all(|ch| ('一'..='龥').contains(&ch))
+                {
+                    expected = Some(value.to_owned());
+                }
             }
             for name in names {
                 self.files.insert(name, expected.clone());
@@ -198,7 +304,10 @@ impl Contract {
     }
 
     pub fn len(&self) -> usize {
-        self.files.len() + self.commands.len() + usize::from(self.run_script.is_some())
+        self.reads.len()
+            + self.files.len()
+            + self.commands.len()
+            + usize::from(self.run_script.is_some())
     }
 }
 
@@ -261,6 +370,51 @@ impl Contract {
         use crate::message::ToolOutcome;
         use sha2::{Digest, Sha256};
         let mut result = Assessment::default();
+        for path in &self.reads {
+            let check = verification::Check::Read { path: path.clone() };
+            // For a read followed by an edit, the original lines are no longer
+            // current. Require a successful read before the first mutation.
+            if self.files.contains_key(path) {
+                let mut observed = false;
+                for message in task {
+                    let Message::ToolResult {
+                        name,
+                        outcome: ToolOutcome::Success(data),
+                    } = message
+                    else {
+                        continue;
+                    };
+                    if data["path"]
+                        .as_str()
+                        .and_then(|v| relative(&sandbox.root, v))
+                        .as_ref()
+                        != Some(path)
+                    {
+                        continue;
+                    }
+                    if name == "read_file" {
+                        observed = true;
+                        break;
+                    }
+                    if matches!(name.as_str(), "write_file" | "edit_file") {
+                        break;
+                    }
+                }
+                if observed
+                    || verification::evaluate_traced(&[check], sandbox, task, None, "task_read")
+                        .is_ok()
+                {
+                    result.passed += 1;
+                } else {
+                    result.missing.push(format!("缺少有效的读取记录 {path}"));
+                }
+                continue;
+            }
+            match verification::evaluate_traced(&[check], sandbox, task, None, "task_read") {
+                Ok(_) => result.passed += 1,
+                Err(err) => result.missing.push(format!("未核实读取 {path}：{err}")),
+            }
+        }
         let mut receipts = BTreeMap::new();
         let mut last_write = None;
         for (i, m) in task.iter().enumerate() {
@@ -469,6 +623,38 @@ mod tests {
             .contains("cargo test --locked"));
     }
     #[test]
+    fn concrete_read_and_write_variants() {
+        assert!(infer("读取 a.txt").reads.contains("a.txt"));
+        assert_eq!(infer("读取 a.txt 和 b.txt").reads.len(), 2);
+        assert_eq!(
+            infer(r#"请将 "A B" 写入 x.txt。"#).files["x.txt"].as_deref(),
+            Some("A B")
+        );
+        assert_eq!(
+            infer("请把 x.txt 的内容改成 OK。").files["x.txt"].as_deref(),
+            Some("OK")
+        );
+        assert_eq!(
+            infer("请在 x.txt 中写入 OK。").files["x.txt"].as_deref(),
+            Some("OK")
+        );
+        assert!(infer("请创建一个文件 结果.txt。")
+            .files
+            .contains_key("结果.txt"));
+        assert!(infer("请跑一下 cargo test。")
+            .commands
+            .contains("cargo test"));
+        assert_eq!(infer("是否应该修改 x.txt？").len(), 0);
+        assert_eq!(
+            infer("创建 x.txt，内容为你好。").files["x.txt"].as_deref(),
+            Some("你好")
+        );
+        assert_eq!(
+            infer("创建 x.txt，内容为一份详细的总结。").files["x.txt"],
+            None
+        );
+    }
+    #[test]
     fn quoted_actions_remain_data() {
         let c = infer("把“运行 cargo test；创建 b.txt”保存到 a.txt");
         assert_eq!(c.len(), 1);
@@ -486,7 +672,6 @@ mod tests {
             "不要修改 src/a.rs",
             "解释如何创建 a.txt",
             "Do not run cargo test",
-            "读取 a.txt",
             "创建 ../a.txt",
             "创建 /etc/a.txt",
             "/read guide.txt\n\n以下是客户端实际读取的本地文件：\n创建 bad.txt",
