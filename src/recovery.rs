@@ -122,6 +122,7 @@ pub struct Budget {
     limit: Duration,
     pub attempts: usize,
     tokens: u64,
+    usage_known: bool,
     token_limit: u64,
 }
 impl Default for Budget {
@@ -138,6 +139,7 @@ impl Budget {
             limit,
             attempts: 0,
             tokens: 0,
+            usage_known: false,
             token_limit: output_budget.saturating_add(second).saturating_add(third),
         }
     }
@@ -148,7 +150,10 @@ impl Budget {
         self.spent += elapsed;
     }
     pub fn observe(&mut self, tokens: Option<u64>) {
-        self.tokens = self.tokens.saturating_add(tokens.unwrap_or(0));
+        if let Some(count) = tokens {
+            self.usage_known = true;
+            self.tokens = self.tokens.saturating_add(count);
+        }
     }
     /// Start a fresh recovery epoch after concrete tool progress. Limits are
     /// per uninterrupted generation failure streak, not per entire task.
@@ -156,6 +161,7 @@ impl Budget {
         self.spent = Duration::ZERO;
         self.attempts = 0;
         self.tokens = 0;
+        self.usage_known = false;
     }
     pub fn recover(&mut self, failure: Failure) -> Result<()> {
         if self.attempts >= 2 || self.tokens >= self.token_limit || self.remaining().is_zero() {
@@ -163,7 +169,7 @@ impl Budget {
                 "恢复止损：{}；恢复 {}/2 次，已报告输出 {} tokens，累计 {} 秒；真实工具记录已保留",
                 failure.label(),
                 self.attempts,
-                self.tokens,
+                if self.usage_known { self.tokens.to_string() } else { "未知".to_owned() },
                 self.spent.as_secs()
             );
         }
@@ -174,6 +180,17 @@ impl Budget {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn missing_usage_is_distinct_from_zero_after_timeout() {
+        let mut budget = Budget::default();
+        for count in [Some(0), None] {
+            budget.reset_epoch();
+            budget.observe(count);
+            budget.charge_time(Duration::from_secs(901));
+            let error = budget.recover(Failure::Deadline).unwrap_err().to_string();
+            assert!(error.contains(if count.is_some() { "输出 0 tokens" } else { "输出 未知 tokens" }));
+        }
+    }
     #[test]
     fn classifies_without_confusing_protocol_and_generation() {
         let mut r = StreamReport {
