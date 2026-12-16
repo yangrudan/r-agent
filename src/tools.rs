@@ -480,7 +480,21 @@ pub fn prepare(sandbox: &Sandbox, call: &ToolCall) -> Result<Plan> {
             if content.is_empty() && next_line.is_some() {
                 bail!("单行超过 32 KiB，请用其他方式处理该文件");
             }
-            let result = json!({"path":path,"content":content,
+            // The numbered view always appends LF. Expose the actual ending
+            // only when this read reached EOF, without exposing unseen lines.
+            let ending = if next_line.is_none() {
+                use std::os::unix::fs::FileExt;
+                let size = file.metadata()?.len();
+                let mut tail = [0; 2];
+                let count = size.min(2) as usize;
+                file.read_exact_at(&mut tail[..count], size - count as u64)?;
+                Some(match &tail[..count] {
+                    b"\r\n" => "crlf",
+                    bytes if bytes.ends_with(b"\n") => "lf",
+                    _ => "none",
+                })
+            } else { None };
+            let result = json!({"path":path,"content":content,"file_ending":ending,
                 "content_sha256":format!("{:x}", <sha2::Sha256 as sha2::Digest>::digest(content.as_bytes())),
                 "next_line":next_line,"last_scanned_line":reached});
             if key == ReadKey::new(&path, key.range, &file)? {
@@ -1228,6 +1242,17 @@ mod tests {
             arguments,
         }
     }
+    #[test]
+    fn numbered_lines_preserve_original_ending_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let sb = sandbox(dir.path());
+        for (path, bytes, expected) in [("a","ok","none"),("b","ok\n","lf"),("c","ok\r\n","crlf"),("d","","none")] {
+            fs::write(dir.path().join(path), bytes).unwrap();
+            let Plan::Read(data) = prepare(&sb, &call("read_file", json!({"path":path}))).unwrap() else { panic!() };
+            assert_eq!(data["file_ending"], expected);
+        }
+    }
+
     #[test]
     fn cache_revalidates_identity_and_range() {
         let dir = tempfile::tempdir().unwrap();

@@ -10,8 +10,9 @@ use std::{
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Contract {
-    // None means no literal content was specified, not that the file is optional.
     pub reads: BTreeSet<String>,
+    pub exact_copy: Option<(String, String)>,
+    // None means no literal content was specified, not that the file is optional.
     pub files: BTreeMap<String, Option<String>>,
     pub commands: BTreeSet<String>,
     pub run_script: Option<String>,
@@ -200,6 +201,18 @@ impl Contract {
                         self.commands.insert(command.to_string());
                     }
                 }
+            }
+        }
+        if self.reads.len() == 1
+            && self.files.len() == 1
+            && ["原样保存", "原样写入", "原样复制", "逐字保存"]
+                .iter()
+                .any(|phrase| masked.contains(phrase))
+        {
+            let source = self.reads.first().unwrap();
+            let target = self.files.keys().next().unwrap();
+            if source != target {
+                self.exact_copy = Some((source.clone(), target.clone()));
             }
         }
         if self.files.len() == 1
@@ -452,6 +465,14 @@ impl Contract {
                 || sandbox.resolve(path, true).is_err()
             {
                 result.missing.push(format!("{path:?} 与写入凭据不匹配"));
+            } else if self.exact_copy.as_ref().is_some_and(|(source, target)| {
+                target == path
+                    && !verification::file_bytes(sandbox, source)
+                        .is_ok_and(|original| original == bytes)
+            }) {
+                result
+                    .missing
+                    .push(format!("{path:?} 与原文件字节不一致，请核对行尾和换行"));
             } else if expected
                 .as_ref()
                 .is_some_and(|text| bytes != text.as_bytes())
@@ -699,6 +720,10 @@ mod tests {
                 "content_sha256":format!("{:x}", Sha256::digest(text))})),
             )
         };
+        let copy = infer("读取 source.txt，将它的内容原样保存到 out.txt。");
+        std::fs::write(dir.path().join("source.txt"), "X").unwrap();
+        assert_eq!(copy.assess(&[write("out.txt", "X\n")], &sandbox).passed, 0);
+        assert_eq!(copy.assess(&[write("out.txt", "X")], &sandbox).passed, 1);
         let command = |text: &str, ok| {
             let call = serde_json::json!({"type":"tool_call","name":"execute_shell","arguments":{"command":text}});
             let result = if ok {

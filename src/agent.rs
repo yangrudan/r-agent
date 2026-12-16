@@ -1014,6 +1014,9 @@ async fn inner(
                 if !run.contract.reads.is_empty() {
                     system.push_str(&format!("需要用 read_file 读取以下文件：{}。", serde_json::to_string(&run.contract.reads)?));
                 }
+                if run.contract.exact_copy.is_some() {
+                    system.push_str("原样复制要逐字节一致。read_file 的行号和展示换行不属于原文，file_ending 为 none 时末尾不得添加换行，lf 或 crlf 时保留对应行尾。");
+                }
                 if run.contract.run_script.is_some() {
                     system.push_str("脚本写入后需要单独运行核验，无法验证时请如实汇报部分完成。");
                 }
